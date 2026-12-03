@@ -176,7 +176,11 @@ namespace XeFG
 	xefgd_result_t CreateContext(ID3D12Device* device, xefgd_handle_t* context);
 	void SetLoggingCallback(xefgd_handle_t context, xefgd_logging_level_t level, xefgd_log_callback_t callback);
 	xefgd_result_t Init(xefgd_handle_t context, const xefgd_init_params_t& params);
-	// Leaves XeFG's descriptor heap bound
-	xefgd_result_t Execute(xefgd_handle_t context, ID3D12GraphicsCommandList* cmdList, const xefgd_exec_params_t& params);
+	// Whether Execute can take a time, found in the library's code
+	bool SupportsTime();
+	// Leaves XeFG's descriptor heap bound. time in (0, 1) replaces the generated frame's position between prev and
+	// next, for a call with frameCount 1
+	xefgd_result_t Execute(xefgd_handle_t context, ID3D12GraphicsCommandList* cmdList, const xefgd_exec_params_t& params,
+		float time = 0.0f);
 	xefgd_result_t Destroy(xefgd_handle_t context);
 } // namespace XeFG

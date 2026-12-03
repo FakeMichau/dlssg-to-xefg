@@ -148,6 +148,8 @@ NGX_EXPORT NGXResult NVSDK_NGX_D3D12_PopulateParameters_Impl(NGXParameter* param
 	params->Set("DLSSG.GetCurrentSettingsCallback", reinterpret_cast<void*>(&GetCurrentSettingsCallback));
 	params->Set("DLSSG.EstimateVRAMCallback", reinterpret_cast<void*>(&EstimateVRAMCallback));
 	params->Set("DLSSG.MultiFrameCountMax", (int)FrameGenerator::MaxFrames);
+	// Asked before Init too (OptiScaler does when it loads this dll), XeFG is searched for once
+	params->Set("FrameInterpolation.SupportsInterpolationTime", XeFG::Load() && XeFG::SupportsTime() ? 1 : 0);
 
 	return NGX_SUCCESS;
 }

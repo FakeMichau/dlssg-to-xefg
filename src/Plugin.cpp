@@ -1,5 +1,6 @@
 #include "Plugin.h"
 #include "Log.h"
+#include "NetworkPort.h"
 #include "Util.h"
 #include "XeFG.h"
 #include "optiscaler_plugin.h"
@@ -71,11 +72,23 @@ namespace
 		auto line = std::format("XeFG {}.{}.{}", library.major, library.minor, library.patch);
 
 		if (active && !current.failed)
+		{
 			line += current.xmxNetwork ? " \xC2\xB7 XMX network" : " \xC2\xB7 default network";
+			if (current.waveMatrix == WaveMatrix::Path::AmdIntrinsics)
+				line += " \xC2\xB7 WMMA (AMD)";
+			else if (current.waveMatrix == WaveMatrix::Path::LinAlg)
+				line += " \xC2\xB7 WMMA (LinAlg)";
+		}
 
 		api->Text(line.c_str());
 		api->ItemTooltip(std::format("{}\n{}", library.path.string(),
 			library.knownBuild ? "Known build" : "Functions found by scanning").c_str());
+
+		if (const auto progress = NetworkPort::Progress(); progress.total)
+		{
+			api->Text(std::format("Network port: preparing kernels {}/{}", progress.done, progress.total).c_str());
+			api->ItemTooltip("Generated frames use XeFG's own shaders until the port's kernels are compiled");
+		}
 	}
 
 	void DrawSettings()
@@ -95,6 +108,43 @@ namespace
 
 		api->ItemTooltip(noXmx ? "Only for Intel GPUs with XMX, on DX12"
 							   : "XeFG's network for Intel GPUs with XMX.\nOff uses the one every other GPU gets.");
+		api->Disabled(false);
+
+		const bool noAmd = Plugin::amdIntrinsics == Plugin::Xmx::Unsupported;
+		const bool noLinAlg = Plugin::linAlg == Plugin::Xmx::Unsupported;
+		const bool none = noAmd && noLinAlg;
+		bool networkPort = Plugin::options.networkPort;
+
+		api->SameLine();
+		api->Disabled(none);
+
+		if (api->Checkbox("Network port", &networkPort))
+		{
+			Plugin::options.networkPort = networkPort;
+			api->SetBool(self, "NetworkPort", networkPort);
+		}
+
+		api->ItemTooltip(none
+			? "Needs int8 wave matrices, see Wave matrices"
+			: "Runs whole parts of the default network with dlssg-to-xefg's own kernels on the wave matrices\n"
+			  "picked below (the flow nets and the fusion U-Net), same output. Off: XeFG's shaders for them.");
+
+		const char* const items[] = { "Off", "Auto", "AMD intrinsics", "LinAlg (SM 6.10)" };
+		const bool disabled[] = { false, none, noAmd, noLinAlg };
+		auto waveMatrices = static_cast<int32_t>(Plugin::options.waveMatrices.load());
+
+		if (api->Combo("Wave matrices", &waveMatrices, items, (int32_t)std::size(items), disabled))
+		{
+			Plugin::options.waveMatrices = static_cast<Plugin::WaveMatrices>(waveMatrices);
+			api->SetInt(self, "WaveMatrices", waveMatrices);
+		}
+
+		api->ItemTooltip(none
+			? "Only for GPUs with int8 wave matrices, on DX12, default network: AMD's driver extension (RDNA4)\n"
+			  "or Shader Model 6.10 LinAlg (needs the 1.621 Agility SDK, OptiScaler's FsrAgilitySDKUpgrade)"
+			: "Runs the default network's heaviest convolutions on int8 wave matrices, same output.\n"
+			  "Auto: AMD's driver extension where it's there, else Shader Model 6.10 LinAlg.\n"
+			  "Off uses XeFG's own shaders. Recreates XeFG's context.");
 		api->Disabled(false);
 
 		bool hudlessUi = Plugin::options.hudlessUi;
@@ -139,6 +189,12 @@ extern "C" __declspec(dllexport) bool OptiPluginInit(const OptiPluginApi* optiAp
 
 	Plugin::options.xmxNetwork = api->GetBool(self, "XmxNetwork", Plugin::options.xmxNetwork);
 	Plugin::options.hudlessUi = api->GetBool(self, "HudlessUi", Plugin::options.hudlessUi);
+	Plugin::options.networkPort = api->GetBool(self, "NetworkPort", Plugin::options.networkPort);
+	// Wmma=false is the older AMD WMMA checkbox, off
+	const auto waveMatrices = api->GetInt(self, "WaveMatrices", api->GetBool(self, "Wmma", true)
+		? (int32_t)Plugin::WaveMatrices::Auto : (int32_t)Plugin::WaveMatrices::Off);
+	if (waveMatrices >= (int32_t)Plugin::WaveMatrices::Off && waveMatrices <= (int32_t)Plugin::WaveMatrices::LinAlg)
+		Plugin::options.waveMatrices = static_cast<Plugin::WaveMatrices>(waveMatrices);
 
 	return api->RegisterTab(self, "dlssg-to-xefg", "XeFG replacing DLSS Frame Generation", DrawTab, nullptr);
 }

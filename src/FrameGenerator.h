@@ -1,6 +1,7 @@
 #pragma once
 
 #include "NGX.h"
+#include "WaveMatrix.h"
 #include "XeFG.h"
 
 #include <wrl/client.h>
@@ -31,6 +32,7 @@ private:
 		uint32_t initFlags = 0;
 		uint32_t uiMode = XEFGD_UI_MODE_AUTO;
 		int32_t model = 0;
+		WaveMatrix::Path waveMatrix = WaveMatrix::Path::None; // int8 wave matrices for the default network
 
 		bool operator==(const Settings&) const = default;
 	};
@@ -69,13 +71,24 @@ private:
 		Failed,
 	};
 
+	// Progress of the network port's kernels in the real and generated frames, see DrawProgressBar
+	struct Bar
+	{
+		ComPtr<ID3D12Resource> strip; // the filled half on top of the empty one, in the outputs' format
+		DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+		uint32_t width = 0;
+		uint32_t thickness = 0;
+	};
+
 	bool CreateContext();
+	void DrawProgressBar(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* target, uint32_t done, uint32_t total);
 	void CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const NGXParameter& params);
 	InterpolateResult Interpolate(ID3D12GraphicsCommandList* cmdList, D3D12_RESOURCE_DESC outputDesc,
-		uint32_t frameIndex, uint32_t frameCount);
+		uint32_t frameIndex, uint32_t frameCount, float time);
 
 	ComPtr<ID3D12Device> device;
 	Settings settings;
 	std::shared_ptr<Context> context;
+	Bar bar;
 	bool createFailed = false; // retried when the settings change
 };

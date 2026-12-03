@@ -10,6 +10,18 @@ patching any code.
 
 Intel GPUs with XMX get XeFG's XMX network, decided by XeFG's own check. Every other GPU gets the default one.
 
+On D3D12 with int8 wave matrices, the default network's two heaviest convolutions run on the dll's own shaders instead
+of XeFG's, with the same output bits. They replace XeFG's shaders when libxess_fg creates them, nothing of XeFG's is
+shipped. There are two ways to the matrix units:
+
+- AMD's driver extension, where it has int8 16x16x16 wave matrices (RDNA4). The faster one on AMD.
+- Shader Model 6.10 LinAlg, any GPU whose driver has int8 16x16x16 wave32 matrices. It needs the 1.621 Agility SDK
+  or newer in the game: the game's own, or OptiScaler's `FsrAgilitySDKUpgrade=true` with its `D3D12_OptiScaler`
+  folder. Its 64-channel layer only replaces XeFG's up to 1920x1200, above that XeFG's is faster.
+
+The OptiScaler tab's **Wave matrices** dropdown picks Off, Auto (AMD's extension where it's there, else LinAlg) or
+either one (XeFG's context is recreated), `DLSSG_TO_XEFG_WMMA=0` turns both off for good.
+
 XeFG has no Vulkan API out of the box. On Vulkan XeFG runs on a small D3D12 layer on top of the game's Vulkan device, 
 which translates XeFG's compute shaders from DXIL to SPIR-V with
 [dxil-spirv](https://github.com/HansKristian-Work/dxil-spirv) when they're created. Nothing modified is shipped.
@@ -20,6 +32,11 @@ The XMX network isn't available there.
 `dlssg_to_xefg_intel_is_better.dll` exports the same `NVSDK_NGX_D3D12_*` and `NVSDK_NGX_VULKAN_*` functions as
 `nvngx_dlssg.dll`, for a loader that calls those directly. Put `libxess_fg.dll` (XeFG 1.3.1 or 1.3.4) next to it, unless
 the game loads a compatible one itself.
+
+`FrameInterpolation.SupportsInterpolationTime` = 1 from `PopulateParameters` means
+`FrameInterpolation.InterpolationTime` (0 to 1) places a generated frame anywhere between the two real frames, instead
+of `MultiFrameIndex / (MultiFrameCount + 1)`, the same as DLSS Enabler. Index 1 still starts the pair and index
+`MultiFrameCount` ends it. It patches the 22 bytes where XeFG computes the time, on first use.
 
 ## Which libxess_fg.dll is used
 

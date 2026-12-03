@@ -2,15 +2,29 @@
 // is in OptiScaler's custom\<name>\dlssg, without OptiScaler the defaults are used
 #pragma once
 
+#include "WaveMatrix.h"
+
 #include <atomic>
 #include <cstdint>
 
 namespace Plugin
 {
+	enum class WaveMatrices : int32_t
+	{
+		Off,
+		Auto, // AMD intrinsics where there, else LinAlg
+		AmdIntrinsics,
+		LinAlg,
+	};
+
 	struct Options
 	{
 		// Only matters where XeFG would pick the XMX network itself
 		std::atomic_bool xmxNetwork = true;
+		// Which int8 wave matrices run the default network's heaviest layers, where the GPU has them
+		std::atomic<WaveMatrices> waveMatrices = WaveMatrices::Auto;
+		// The dll's own kernels for whole parts of the default network (NetworkPort), on those wave matrices
+		std::atomic_bool networkPort = true;
 		// Lets XeFG composite the UI from the game's HUDless color instead of interpolating it with the scene
 		std::atomic_bool hudlessUi = true;
 		// Not saved
@@ -28,6 +42,10 @@ namespace Plugin
 
 	inline std::atomic<Xmx> xmx = Xmx::Unknown;
 
+	// The same for the two ways to int8 wave matrices (WaveMatrix)
+	inline std::atomic<Xmx> amdIntrinsics = Xmx::Unknown;
+	inline std::atomic<Xmx> linAlg = Xmx::Unknown;
+
 	// One real frame of the frame generator that ran last
 	struct Status
 	{
@@ -36,6 +54,7 @@ namespace Plugin
 		uint32_t generatedFrames = 0; // between two real frames
 		bool hudless = false;
 		bool xmxNetwork = false;
+		WaveMatrix::Path waveMatrix = WaveMatrix::Path::None;
 		bool failed = false; // no XeFG context
 		bool fp16 = false;   // 16-bit float (scRGB) back buffer, XeFG only takes 8-bit and HDR10
 	};

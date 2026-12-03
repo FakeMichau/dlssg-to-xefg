@@ -49,13 +49,16 @@
     <Link>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>d3d12.lib;dxil-spirv-c-static.lib;dxil-converter.lib;spirv-module.lib;glslang-spirv-builder.lib;llvm-bc.lib;bc-decoder.lib;dxbc-spirv.lib;dxil-utils.lib;dxil-debug.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>d3d12.lib;dxgi.lib;dxil-spirv-c-static.lib;dxil-converter.lib;spirv-module.lib;glslang-spirv-builder.lib;llvm-bc.lib;bc-decoder.lib;dxbc-spirv.lib;dxil-utils.lib;dxil-debug.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <AdditionalLibraryDirectories>$(DxilSpirvBuild)\lib\$(Configuration);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <EnableCOMDATFolding Condition="'$(Configuration)'=='Release'">true</EnableCOMDATFolding>
       <OptimizeReferences Condition="'$(Configuration)'=='Release'">true</OptimizeReferences>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="src\WaveMatrix.cpp" />
+    <ClCompile Include="src\NetworkPort.cpp" />
+    <ClCompile Include="src\RealVendor.cpp" />
     <ClCompile Include="src\D3D12OnVk.cpp" />
     <ClCompile Include="src\Exports.cpp" />
     <ClCompile Include="src\FrameGenerator.cpp" />
@@ -65,6 +68,9 @@
     <ClCompile Include="src\XeFGLoader.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="src\WaveMatrix.h" />
+    <ClInclude Include="src\NetworkPort.h" />
+    <ClInclude Include="src\RealVendor.h" />
     <ClInclude Include="src\D3D12OnVk.h" />
     <ClInclude Include="src\D3D12Vtables.h" />
     <ClInclude Include="src\FrameGenerator.h" />

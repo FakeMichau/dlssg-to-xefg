@@ -51,6 +51,81 @@ namespace
 
 	constexpr const SettingsLayout* Layouts[] = { &Layout_1_3_4, &Layout_1_3_1 };
 
+	// XefgModel::Execute puts generated frame i at (i + 1) * (1 / (numInterpolatedFrames + 1)), r14 holding its copy
+	// of the exec params. The 22 bytes from inc ecx to divss xmm7 are replaced by a jump to a stub that computes the
+	// same reciprocal, then swaps in our scale while the call's pOutputBases is ours. Same code in 1.3.1 and 1.3.4
+	constexpr const char* TimeSitePattern =
+		"41 8B 8E 40 02 00 00 44 8B C1 89 4C 24 ?? 41 8B 86 64 02 00 00 85 C0 74 ?? 41 8B 96 60 02 00 00 89 54 24 ?? "
+		"44 8D 04 10 44 89 44 24 ?? FF C1 0F 57 C0 F3 48 0F 2A C1 F3 0F 10 3D ?? ?? ?? ?? F3 0F 5E F8";
+	constexpr size_t TimeSiteOffset = 45;
+	constexpr size_t TimeSiteSize = 22;
+
+	struct TimeOverride
+	{
+		const void* bases;
+		float scale;
+	};
+
+	// ponytail: one override for the process, per context if contexts ever execute on several threads at once
+	TimeOverride timeOverride{};
+	uint8_t* timeSite = nullptr;
+	bool timePatched = false;
+
+	void AppendAddress(std::vector<uint8_t>& code, const void* address)
+	{
+		auto bytes = reinterpret_cast<const uint8_t*>(&address);
+		code.insert(code.end(), bytes, bytes + sizeof(address));
+	}
+
+	// Patched on first use only, the default stays XeFG's own code
+	bool PatchTime()
+	{
+		if (timePatched || !timeSite)
+			return timePatched;
+
+		std::vector<uint8_t> stub = {
+			0xFF, 0xC1,                         // inc ecx
+			0x0F, 0x57, 0xC0,                   // xorps xmm0, xmm0
+			0xF3, 0x48, 0x0F, 0x2A, 0xC1,       // cvtsi2ss xmm0, rcx
+			0xB8, 0x00, 0x00, 0x80, 0x3F,       // mov eax, 1.0f
+			0x66, 0x0F, 0x6E, 0xF8,             // movd xmm7, eax
+			0xF3, 0x0F, 0x5E, 0xF8,             // divss xmm7, xmm0
+			0x48, 0xB8,                         // mov rax, &timeOverride
+		};
+		AppendAddress(stub, &timeOverride);
+		stub.insert(stub.end(), {
+			0x49, 0x8B, 0x8E, 0x38, 0x02, 0x00, 0x00, // mov rcx, [r14 + 238h], pOutputBases
+			0x48, 0x3B, 0x08,                         // cmp rcx, [rax]
+			0x75, 0x05,                               // jne back
+			0xF3, 0x0F, 0x10, 0x78, 0x08,             // movss xmm7, [rax + 8]
+			0xFF, 0x25, 0x00, 0x00, 0x00, 0x00,       // back: jmp [rip]
+		});
+		AppendAddress(stub, timeSite + TimeSiteSize);
+
+		auto memory = static_cast<uint8_t*>(VirtualAlloc(nullptr, stub.size(), MEM_COMMIT | MEM_RESERVE,
+			PAGE_EXECUTE_READWRITE));
+
+		if (!memory)
+			return false;
+
+		memcpy(memory, stub.data(), stub.size());
+
+		std::vector<uint8_t> jump = { 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00 }; // jmp [rip]
+		AppendAddress(jump, memory);
+		jump.resize(TimeSiteSize, 0x90);
+
+		DWORD protection;
+		if (!VirtualProtect(timeSite, TimeSiteSize, PAGE_EXECUTE_READWRITE, &protection))
+			return false;
+
+		memcpy(timeSite, jump.data(), jump.size());
+		VirtualProtect(timeSite, TimeSiteSize, protection, &protection);
+		FlushInstructionCache(GetCurrentProcess(), timeSite, TimeSiteSize);
+
+		Log::Info("Patched XeFG's interpolation time");
+		return timePatched = true;
+	}
+
 	struct KnownBuild
 	{
 		uint32_t timeDateStamp;
@@ -315,6 +390,8 @@ bool XeFG::Resolve(HMODULE module)
 {
 	api = {};
 	library = { ModulePath(module) };
+	timeSite = nullptr;
+	timePatched = false;
 
 	const bool hasVersion = GetVersion(module, library);
 	const Image image = ParseImage(module);
@@ -370,12 +447,15 @@ bool XeFG::Resolve(HMODULE module)
 		}
 	}
 
+	if (auto sites = FindPattern(image.text, TimeSitePattern); sites.size() == 1)
+		timeSite = const_cast<uint8_t*>(sites[0]) + TimeSiteOffset;
+
 	auto rva = [&image](const void* function)
 		{ return function ? static_cast<uint32_t>(static_cast<const uint8_t*>(function) - image.base) : 0; };
 
-	Log::Info("XeFG API ({}): create {:X}, init {:X}, execute {:X}, destroy {:X}, logging {:X}, settings {:X}",
-		known ? "known build" : "scanned", rva(api.createContext), rva(api.init), rva(api.execute),
-		rva(api.destroy), rva(api.setLoggingCallback), rva(api.settingsInstance));
+	Log::Info("XeFG API ({}): create {:X}, init {:X}, execute {:X}, destroy {:X}, logging {:X}, settings {:X}, "
+		"time {:X}", known ? "known build" : "scanned", rva(api.createContext), rva(api.init), rva(api.execute),
+		rva(api.destroy), rva(api.setLoggingCallback), rva(api.settingsInstance), rva(timeSite));
 
 	return api.createContext && api.init && api.execute && api.destroy && api.settings;
 }
@@ -437,10 +517,19 @@ xefgd_result_t XeFG::Init(xefgd_handle_t context, const xefgd_init_params_t& par
 	return api.init(context, &params);
 }
 
+bool XeFG::SupportsTime() { return timeSite != nullptr; }
+
 xefgd_result_t XeFG::Execute(xefgd_handle_t context, ID3D12GraphicsCommandList* cmdList,
-	const xefgd_exec_params_t& params)
+	const xefgd_exec_params_t& params, float time)
 {
-	return api.execute(context, cmdList, &params);
+	if (time <= 0.0f || params.frameCount != 1 || !PatchTime())
+		return api.execute(context, cmdList, &params);
+
+	// The frame's time is (firstFrameIndex + 1) * scale
+	timeOverride = { params.pOutputBases, time / (float)(params.firstFrameIndex + 1) };
+	auto result = api.execute(context, cmdList, &params);
+	timeOverride.bases = nullptr;
+	return result;
 }
 
 xefgd_result_t XeFG::Destroy(xefgd_handle_t context) { return api.destroy(context); }

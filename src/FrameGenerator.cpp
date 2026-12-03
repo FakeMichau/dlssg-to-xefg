@@ -1,6 +1,9 @@
 #include "FrameGenerator.h"
+#include "RealVendor.h"
+#include "WaveMatrix.h"
 #include "D3D12OnVk.h"
 #include "Log.h"
+#include "NetworkPort.h"
 #include "Plugin.h"
 #include "Util.h"
 
@@ -123,6 +126,100 @@ static bool Capture(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList, ID
 
 	Copy(cmdList, copy.Get(), XeFGInputState, source, sourceState);
 	return true;
+}
+
+// Pixels of the progress bar's filled and empty parts in a format, false for the ones it isn't drawn in. The grays
+// are the same in any channel order
+static bool BarPixels(DXGI_FORMAT format, uint32_t& size, uint64_t& filled, uint64_t& empty)
+{
+	switch (TypedFormat(format))
+	{
+	case DXGI_FORMAT_R8G8B8A8_UNORM:
+	case DXGI_FORMAT_B8G8R8A8_UNORM:
+		size = 4, filled = 0xFFEBEBEB, empty = 0xFF282828;
+		return true;
+	case DXGI_FORMAT_R10G10B10A2_UNORM:
+		size = 4, filled = 3u << 30 | 0x300u << 20 | 0x300u << 10 | 0x300u, empty = 3u << 30 | 0xC0u << 20 | 0xC0u << 10 | 0xC0u;
+		return true;
+	case DXGI_FORMAT_R16G16B16A16_FLOAT:
+		// Halves: 0.9, 0.15, alpha 1
+		size = 8, filled = 0x3C00ull << 48 | 0x3B33ull << 32 | 0x3B33ull << 16 | 0x3B33, empty = 0x3C00ull << 48 | 0x30CDull << 32 | 0x30CDull << 16 | 0x30CD;
+		return true;
+	default:
+		return false;
+	}
+}
+
+// A strip at the bottom left of target, a fifth of its width, done / total of it filled. It's copied from a small texture
+// that has both parts: copies work on any output format and state the outputs are in
+void FrameGenerator::DrawProgressBar(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* target, uint32_t done, uint32_t total)
+{
+	const auto desc = target->GetDesc();
+	uint32_t pixelSize;
+	uint64_t filled, empty;
+	if (!total || !BarPixels(desc.Format, pixelSize, filled, empty))
+		return;
+
+	const uint32_t thickness = std::max(4u, desc.Height / 180), width = std::max(16u, uint32_t(desc.Width / 5));
+	const uint32_t margin = thickness * 2;
+	if (width + margin > desc.Width || 2 * thickness + margin > desc.Height)
+		return;
+
+	if (!bar.strip || bar.format != desc.Format || bar.width != width || bar.thickness != thickness)
+	{
+		if (bar.strip)
+			DeferredDestroy::Add(std::make_shared<ComPtr<ID3D12Resource>>(std::move(bar.strip)));
+
+		D3D12_RESOURCE_DESC stripDesc{ D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, width, 2 * thickness, 1, 1, desc.Format, { 1, 0 },
+			D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_NONE };
+		auto strip = CreateTexture(device.Get(), stripDesc, D3D12_RESOURCE_STATE_COPY_DEST, L"dlssg-to-xefg progress bar");
+		D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint;
+		UINT64 bytes = 0;
+		device->GetCopyableFootprints(&stripDesc, 0, 1, 0, &footprint, nullptr, nullptr, &bytes);
+
+		ComPtr<ID3D12Resource> upload;
+		D3D12_HEAP_PROPERTIES heap{ D3D12_HEAP_TYPE_UPLOAD };
+		D3D12_RESOURCE_DESC bufferDesc{ D3D12_RESOURCE_DIMENSION_BUFFER, 0, bytes, 1, 1, 1, DXGI_FORMAT_UNKNOWN, { 1, 0 },
+			D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE };
+		uint8_t* data = nullptr;
+		if (!strip || FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bufferDesc,
+			D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload))) || FAILED(upload->Map(0, nullptr, (void**)&data)))
+			return;
+
+		for (uint32_t y = 0; y < 2 * thickness; y++)
+			for (uint32_t x = 0; x < width; x++)
+				memcpy(data + footprint.Footprint.RowPitch * y + x * pixelSize, y < thickness ? &filled : &empty, pixelSize);
+		upload->Unmap(0, nullptr);
+
+		D3D12_TEXTURE_COPY_LOCATION destination{ strip.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
+		D3D12_TEXTURE_COPY_LOCATION source{ upload.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
+		source.PlacedFootprint = footprint;
+		cmdList->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
+		Barrier(cmdList, strip.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+		DeferredDestroy::Add(std::make_shared<ComPtr<ID3D12Resource>>(std::move(upload)));
+
+		bar = { std::move(strip), desc.Format, width, thickness };
+	}
+
+	const uint32_t filledWidth = uint32_t(uint64_t(width) * std::min(done, total) / total);
+	const uint32_t x = margin, y = uint32_t(desc.Height) - margin - thickness;
+	D3D12_TEXTURE_COPY_LOCATION destination{ target, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
+	D3D12_TEXTURE_COPY_LOCATION source{ bar.strip.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
+	Barrier(cmdList, target, OutputState, D3D12_RESOURCE_STATE_COPY_DEST);
+
+	if (filledWidth)
+	{
+		D3D12_BOX box{ 0, 0, 0, filledWidth, thickness, 1 };
+		cmdList->CopyTextureRegion(&destination, x, y, 0, &source, &box);
+	}
+
+	if (filledWidth < width)
+	{
+		D3D12_BOX box{ filledWidth, thickness, 0, width, 2 * thickness, 1 };
+		cmdList->CopyTextureRegion(&destination, x + filledWidth, y, 0, &source, &box);
+	}
+
+	Barrier(cmdList, target, D3D12_RESOURCE_STATE_COPY_DEST, OutputState);
 }
 
 static xefgd_resource_t Subrect(const NGXParameter& params, const char* name, ID3D12Resource* resource)
@@ -308,9 +405,42 @@ static int32_t PickModel(ID3D12Device* device)
 	return xmx && Plugin::options.xmxNetwork ? XeFGXmxModel : XeFGModel;
 }
 
+// int8 wave matrices only replace default network shaders, on native D3D12
+static WaveMatrix::Path PickWaveMatrix(ID3D12Device* device, int32_t model)
+{
+	using Plugin::Xmx;
+	using enum WaveMatrix::Path;
+
+	if (model != XeFGModel || D3D12OnVk::IsDevice(device))
+	{
+		Plugin::amdIntrinsics = Xmx::Unsupported;
+		Plugin::linAlg = Xmx::Unsupported;
+		return None;
+	}
+
+	const auto support = WaveMatrix::Prepare(device);
+	Plugin::amdIntrinsics = support.amdIntrinsics ? Xmx::Supported : Xmx::Unsupported;
+	Plugin::linAlg = support.linAlg ? Xmx::Supported : Xmx::Unsupported;
+
+	switch (Plugin::options.waveMatrices)
+	{
+	case Plugin::WaveMatrices::Auto:
+		return support.amdIntrinsics ? AmdIntrinsics : support.linAlg ? LinAlg : None;
+	case Plugin::WaveMatrices::AmdIntrinsics:
+		return support.amdIntrinsics ? AmdIntrinsics : None;
+	case Plugin::WaveMatrices::LinAlg:
+		return support.linAlg ? LinAlg : None;
+	default:
+		return None;
+	}
+}
+
 bool FrameGenerator::CreateContext()
 {
 	auto newContext = std::make_shared<Context>();
+
+	// XeFG reads the adapter's vendor while creating its context and pipelines
+	RealVendor::Scope realVendor(device.Get());
 
 	// Process wide, they also affect other XeFG contexts. Must happen before the context picks its model
 	XeFG::SetMaxInterpolatedFrames(MaxFrames);
@@ -333,6 +463,9 @@ bool FrameGenerator::CreateContext()
 
 	Log::Info("Creating XeFG context: {}x{}, format: {}, flags: {:X}, ui mode: {}, model: {}", settings.width,
 		settings.height, (uint32_t)settings.format, settings.initFlags, settings.uiMode, settings.model);
+
+	// Init creates the network's pipelines
+	WaveMatrix::Use(settings.waveMatrix, settings.width, settings.height);
 
 	if (auto result = XeFG::Init(newContext->handle, initParams); result != XEFGD_RESULT_SUCCESS)
 	{
@@ -367,6 +500,7 @@ void FrameGenerator::CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const 
 		(params.GetOr<uint32_t>("DLSSG.MvecJittered", 0) ? XEFGD_INIT_FLAG_JITTERED_MV : 0);
 	wanted.uiMode = hudless ? XEFGD_UI_MODE_BACKBUFFER_HUDLESS : XEFGD_UI_MODE_AUTO;
 	wanted.model = PickModel(device.Get());
+	wanted.waveMatrix = PickWaveMatrix(device.Get(), wanted.model);
 
 	if (wanted != settings)
 	{
@@ -435,7 +569,7 @@ void FrameGenerator::CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const 
 }
 
 FrameGenerator::InterpolateResult FrameGenerator::Interpolate(ID3D12GraphicsCommandList* cmdList, D3D12_RESOURCE_DESC outputDesc,
-	uint32_t frameIndex, uint32_t frameCount)
+	uint32_t frameIndex, uint32_t frameCount, float time)
 {
 	if (!context || !context->pairValid)
 		return InterpolateResult::Skipped;
@@ -476,7 +610,10 @@ FrameGenerator::InterpolateResult FrameGenerator::Interpolate(ID3D12GraphicsComm
 	params.firstFrameIndex = frameIndex - 1;
 	params.frameCount = 1;
 
-	auto result = XeFG::Execute(context->handle, cmdList, params);
+	// The network port records its own kernels for the parts of XeFG's network it has
+	NetworkPort::Begin(cmdList, Plugin::options.networkPort ? settings.waveMatrix : WaveMatrix::Path::None);
+	auto result = XeFG::Execute(context->handle, cmdList, params, time);
+	NetworkPort::End();
 
 	if (result == XEFGD_RESULT_SUCCESS)
 		return InterpolateResult::Interpolated;
@@ -499,14 +636,43 @@ NGXResult FrameGenerator::Evaluate(ID3D12GraphicsCommandList* cmdList, const NGX
 	auto output = params.GetOr<ID3D12Resource*>("DLSSG.OutputInterpolated", nullptr);
 	auto outputReal = params.GetOr<ID3D12Resource*>("DLSSG.OutputReal", nullptr);
 
+	// FrameInterpolation.InterpolationTime in (0, 1) places the generated frame instead of
+	// MultiFrameIndex / (MultiFrameCount + 1), like DLSS Enabler. 0 or nothing is the default without a word
+	float time = params.GetOr("FrameInterpolation.InterpolationTime", 0.0f);
+	static bool loggedTime = false;
+	static bool loggedOutside = false;
+
+	if (time > 0.0f && time < 1.0f && XeFG::SupportsTime())
+	{
+		if (!std::exchange(loggedTime, true))
+			Log::Info("FrameInterpolation.InterpolationTime override active (first value {})", time);
+	}
+	else
+	{
+		if (time != 0.0f && !std::exchange(loggedOutside, true))
+		{
+			Log::Warn("FrameInterpolation.InterpolationTime = {} {}, using the default MultiFrameIndex / "
+				"(MultiFrameCount + 1)", time, XeFG::SupportsTime() ? "is outside (0;1)" : "isn't supported");
+		}
+
+		time = 0.0f;
+	}
+
 	if (!backbuffer || !output)
 	{
 		Log::Error("Missing backbuffer or output");
 		return NGX_FAIL_INVALID_PARAMETER;
 	}
 
+	// While the network port's kernels are being created: a bar in the real and the generated frames, only where the
+	// game gets both, else it would blink with every other frame. Never in the back buffer
+	const auto progress = NetworkPort::Progress();
+
 	if (outputReal)
+	{
 		Copy(cmdList, outputReal, OutputState, backbuffer, BackbufferState);
+		DrawProgressBar(cmdList, outputReal, progress.done, progress.total);
+	}
 
 	if (!params.GetOr<uint32_t>("DLSSG.EnableInterp", 1))
 	{
@@ -532,17 +698,20 @@ NGXResult FrameGenerator::Evaluate(ID3D12GraphicsCommandList* cmdList, const NGX
 		CaptureRealFrame(cmdList, params);
 
 		Plugin::Report({ settings.width, settings.height, frameCount,
-			settings.uiMode != XEFGD_UI_MODE_AUTO, settings.model == XeFGXmxModel, context == nullptr,
+			settings.uiMode != XEFGD_UI_MODE_AUTO, settings.model == XeFGXmxModel, settings.waveMatrix, context == nullptr,
 			settings.format == DXGI_FORMAT_R16G16B16A16_FLOAT });
 	}
 
-	const auto result = Interpolate(cmdList, output->GetDesc(), frameIndex, frameCount);
+	const auto result = Interpolate(cmdList, output->GetDesc(), frameIndex, frameCount, time);
 
 	// Without a usable pair (first frame, reset) the real frame is shown again, that's not an error
 	if (result == InterpolateResult::Interpolated)
 		Copy(cmdList, output, OutputState, context->outputs[frameIndex - 1].Get(), OutputState);
 	else
 		Copy(cmdList, output, OutputState, backbuffer, BackbufferState);
+
+	if (outputReal)
+		DrawProgressBar(cmdList, output, progress.done, progress.total);
 
 	return result == InterpolateResult::Failed ? NGX_FAIL : NGX_SUCCESS;
 }
