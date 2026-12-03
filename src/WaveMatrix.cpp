@@ -3,7 +3,12 @@
 #include "NetworkPort.h"
 #include "XeFG.h"
 #include "shaders/XeFGConvLinAlg.h"
+#include "shaders/WaveMatrixSelfTest.h"
+#include "shaders/XeFGConvRdna3.h"
 #include "shaders/XeFGConvWmma.h"
+#ifdef WMMA_EMULATION
+#include "shaders/XeFGConvRdna3Emu.h"
+#endif
 
 #include <Windows.h>
 #include <intrin.h>
@@ -90,6 +95,7 @@ namespace
 	static_assert(sizeof(LinearAlgebraMatrixOperationSupport) == 40);
 
 	using Path = WaveMatrix::Path;
+	using AmdLayout = WaveMatrix::AmdLayout;
 
 	// XeFG 1.3.4's 3x3 conv shaders with 224 channels (12068 bytes) and 64 channels (20832 bytes), by size and DXIL
 	// container digest
@@ -110,6 +116,7 @@ namespace
 	struct Replacement
 	{
 		Path path;
+		AmdLayout layout; // of the AMD intrinsics, None: any
 		size_t xefgSize;
 		const uint8_t* digest;
 		const uint8_t* shader;
@@ -118,17 +125,29 @@ namespace
 	};
 
 	const Replacement Replacements[] = {
-		{ Path::AmdIntrinsics, 12068, Digest224Clamp65536, Conv224Clamp65536, sizeof(Conv224Clamp65536), 0 },
-		{ Path::AmdIntrinsics, 12068, Digest224Clamp131072, Conv224Clamp131072, sizeof(Conv224Clamp131072), 0 },
-		{ Path::AmdIntrinsics, 20832, Digest64Clamp131072, Conv64Clamp131072, sizeof(Conv64Clamp131072), 0 },
-		{ Path::AmdIntrinsics, 20832, Digest64Clamp65536, Conv64Clamp65536, sizeof(Conv64Clamp65536), 0 },
-		{ Path::LinAlg, 12068, Digest224Clamp65536, LinAlgConv224Clamp65536, sizeof(LinAlgConv224Clamp65536), 0 },
-		{ Path::LinAlg, 12068, Digest224Clamp131072, LinAlgConv224Clamp131072, sizeof(LinAlgConv224Clamp131072), 0 },
-		{ Path::LinAlg, 20832, Digest64Clamp131072, LinAlgConv64Clamp131072, sizeof(LinAlgConv64Clamp131072),
+		{ Path::AmdIntrinsics, AmdLayout::Rdna4, 12068, Digest224Clamp65536, Conv224Clamp65536, sizeof(Conv224Clamp65536), 0 },
+		{ Path::AmdIntrinsics, AmdLayout::Rdna4, 12068, Digest224Clamp131072, Conv224Clamp131072, sizeof(Conv224Clamp131072), 0 },
+		{ Path::AmdIntrinsics, AmdLayout::Rdna4, 20832, Digest64Clamp131072, Conv64Clamp131072, sizeof(Conv64Clamp131072), 0 },
+		{ Path::AmdIntrinsics, AmdLayout::Rdna4, 20832, Digest64Clamp65536, Conv64Clamp65536, sizeof(Conv64Clamp65536), 0 },
+		{ Path::AmdIntrinsics, AmdLayout::Rdna3, 12068, Digest224Clamp65536, Rdna3Conv224Clamp65536, sizeof(Rdna3Conv224Clamp65536), 0 },
+		{ Path::AmdIntrinsics, AmdLayout::Rdna3, 12068, Digest224Clamp131072, Rdna3Conv224Clamp131072, sizeof(Rdna3Conv224Clamp131072), 0 },
+		{ Path::AmdIntrinsics, AmdLayout::Rdna3, 20832, Digest64Clamp131072, Rdna3Conv64Clamp131072, sizeof(Rdna3Conv64Clamp131072), 0 },
+		{ Path::AmdIntrinsics, AmdLayout::Rdna3, 20832, Digest64Clamp65536, Rdna3Conv64Clamp65536, sizeof(Rdna3Conv64Clamp65536), 0 },
+#ifdef WMMA_EMULATION
+		{ Path::AmdIntrinsics, AmdLayout::Rdna3Emulated, 12068, Digest224Clamp65536, Rdna3EmuConv224Clamp65536, sizeof(Rdna3EmuConv224Clamp65536), 0 },
+		{ Path::AmdIntrinsics, AmdLayout::Rdna3Emulated, 12068, Digest224Clamp131072, Rdna3EmuConv224Clamp131072, sizeof(Rdna3EmuConv224Clamp131072), 0 },
+		{ Path::AmdIntrinsics, AmdLayout::Rdna3Emulated, 20832, Digest64Clamp131072, Rdna3EmuConv64Clamp131072, sizeof(Rdna3EmuConv64Clamp131072), 0 },
+		{ Path::AmdIntrinsics, AmdLayout::Rdna3Emulated, 20832, Digest64Clamp65536, Rdna3EmuConv64Clamp65536, sizeof(Rdna3EmuConv64Clamp65536), 0 },
+#endif
+		{ Path::LinAlg, AmdLayout::None, 12068, Digest224Clamp65536, LinAlgConv224Clamp65536, sizeof(LinAlgConv224Clamp65536), 0 },
+		{ Path::LinAlg, AmdLayout::None, 12068, Digest224Clamp131072, LinAlgConv224Clamp131072, sizeof(LinAlgConv224Clamp131072), 0 },
+		{ Path::LinAlg, AmdLayout::None, 20832, Digest64Clamp131072, LinAlgConv64Clamp131072, sizeof(LinAlgConv64Clamp131072),
 			LinAlg64MaxPixels },
-		{ Path::LinAlg, 20832, Digest64Clamp65536, LinAlgConv64Clamp65536, sizeof(LinAlgConv64Clamp65536),
+		{ Path::LinAlg, AmdLayout::None, 20832, Digest64Clamp65536, LinAlgConv64Clamp65536, sizeof(LinAlgConv64Clamp65536),
 			LinAlg64MaxPixels },
 	};
+
+	std::atomic<AmdLayout> amdLayout = AmdLayout::None;
 
 	constexpr size_t SlotCreateComputePipelineState = 11;
 	constexpr size_t SlotCreateRootSignature = 16;
@@ -163,7 +182,7 @@ namespace
 
 		for (const auto& r : Replacements)
 		{
-			if (r.path == path && size == r.xefgSize &&
+			if (r.path == path && (r.layout == AmdLayout::None || r.layout == amdLayout) && size == r.xefgSize &&
 				memcmp(static_cast<const uint8_t*>(blob) + 4, r.digest, sizeof(Digest224Clamp65536)) == 0)
 				return r.maxPixels && framePixels > r.maxPixels ? nullptr : &r;
 		}
@@ -241,6 +260,162 @@ namespace
 		return factory;
 	}
 
+	const char* LayoutName(AmdLayout layout)
+	{
+		return layout == AmdLayout::Rdna4 ? "RDNA4 (8 K bytes per lane)" :
+			layout == AmdLayout::Rdna3 ? "RDNA3 (16 K bytes per lane)" :
+			layout == AmdLayout::Rdna3Emulated ? "RDNA3, emulated with wave reads" : "none";
+	}
+
+	// Elements of 256 that one int8 16x16x16 multiply-accumulate of fixed pseudo-random signed data gives right on
+	// device, run with the register layout the kernels assume (shaders/WaveMatrixSelfTest.hlsl), -1 if the test
+	// couldn't run. Uses its own compute queue and small buffers, all released afterwards. forceFail checks against
+	// a wrong reference
+	int AmdLayoutMatches(ID3D12Device* device, const uint8_t* blob, size_t blobSize, bool forceFail)
+	{
+		int8_t a[256], b[256];
+		int32_t c[256], expected[256];
+		uint32_t state = 0x12345678;
+		auto next = [&state] { return state = state * 1664525u + 1013904223u; };
+
+		for (int i = 0; i < 256; i++)
+		{
+			a[i] = static_cast<int8_t>(next() >> 24);
+			b[i] = static_cast<int8_t>(next() >> 24);
+			c[i] = static_cast<int32_t>((next() >> 16) % 10001) - 5000;
+		}
+
+		for (int i = 0; i < 16; i++)
+		{
+			for (int j = 0; j < 16; j++)
+			{
+				int32_t sum = c[i * 16 + j] + (forceFail ? 1 : 0);
+				for (int k = 0; k < 16; k++)
+					sum += a[i * 16 + k] * b[j * 16 + k];
+				expected[i * 16 + j] = sum;
+			}
+		}
+
+		const auto buffer = [device](UINT64 size, D3D12_HEAP_TYPE heap, D3D12_RESOURCE_FLAGS flags,
+			D3D12_RESOURCE_STATES state, ComPtr<ID3D12Resource>& resource)
+			{
+				const D3D12_HEAP_PROPERTIES properties{ heap };
+				const D3D12_RESOURCE_DESC desc{ D3D12_RESOURCE_DIMENSION_BUFFER, 0, size, 1, 1, 1, DXGI_FORMAT_UNKNOWN,
+					{ 1, 0 }, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, flags };
+				return device->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr,
+					IID_PPV_ARGS(&resource));
+			};
+
+		ComPtr<ID3D12RootSignature> rootSignature;
+		ComPtr<ID3D12PipelineState> pipeline;
+		ComPtr<ID3D12CommandQueue> queue;
+		ComPtr<ID3D12CommandAllocator> allocator;
+		ComPtr<ID3D12GraphicsCommandList> list;
+		ComPtr<ID3D12Fence> fence;
+		ComPtr<ID3D12Resource> input, output, readback;
+		const D3D12_COMMAND_QUEUE_DESC queueDesc{ D3D12_COMMAND_LIST_TYPE_COMPUTE };
+		const D3D12_COMPUTE_PIPELINE_STATE_DESC pipelineDesc{ nullptr, { blob, blobSize } };
+		HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+
+		// Runs f unless an earlier step failed, remembering the first failing step
+		HRESULT hr = event ? S_OK : E_FAIL;
+		const char* stage = event ? "" : "event";
+		const auto step = [&hr, &stage](const char* what, auto&& f)
+			{
+				if (SUCCEEDED(hr) && FAILED(hr = f()))
+					stage = what;
+			};
+
+		step("root signature", [&] { return device->CreateRootSignature(0, blob, blobSize, IID_PPV_ARGS(&rootSignature)); });
+		step("pipeline", [&]
+			{
+				auto desc = pipelineDesc;
+				desc.pRootSignature = rootSignature.Get();
+				return device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pipeline));
+			});
+		step("queue", [&] { return device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue)); });
+		step("allocator", [&] { return device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE, IID_PPV_ARGS(&allocator)); });
+		step("list", [&] { return device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, allocator.Get(), pipeline.Get(),
+			IID_PPV_ARGS(&list)); });
+		step("fence", [&] { return device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)); });
+		step("input buffer", [&] { return buffer(1536, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE,
+			D3D12_RESOURCE_STATE_GENERIC_READ, input); });
+		step("output buffer", [&] { return buffer(1024, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+			D3D12_RESOURCE_STATE_UNORDERED_ACCESS, output); });
+		step("readback buffer", [&] { return buffer(1024, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE,
+			D3D12_RESOURCE_STATE_COPY_DEST, readback); });
+
+		bool finished = false;
+		int matches = -1;
+
+		if (SUCCEEDED(hr))
+		{
+			void* mapped = nullptr;
+			stage = "input upload";
+			hr = input->Map(0, nullptr, &mapped);
+
+			if (SUCCEEDED(hr))
+			{
+				memcpy(mapped, a, 256);
+				memcpy(static_cast<uint8_t*>(mapped) + 256, b, 256);
+				memcpy(static_cast<uint8_t*>(mapped) + 512, c, 1024);
+				input->Unmap(0, nullptr);
+
+				D3D12_RESOURCE_BARRIER barrier{ D3D12_RESOURCE_BARRIER_TYPE_TRANSITION };
+				barrier.Transition = { output.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+					D3D12_RESOURCE_STATE_COPY_SOURCE };
+				list->SetComputeRootSignature(rootSignature.Get());
+				list->SetComputeRootShaderResourceView(0, input->GetGPUVirtualAddress());
+				list->SetComputeRootUnorderedAccessView(1, output->GetGPUVirtualAddress());
+				list->Dispatch(1, 1, 1);
+				list->ResourceBarrier(1, &barrier);
+				list->CopyResource(readback.Get(), output.Get());
+				hr = list->Close();
+			}
+
+			if (SUCCEEDED(hr))
+			{
+				ID3D12CommandList* lists[] = { list.Get() };
+				queue->ExecuteCommandLists(1, lists);
+				hr = queue->Signal(fence.Get(), 1);
+			}
+
+			stage = "submit";
+			if (SUCCEEDED(hr)) hr = fence->SetEventOnCompletion(1, event);
+
+			if (SUCCEEDED(hr))
+			{
+				finished = WaitForSingleObject(event, 5000) == WAIT_OBJECT_0;
+				stage = finished ? "readback" : "GPU wait timeout";
+
+				if (finished && SUCCEEDED(hr = device->GetDeviceRemovedReason()) &&
+					SUCCEEDED(hr = readback->Map(0, nullptr, &mapped)))
+				{
+					const auto* result = static_cast<const int32_t*>(mapped);
+					matches = 0;
+					for (int i = 0; i < 256; i++)
+						matches += result[i] == expected[i];
+					readback->Unmap(0, nullptr);
+				}
+			}
+		}
+
+		if (matches < 0)
+			Log::Warn("Wave matrices: AMD intrinsics self-test couldn't run ({:X}{}{})", (uint32_t)hr,
+				*stage ? " at " : "", stage);
+
+		// The GPU may still be using them when it didn't finish: leaked on purpose
+		if (!finished && SUCCEEDED(hr))
+		{
+			rootSignature.Detach(); pipeline.Detach(); queue.Detach(); allocator.Detach(); list.Detach();
+			fence.Detach(); input.Detach(); output.Detach(); readback.Detach();
+		}
+		else if (event)
+			CloseHandle(event);
+
+		return matches;
+	}
+
 	// int8 16x16x16 WMMA through AMD's driver extension, enabled on device
 	bool EnableAmdIntrinsics(ID3D12Device* device)
 	{
@@ -285,7 +460,72 @@ namespace
 			return false;
 		}
 
-		return true;
+		// DLSSG_TO_XEFG_WMMA_LAYOUT=rdna4 / rdna3 / rdna3emu uses that layout without detecting it (rdna3emu: the
+		// kernels that compute RDNA3's with wave reads, only in builds with WMMA_EMULATION)
+		char setting[16]{};
+		if (GetEnvironmentVariableA("DLSSG_TO_XEFG_WMMA_LAYOUT", setting, sizeof(setting)))
+		{
+			const bool rdna4 = strcmp(setting, "rdna4") == 0, rdna3 = strcmp(setting, "rdna3") == 0;
+#ifdef WMMA_EMULATION
+			const bool emulated = strcmp(setting, "rdna3emu") == 0;
+#else
+			const bool emulated = false;
+#endif
+			if (rdna4 || rdna3 || emulated)
+			{
+				amdLayout = rdna4 ? AmdLayout::Rdna4 : rdna3 ? AmdLayout::Rdna3 : AmdLayout::Rdna3Emulated;
+				Log::Info("Wave matrices: AMD intrinsics layout {} (DLSSG_TO_XEFG_WMMA_LAYOUT={})", LayoutName(amdLayout),
+					setting);
+				return true;
+			}
+
+			Log::Warn("Wave matrices: DLSSG_TO_XEFG_WMMA_LAYOUT={} isn't available in this build, detecting", setting);
+		}
+
+		char selfTest[8]{};
+		const bool skip = GetEnvironmentVariableA("DLSSG_TO_XEFG_WMMA_SELFTEST", selfTest, sizeof(selfTest)) &&
+			selfTest[0] == '0';
+		const bool forceFail = strcmp(selfTest, "fail") == 0;
+
+		if (skip)
+		{
+			amdLayout = AmdLayout::Rdna4;
+			Log::Info("Wave matrices: AMD intrinsics self-test off (DLSSG_TO_XEFG_WMMA_SELFTEST=0), RDNA4 layout assumed");
+			return true;
+		}
+
+		LARGE_INTEGER start, end, frequency;
+		QueryPerformanceFrequency(&frequency);
+		QueryPerformanceCounter(&start);
+		int matches = AmdLayoutMatches(device, WaveMatrixSelfTest, sizeof(WaveMatrixSelfTest), forceFail);
+		AmdLayout found = matches == 256 ? AmdLayout::Rdna4 : AmdLayout::None;
+
+		if (matches >= 0 && found == AmdLayout::None)
+		{
+			const int rdna4Matches = matches;
+			matches = AmdLayoutMatches(device, WaveMatrixSelfTestRdna3, sizeof(WaveMatrixSelfTestRdna3), forceFail);
+			found = matches == 256 ? AmdLayout::Rdna3 : AmdLayout::None;
+			matches = std::max(matches, rdna4Matches);
+		}
+
+		QueryPerformanceCounter(&end);
+		Log::Info("Wave matrices: AMD intrinsics self-test took {:.1f} ms", (end.QuadPart - start.QuadPart) * 1000.0 /
+			frequency.QuadPart);
+
+		if (found != AmdLayout::None)
+		{
+			amdLayout = found;
+			Log::Info("Wave matrices: AMD intrinsics layout {}", LayoutName(found));
+			return true;
+		}
+
+		if (matches >= 0)
+			Log::Warn("Wave matrices: AMD's int8 wave matrices have another layout on this GPU (best {} of 256 matched "
+				"of the RDNA4 and RDNA3 layouts), not used", matches);
+		else
+			Log::Warn("Wave matrices: AMD's int8 wave matrices can't be verified on this GPU, not used");
+
+		return false;
 	}
 
 	// Shader Model 6.10 with int8 16x16x16 wave32 matrices: the shaders' A, B and accumulator matrices and their
@@ -376,6 +616,11 @@ WaveMatrix::Support WaveMatrix::Prepare(ID3D12Device* device)
 		}();
 
 	return support;
+}
+
+WaveMatrix::AmdLayout WaveMatrix::Layout()
+{
+	return amdLayout;
 }
 
 bool WaveMatrix::HasAmdExtension(ID3D12Device* device)

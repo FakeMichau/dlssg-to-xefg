@@ -56,10 +56,13 @@ StructuredBuffer<int4> Bias : register(t2);
 StructuredBuffer<int4> NegScale : register(t3);
 cbuffer Constants : register(b0) { uint4 c0; uint4 c1; uint4 c2; };
 
+groupshared uint LDS[WAVES * 256];
+
+#if RDNA3
+#include "AmdRdna3.hlsli"
+#else
 // AMD's shader intrinsics: magic atomics on this UAV, which the driver replaces (AmdExtD3DShaderIntrinsics protocol)
 RWByteAddressBuffer AmdExtD3DShaderIntrinsicsUAV : register(u0, space2147420894);
-
-groupshared uint LDS[WAVES * 256];
 
 uint AmdMagic(uint opcode, uint phase, uint data, uint arg0, uint arg1)
 {
@@ -92,6 +95,7 @@ void MatMulAccI8(uint2 a, uint2 b, inout uint c[8])
 	[unroll] for (uint r = 0; r < 8; r++)
 		c[r] = AmdMagic(MulAcc, 2, MatrixIO(r % 4, r / 4, 0), 0, 0);
 }
+#endif
 
 int Requant(int v, int negScale)
 {
@@ -156,7 +160,11 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 		[unroll] for (uint n = 0; n < NPW; n++)
 		{
 			const uint oc = (ng * NPW + n) * 16 + m;
+#if RDNA3
+			wbase[n] = (oc / G) * CHUNKS * 9 * G + ((oc % G) / 4) * 36;
+#else
 			wbase[n] = (oc / G) * CHUNKS * 9 * G + ((oc % G) / 4) * 36 + 2 * h;
+#endif
 			wj[n] = oc % 4;
 			const uint bias = part == 0 && active ? Bias[oc / 4][oc % 4] : 0;
 			[unroll] for (uint r = 0; r < 8; r++)
@@ -172,16 +180,31 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 				const bool inside = x >= 0 && uint(x) < W && y >= 1 && y < H + 1;
 				[unroll] for (uint ic0 = 0; ic0 < CHUNKS; ic0 += UB)
 				{
+#if RDNA3
+					uint4 a[UB];
+					uint4 b[UB][NPW];
+#else
 					uint2 a[UB];
 					uint2 b[UB][NPW];
+#endif
 					[unroll] for (uint u = 0; u < UB; u++)
 					{
+#if RDNA3
+						a[u] = inside ? uint4(LoadInput(x, y, ic0 + u, 0), LoadInput(x, y, ic0 + u, 1)) : 0;
+						[unroll] for (uint n = 0; n < NPW; n++)
+						{
+							const uint w = wbase[n] + (ic0 + u) * 9 * G + tap * 4;
+							b[u][n] = uint4(Weights[w].v[wj[n]], Weights[w + 1].v[wj[n]], Weights[w + 2].v[wj[n]],
+								Weights[w + 3].v[wj[n]]);
+						}
+#else
 						a[u] = inside ? LoadInput(x, y, ic0 + u, h) : 0;
 						[unroll] for (uint n = 0; n < NPW; n++)
 						{
 							const uint w = wbase[n] + (ic0 + u) * 9 * G + tap * 4;
 							b[u][n] = uint2(Weights[w].v[wj[n]], Weights[w + 1].v[wj[n]]);
 						}
+#endif
 					}
 					[unroll] for (uint u = 0; u < UB; u++)
 						[unroll] for (uint n = 0; n < NPW; n++)
@@ -195,7 +218,11 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 			const uint nt = ng * NPW + n;
 			GroupMemoryBarrierWithGroupSync();
 			[unroll] for (uint r = 0; r < 8; r++)
+#if RDNA3
+				LDS[wave * 256 + TileChannel(r) * 16 + m] = c[n][r];
+#else
 				LDS[wave * 256 + (h * 8 + r) * 16 + m] = c[n][r];
+#endif
 			GroupMemoryBarrierWithGroupSync();
 
 			const uint px = ct * 16 + m;

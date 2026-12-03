@@ -64,6 +64,9 @@ typedef Matrix<ComponentType::I32, 16, 16, MatrixUse::Accumulator, MatrixScope::
 groupshared uint LDS[WAVES * 512];
 #else
 #define RS1 RS ", UAV(u0, space=2147420894)"
+#if RDNA3
+#include "AmdRdna3.hlsli"
+#else
 RWByteAddressBuffer AmdExtD3DShaderIntrinsicsUAV : register(u0, space2147420894);
 
 uint AmdMagic(uint opcode, uint phase, uint data, uint arg0, uint arg1)
@@ -99,6 +102,7 @@ void MatMulAccI8(uint2 a, uint2 b, inout uint c[8])
 }
 struct Acc { uint v[8]; };
 #endif
+#endif
 
 // Dispatch ceil(k1 * OH / WAVES) groups
 [RootSignature(RS1)]
@@ -112,9 +116,16 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 	const uint tx = unit % k1, y = unit / k1;
 	const uint x = tx * 16 + lane % 16, half = lane / 16;
 
+#if RDNA3
+	// All 16 K bytes (taps 2k, 2k + 1) of the lane's pixel
+	uint4 b[5];
+	[unroll] for (uint k = 0; k < 5; k++)
+		b[k] = uint4(Input16432(x, y, 2 * k), Input16432(x, y, 2 * k + 1));
+#else
 	uint2 b[5];
 	[unroll] for (uint k = 0; k < 5; k++)
 		b[k] = Input16432(x, y, 2 * k + half);
+#endif
 
 #if LINALG
 	const uint base = wave * 512;
@@ -140,7 +151,11 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 		[unroll] for (uint r = 0; r < 8; r++)
 			c[n].v[r] = 0;
 		[unroll] for (uint k = 0; k < 5; k++)
+#if RDNA3
+			MatMulAccI8(Wt.Load4(((n * 16 + lane % 16) * 10 + 2 * k) * 8), b[k], c[n].v);
+#else
 			MatMulAccI8(Wt.Load2(((n * 16 + lane % 16) * 10 + 2 * k + half) * 8), b[k], c[n].v);
+#endif
 	}
 #endif
 
@@ -149,11 +164,17 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 	[unroll] for (uint n = 0; n < 2; n++)
 	{
 		uint o[2] = { 0, 0 };
+#if RDNA3
+		int sums[8];
+		Channels8(c[n].v, sums);
+#endif
 		[unroll] for (uint r = 0; r < 8; r++)
 		{
 			const uint oc = n * 16 + half * 8 + r;
 #if LINALG
 			const int s = int(LDS[base + n * 256 + (lane % 16) * 16 + half * 8 + r]);
+#elif RDNA3
+			const int s = sums[r];
 #else
 			const int s = int(c[n].v[r]);
 #endif

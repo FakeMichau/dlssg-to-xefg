@@ -33,10 +33,15 @@ refine_configs = {
 }
 
 
-def port_convs(path, linalg):
-    variants = {f"PortConv{path}{layer}{size}": f"{defines} {configs[linalg]} -DLINALG={linalg}"
+# Kernels for the RDNA3 layout of AMD's wave matrices (src/shaders/AmdRdna3.hlsli) take the AMD intrinsics' (linalg 0)
+# tile configurations; "Rdna3Emu" ones compute it with wave reads instead, to check them on any GPU
+rdna3_defines = {"Rdna3": "-DRDNA3=1", "Rdna3Emu": "-DRDNA3=1 -DEMULATE_RDNA3=1"}
+
+
+def port_convs(path, linalg, extra=""):
+    variants = {f"PortConv{path}{layer}{size}": f"{defines} {configs[linalg]} -DLINALG={linalg} {extra}".rstrip()
                 for layer, defines in port_layers.items() for size, configs in port_configs.items()}
-    variants.update({f"PortConv{path}{layer}{size}": f"{defines} {configs[linalg]} -DKSPLIT=1 -DLINALG={linalg}"
+    variants.update({f"PortConv{path}{layer}{size}": f"{defines} {configs[linalg]} -DKSPLIT=1 -DLINALG={linalg} {extra}".rstrip()
                      for layer, (defines, sizes) in refine_configs.items() for size, configs in sizes.items()})
     return variants
 
@@ -61,10 +66,10 @@ unet_configs = {
 }
 
 
-def unet_convs(path, linalg):
+def unet_convs(path, linalg, extra="", configs_of=None):
     """The U-Net's kernels (one per distinct define set) and the table NetworkPort.cpp picks them from"""
     variants, rows = {}, []
-    for configs in unet_configs[path]:
+    for configs in unet_configs[configs_of or path]:
         row = []
         for i, config in enumerate(configs.split()):
             fused = config.startswith("F")
@@ -72,7 +77,7 @@ def unet_convs(path, linalg):
             cin, cout, kind, lo = unet_layers[i]
             defines = (f"-DCIN={cin} -DCOUT={cout} -DPOOL={int(kind == 'pool')} -DIN_TEX={int(i == 0)} "
                        f"-DOUT_TEX={int(i == 11)} -DUP={int(fused)} -DSKIP_TEX={int(fused and i == 11)} -DLO={lo} "
-                       f"-DLINALG={linalg} -DMT={mt} -DNT={nt} -DWAVES={waves} -DKSPLIT=1 -DBATCH={batch}")
+                       f"-DLINALG={linalg} -DMT={mt} -DNT={nt} -DWAVES={waves} -DKSPLIT=1 -DBATCH={batch}{extra}")
             name = next((n for n, d in variants.items() if d == defines), f"PortUNet{path}{len(variants)}")
             variants[name] = defines
             row.append(f"{{ {name}, sizeof({name}), {mt}, {nt}, {waves}, {str(fused).lower()} }}")
@@ -99,6 +104,7 @@ headers = {
         "LinAlgConv64Clamp65536": "-DIN_TEXEL=4 -DOUT_TEXEL=4 -DCHUNKS=4 -DZGROUPS=4 -DCLAMP=65536 -DWAVES=2 -DKSPLIT=1",
         "LinAlgConv64Clamp131072": "-DIN_TEXEL=4 -DOUT_TEXEL=4 -DCHUNKS=4 -DZGROUPS=4 -DCLAMP=131072 -DWAVES=2 -DKSPLIT=1",
     }),
+    "WaveMatrixSelfTest.h": ("WaveMatrixSelfTest.hlsl", "cs_6_6", "dxc", {"WaveMatrixSelfTest": "", "WaveMatrixSelfTestRdna3": "-DRDNA3=1"}),
     "PortCoarse.h": ("PortCoarse.hlsl", "cs_6_6", "dxc", {
         "PortCoarseIn": "-DKIND=0", "PortCoarseHead": "-DKIND=3", "PortRepack6468": "-DKIND=10",
         "PortRepackConv": "-DKIND=11", "PortRepackParams": "-DKIND=12", "PortRepackHead": "-DKIND=13",
@@ -115,6 +121,18 @@ headers = {
     "PortUNetAgs.h": ("PortUNetConv.hlsl", "cs_6_6", "dxc", *unet_convs("Ags", 0)),
     "PortUNetLinAlg.h": ("PortUNetConv.hlsl", "cs_6_10", sm610, *unet_convs("LinAlg", 1)),
 }
+for layout, defines in rdna3_defines.items():
+    headers.update({
+        f"PortConv{layout}.h": ("PortConv.hlsl", "cs_6_6", "dxc", port_convs(layout, 0, defines)),
+        f"PortRefine{layout}.h": ("PortRefine.hlsl", "cs_6_6", "dxc", {f"PortRefineIn{layout}": f"-DKIND=1 -DLINALG=0 {defines}"}),
+        f"PortUNet{layout}.h": ("PortUNetConv.hlsl", "cs_6_6", "dxc", *unet_convs(layout, 0, " " + defines, "Ags")),
+        f"XeFGConv{layout}.h": ("XeFGConvWmma.hlsl", "cs_6_6", "dxc", {
+            f"{layout}Conv224Clamp65536": f"-DIN_TEXEL=2 -DOUT_TEXEL=2 -DCHUNKS=14 -DZGROUPS=28 -DCLAMP=65536 {defines}",
+            f"{layout}Conv224Clamp131072": f"-DIN_TEXEL=2 -DOUT_TEXEL=2 -DCHUNKS=14 -DZGROUPS=28 -DCLAMP=131072 {defines}",
+            f"{layout}Conv64Clamp65536": f"-DIN_TEXEL=4 -DOUT_TEXEL=4 -DCHUNKS=4 -DZGROUPS=4 -DCLAMP=65536 -DWAVES=2 -DKSPLIT=1 {defines}",
+            f"{layout}Conv64Clamp131072": f"-DIN_TEXEL=4 -DOUT_TEXEL=4 -DCHUNKS=4 -DZGROUPS=4 -DCLAMP=131072 -DWAVES=2 -DKSPLIT=1 {defines}",
+        }),
+    })
 
 only = sys.argv[1:]
 for header, (hlsl, target, dxc, variants, *extra) in headers.items():

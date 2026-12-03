@@ -130,6 +130,8 @@ using namespace dx::linalg;
 typedef Matrix<ComponentType::I8, 16, 16, MatrixUse::A, MatrixScope::Wave> MatA;
 typedef Matrix<ComponentType::I8, 16, 16, MatrixUse::B, MatrixScope::Wave> MatB;
 typedef Matrix<ComponentType::I32, 16, 16, MatrixUse::Accumulator, MatrixScope::Wave> MatC;
+#elif RDNA3
+#include "AmdRdna3.hlsli"
 #else
 RWByteAddressBuffer AmdExtD3DShaderIntrinsicsUAV : register(u0, space2147420894);
 
@@ -235,6 +237,18 @@ uint4 Input(uint cb, int x, int y)
 	[unroll] for (uint n_ = 0; n_ < NT; n_++) c[m_][n_].MultiplyAccumulate(src##W[u_][n_], src##X[u_][m_]);
 #define DECL(name) MatA name##W[BATCH][NT]; MatB name##X[BATCH][MT];
 #else
+#if RDNA3
+#if STAGE
+#define LOADX(s_, m_) uint4(Stage[S_OFF(s_, m_) + loS], Stage[S_OFF(s_, m_) + loS + 1], Stage[S_OFF(s_, m_) + loS + 2], \
+	Stage[S_OFF(s_, m_) + loS + 3])
+#else
+#define LOADX(s_, m_) In.Load4(A_OFF(s_, m_) + loX)
+#endif
+#define LOAD(dst, s_) [unroll] for (uint u_ = 0; u_ < BATCH; u_++) { \
+	[unroll] for (uint n_ = 0; n_ < NT; n_++) dst##W[u_][n_] = Wt.Load4(W_OFF(STEP(s_, u_), n_) + lo); \
+	[unroll] for (uint m_ = 0; m_ < MT; m_++) dst##X[u_][m_] = LOADX(STEP(s_, u_), m_); }
+#define DECL(name) uint4 name##W[BATCH][NT]; uint4 name##X[BATCH][MT];
+#else
 #if STAGE
 #define LOADX(s_, m_) uint2(Stage[S_OFF(s_, m_) + loS], Stage[S_OFF(s_, m_) + loS + 1])
 #else
@@ -243,10 +257,13 @@ uint4 Input(uint cb, int x, int y)
 #define LOAD(dst, s_) [unroll] for (uint u_ = 0; u_ < BATCH; u_++) { \
 	[unroll] for (uint n_ = 0; n_ < NT; n_++) dst##W[u_][n_] = Wt.Load2(W_OFF(STEP(s_, u_), n_) + lo); \
 	[unroll] for (uint m_ = 0; m_ < MT; m_++) dst##X[u_][m_] = LOADX(STEP(s_, u_), m_); }
+#define DECL(name) uint2 name##W[BATCH][NT]; uint2 name##X[BATCH][MT];
+#endif
 #define MMA(src) [unroll] for (uint u_ = 0; u_ < BATCH; u_++) [unroll] for (uint m_ = 0; m_ < MT; m_++) \
 	[unroll] for (uint n_ = 0; n_ < NT; n_++) MatMulAccI8(src##W[u_][n_], src##X[u_][m_], c[m_][n_].v);
-#define DECL(name) uint2 name##W[BATCH][NT]; uint2 name##X[BATCH][MT];
+#if !RDNA3
 struct Acc { uint v[8]; };
+#endif
 #endif
 
 [RootSignature(RS)]
@@ -261,7 +278,11 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 	const uint unitAll = gid.x * (WAVES / KSPLIT) + slot;
 	const uint unit = min(unitAll, unitsX * rows - 1);
 	const uint ux = unit % unitsX, row = unit / unitsX;
+#if RDNA3
+	const uint lo = (lane % 16) * 16, loX = lo, loS = (lane % 16) * 4;
+#else
 	const uint lo = (lane % 16) * 16 + (lane / 16) * 8, loX = lo, loS = (lane % 16) * 4 + (lane / 16) * 2;
+#endif
 
 #if STAGE
 	// Stage the unit's input pixels: rows TILE_Y(0) - 1 .., columns TILE_X(0) - 1 ..
@@ -315,7 +336,11 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 			c[m][n].Store(LDS, base, 16, MatrixLayout::ColMajor);
 #else
 			[unroll] for (uint r = 0; r < 8; r++)
+#if RDNA3
+				LDS[base + (lane % 16) * 16 + TileChannel(r)] = c[m][n].v[r];
+#else
 				LDS[base + (lane % 16) * 16 + (lane / 16) * 8 + r] = c[m][n].v[r];
+#endif
 #endif
 		}
 	GroupMemoryBarrierWithGroupSync();
@@ -350,8 +375,16 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 	[unroll] for (uint m = 0; m < MT; m++)
 	{
 		uint2 o = 0;
+#if RDNA3
+		int s8[8];
+		Channels8(c[m][0].v, s8);
+#endif
 		[unroll] for (uint r = 0; r < 8; r++)
+#if RDNA3
+			o[r / 4] |= Requant(s8[r], (lane / 16) * 8 + r) << (8 * (r % 4));
+#else
 			o[r / 4] |= Requant(int(c[m][0].v[r]), (lane / 16) * 8 + r) << (8 * (r % 4));
+#endif
 		const uint2 p = WaveReadLaneAt(o, lane ^ 16);
 		const uint x = TILE_X(m) + lane % 16, y = TILE_Y(m);
 		if (unitInside && x < outW && y < outH)
@@ -383,6 +416,8 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 #if USE_LDS
 		[unroll] for (uint r = 0; r < 8; r++)
 			SUM(m, n, lane % 16, (lane / 16) * 8 + r, s8[r])
+#elif RDNA3
+		Channels8(c[m][n].v, s8);
 #else
 		[unroll] for (uint r = 0; r < 8; r++)
 			s8[r] = int(c[m][n].v[r]);

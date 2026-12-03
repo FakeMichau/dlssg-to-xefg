@@ -4,10 +4,18 @@
 #include "shaders/PortCoarse.h"
 #include "shaders/PortConvAgs.h"
 #include "shaders/PortConvLinAlg.h"
+#include "shaders/PortConvRdna3.h"
 #include "shaders/PortRefine.h"
 #include "shaders/PortRefineLinAlg.h"
+#include "shaders/PortRefineRdna3.h"
 #include "shaders/PortUNetAgs.h"
 #include "shaders/PortUNetLinAlg.h"
+#include "shaders/PortUNetRdna3.h"
+#ifdef WMMA_EMULATION
+#include "shaders/PortConvRdna3Emu.h"
+#include "shaders/PortRefineRdna3Emu.h"
+#include "shaders/PortUNetRdna3Emu.h"
+#endif
 #include "shaders/PortUNetUp.h"
 
 #include <Windows.h>
@@ -507,8 +515,62 @@ namespace
 			PORT_CONV(PortConvAgs, In64), PORT_CONV(PortConvAgs, Stride2In32) };
 		static constexpr Blob linAlg[4][3] = { PORT_CONV(PortConvLinAlg, In224), PORT_CONV(PortConvLinAlg, Stride2In112),
 			PORT_CONV(PortConvLinAlg, In64), PORT_CONV(PortConvLinAlg, Stride2In32) };
+		static constexpr Blob rdna3[4][3] = { PORT_CONV(PortConvRdna3, In224), PORT_CONV(PortConvRdna3, Stride2In112),
+			PORT_CONV(PortConvRdna3, In64), PORT_CONV(PortConvRdna3, Stride2In32) };
+#ifdef WMMA_EMULATION
+		static constexpr Blob rdna3Emu[4][3] = { PORT_CONV(PortConvRdna3Emu, In224),
+			PORT_CONV(PortConvRdna3Emu, Stride2In112), PORT_CONV(PortConvRdna3Emu, In64),
+			PORT_CONV(PortConvRdna3Emu, Stride2In32) };
+#endif
 #undef PORT_CONV
-		return (path == Path::LinAlg ? linAlg : ags)[int(kind)][sizeClass];
+		if (path == Path::LinAlg)
+			return linAlg[int(kind)][sizeClass];
+		switch (WaveMatrix::Layout())
+		{
+		case WaveMatrix::AmdLayout::Rdna3:
+			return rdna3[int(kind)][sizeClass];
+#ifdef WMMA_EMULATION
+		case WaveMatrix::AmdLayout::Rdna3Emulated:
+			return rdna3Emu[int(kind)][sizeClass];
+#endif
+		default:
+			return ags[int(kind)][sizeClass];
+		}
+	}
+
+	// The AMD intrinsics' refinement input kernel for the register layout found
+	Blob RefineInBlob()
+	{
+		switch (WaveMatrix::Layout())
+		{
+		case WaveMatrix::AmdLayout::Rdna3:
+			return B(PortRefineInRdna3);
+#ifdef WMMA_EMULATION
+		case WaveMatrix::AmdLayout::Rdna3Emulated:
+			return B(PortRefineInRdna3Emu);
+#endif
+		default:
+			return B(PortRefineInAgs);
+		}
+	}
+
+	// The U-Net's kernels per size class and layer
+	const PortUNetVariant (*UNetVariants(Path path))[12]
+	{
+		if (path == Path::LinAlg)
+			return PortUNetLinAlgLayers;
+
+		switch (WaveMatrix::Layout())
+		{
+		case WaveMatrix::AmdLayout::Rdna3:
+			return PortUNetRdna3Layers;
+#ifdef WMMA_EMULATION
+		case WaveMatrix::AmdLayout::Rdna3Emulated:
+			return PortUNetRdna3EmuLayers;
+#endif
+		default:
+			return PortUNetAgsLayers;
+		}
 	}
 
 	// Moves the port to a device. Its kernels come from the worker as they're needed (Ready)
@@ -820,7 +882,7 @@ namespace
 				return Result::Failed;
 
 		const int sizeClass = RefineSizeClass(w1);
-		const Blob in = r.path == Path::LinAlg ? B(PortRefineInLinAlg) : B(PortRefineInAgs);
+		const Blob in = r.path == Path::LinAlg ? B(PortRefineInLinAlg) : RefineInBlob();
 		const Blob convDown = ConvBlob(r.path, ConvKind::Stride2In32, sizeClass);
 		const Blob conv = ConvBlob(r.path, ConvKind::In64, sizeClass);
 		if (!Ready(device.Get(), { B(PortRefineHead), B(PortRepack16432), B(PortRepackConv), B(PortRepackParams), in,
@@ -949,7 +1011,7 @@ namespace
 		// layer's input size for the pooling ones and the output size for the others
 		const uint32_t W = (*k[0])[0], H = (*k[0])[1];
 		const int sizeClass = UNetSizeClass(W, H);
-		const auto& variants = (r.path == Path::LinAlg ? PortUNetLinAlgLayers : PortUNetAgsLayers)[sizeClass];
+		const auto& variants = UNetVariants(r.path)[sizeClass];
 		auto& part = port.unet;
 		auto& t = part.tensors;
 		uint32_t widths[UNetLayers], heights[UNetLayers];
