@@ -175,7 +175,6 @@ namespace
 	std::atomic_bool partOff[Parts];
 
 	// Command list methods, hooked process wide; they only do something on the list and thread XeFG records into
-	template <class T> struct Original;
 	using SetPipelineStateFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, ID3D12PipelineState*);
 	using SetRootSignatureFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, ID3D12RootSignature*);
 	using SetTableFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, D3D12_GPU_DESCRIPTOR_HANDLE);
@@ -185,14 +184,46 @@ namespace
 	using DispatchFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, UINT, UINT);
 	using BarrierFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, const D3D12_RESOURCE_BARRIER*);
 
-	SetPipelineStateFn setPipelineState;
-	SetRootSignatureFn setRootSignature;
-	SetTableFn setTable;
-	SetConstantFn setConstant;
-	SetConstantsFn setConstants;
-	SetViewFn setCbv, setSrv, setUav;
-	DispatchFn dispatch;
-	BarrierFn barrier;
+	// The original methods of each command list class XeFG has recorded into, by vtable. Entries are filled before
+	// classCount covers them and never change after
+	enum Method { SetPipelineState, SetRootSignature, SetTable, SetConstant, SetConstants, SetCbv, SetSrv, SetUav,
+		Dispatch, Barrier, Methods };
+	struct ListClass
+	{
+		void** vtable;
+		void* original[Methods];
+	};
+	constexpr size_t MaxListClasses = 8;
+	ListClass listClasses[MaxListClasses];
+	std::atomic_size_t classCount = 0;
+
+	// Calls a list's original method, whichever class it is of
+	template <class F, Method M> struct Original;
+	template <class R, class... Args, Method M>
+	struct Original<R(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, Args...), M>
+	{
+		using F = R(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, Args...);
+		R operator()(ID3D12GraphicsCommandList* list, Args... args) const
+		{
+			auto vtable = *reinterpret_cast<void***>(list);
+			const size_t count = classCount;
+			size_t i = 0;
+			while (i + 1 < count && listClasses[i].vtable != vtable)
+				i++;
+			return reinterpret_cast<F>(listClasses[i].original[M])(list, args...);
+		}
+	};
+
+	constexpr Original<SetPipelineStateFn, SetPipelineState> setPipelineState;
+	constexpr Original<SetRootSignatureFn, SetRootSignature> setRootSignature;
+	constexpr Original<SetTableFn, SetTable> setTable;
+	constexpr Original<SetConstantFn, SetConstant> setConstant;
+	constexpr Original<SetConstantsFn, SetConstants> setConstants;
+	constexpr Original<SetViewFn, SetCbv> setCbv;
+	constexpr Original<SetViewFn, SetSrv> setSrv;
+	constexpr Original<SetViewFn, SetUav> setUav;
+	constexpr Original<DispatchFn, Dispatch> dispatch;
+	constexpr Original<BarrierFn, Barrier> barrier;
 
 	// What XeFG set on the list it records into, from Begin to End
 	struct Recording
@@ -1249,47 +1280,54 @@ namespace
 		Apply(list, r->rootSignature, r->pso, r->args);
 	}
 
-	template <class T> void Patch(void** vtable, std::string_view method, void* hook, T& original)
-	{
-		size_t slot = 0;
-		while (D3D12Vtables::GraphicsCommandListMethods[slot] != method)
-			slot++;
-		DWORD protection;
-		VirtualProtect(&vtable[slot], sizeof(void*), PAGE_READWRITE, &protection);
-		original = reinterpret_cast<T>(vtable[slot]);
-		vtable[slot] = hook;
-		VirtualProtect(&vtable[slot], sizeof(void*), protection, &protection);
-	}
-
 	void Hook(ID3D12GraphicsCommandList* list)
 	{
-		// ponytail: patches the shared vtable of the game's command list class for good, other lists pass through
-		static std::vector<void**> patched;
+		// ponytail: patches the shared vtable of each command list class XeFG records into for good, other lists pass
+		// through
+		static std::mutex hookLock;
+		std::scoped_lock guard(hookLock);
 		auto vtable = *reinterpret_cast<void***>(list);
-		for (auto v : patched)
-			if (v == vtable)
+		const size_t count = classCount;
+		for (size_t i = 0; i < count; i++)
+			if (listClasses[i].vtable == vtable)
 				return;
-		if (!patched.empty())
+		if (count == MaxListClasses)
 		{
-			// One set of originals: a second list class would need its own
-			Log::Warn("Network port: XeFG records into a command list of another class, not ported");
+			Log::Warn("Network port: XeFG records into more than {} command list classes, not ported", MaxListClasses);
 			off = true;
 			return;
 		}
-		patched.push_back(vtable);
-		Patch(vtable, "SetPipelineState", reinterpret_cast<void*>(&HookSetPipelineState), setPipelineState);
-		Patch(vtable, "SetComputeRootSignature", reinterpret_cast<void*>(&HookSetRootSignature), setRootSignature);
-		Patch(vtable, "SetComputeRootDescriptorTable", reinterpret_cast<void*>(&HookSetTable), setTable);
-		Patch(vtable, "SetComputeRoot32BitConstant", reinterpret_cast<void*>(&HookSetConstant), setConstant);
-		Patch(vtable, "SetComputeRoot32BitConstants", reinterpret_cast<void*>(&HookSetConstants), setConstants);
-		Patch(vtable, "SetComputeRootConstantBufferView", reinterpret_cast<void*>(&HookSetCbv), setCbv);
-		Patch(vtable, "SetComputeRootShaderResourceView", reinterpret_cast<void*>(&HookSetSrv), setSrv);
-		Patch(vtable, "SetComputeRootUnorderedAccessView", reinterpret_cast<void*>(&HookSetUav), setUav);
-		Patch(vtable, "Dispatch", reinterpret_cast<void*>(&HookDispatch), dispatch);
-		size_t slot = 0;
-		while (D3D12Vtables::GraphicsCommandListMethods[slot] != std::string_view("ResourceBarrier"))
-			slot++;
-		barrier = reinterpret_cast<BarrierFn>(vtable[slot]);
+
+		static constexpr std::pair<std::string_view, void*> hooks[Methods]{
+			{ "SetPipelineState", &HookSetPipelineState }, { "SetComputeRootSignature", &HookSetRootSignature },
+			{ "SetComputeRootDescriptorTable", &HookSetTable }, { "SetComputeRoot32BitConstant", &HookSetConstant },
+			{ "SetComputeRoot32BitConstants", &HookSetConstants }, { "SetComputeRootConstantBufferView", &HookSetCbv },
+			{ "SetComputeRootShaderResourceView", &HookSetSrv }, { "SetComputeRootUnorderedAccessView", &HookSetUav },
+			{ "Dispatch", &HookDispatch }, { "ResourceBarrier", nullptr },
+		};
+		size_t slots[Methods];
+		ListClass& entry = listClasses[count];
+		entry.vtable = vtable;
+		for (size_t m = 0; m < Methods; m++)
+		{
+			slots[m] = 0;
+			while (D3D12Vtables::GraphicsCommandListMethods[slots[m]] != hooks[m].first)
+				slots[m]++;
+			entry.original[m] = vtable[slots[m]];
+		}
+		// The originals are in place before any hook of this class can run
+		classCount = count + 1;
+		for (size_t m = 0; m < Methods; m++)
+		{
+			if (!hooks[m].second)
+				continue;
+			DWORD protection;
+			VirtualProtect(&vtable[slots[m]], sizeof(void*), PAGE_READWRITE, &protection);
+			vtable[slots[m]] = hooks[m].second;
+			VirtualProtect(&vtable[slots[m]], sizeof(void*), protection, &protection);
+		}
+		if (count > 0)
+			Log::Info("Network port: XeFG records into another command list class ({} so far)", count + 1);
 	}
 } // namespace
 
