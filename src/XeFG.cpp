@@ -60,6 +60,15 @@ namespace
 	constexpr size_t TimeSiteOffset = 45;
 	constexpr size_t TimeSiteSize = 22;
 
+	// XeFG raises the residency priority of every heap it creates and gives up with "Failed to create heap" when that
+	// fails. It's only a hint, and AMD's driver rejects it with E_INVALIDARG for small heaps in some games (it goes by
+	// the exe's name, Cyberpunk2077.exe is one). The mov r15d, eax that ends the pattern takes the result over from
+	// CreateHeap's, which is S_OK there. Same code in 1.3.1 and 1.3.4
+	constexpr const char* ResidencySitePattern =
+		"C7 45 ?? 00 00 01 A0 48 8B 4D ?? 48 8B 01 4C 8D 4D ?? 4C 8D 45 ?? BA 01 00 00 00 48 8B 80 70 01 00 00 "
+		"FF 15 ?? ?? ?? ?? 44 8B F8";
+	constexpr size_t ResidencySiteOffset = 40;
+
 	struct TimeOverride
 	{
 		const void* bases;
@@ -75,6 +84,18 @@ namespace
 	{
 		auto bytes = reinterpret_cast<const uint8_t*>(&address);
 		code.insert(code.end(), bytes, bytes + sizeof(address));
+	}
+
+	bool WriteCode(uint8_t* address, const void* code, size_t size)
+	{
+		DWORD protection;
+		if (!VirtualProtect(address, size, PAGE_EXECUTE_READWRITE, &protection))
+			return false;
+
+		memcpy(address, code, size);
+		VirtualProtect(address, size, protection, &protection);
+		FlushInstructionCache(GetCurrentProcess(), address, size);
+		return true;
 	}
 
 	// Patched on first use only, the default stays XeFG's own code
@@ -114,13 +135,8 @@ namespace
 		AppendAddress(jump, memory);
 		jump.resize(TimeSiteSize, 0x90);
 
-		DWORD protection;
-		if (!VirtualProtect(timeSite, TimeSiteSize, PAGE_EXECUTE_READWRITE, &protection))
+		if (!WriteCode(timeSite, jump.data(), jump.size()))
 			return false;
-
-		memcpy(timeSite, jump.data(), jump.size());
-		VirtualProtect(timeSite, TimeSiteSize, protection, &protection);
-		FlushInstructionCache(GetCurrentProcess(), timeSite, TimeSiteSize);
 
 		Log::Info("Patched XeFG's interpolation time");
 		return timePatched = true;
@@ -457,7 +473,17 @@ bool XeFG::Resolve(HMODULE module)
 		"time {:X}", known ? "known build" : "scanned", rva(api.createContext), rva(api.init), rva(api.execute),
 		rva(api.destroy), rva(api.setLoggingCallback), rva(api.settingsInstance), rva(timeSite));
 
-	return api.createContext && api.init && api.execute && api.destroy && api.settings;
+	if (!api.createContext || !api.init || !api.execute || !api.destroy || !api.settings)
+		return false;
+
+	constexpr uint8_t Nop[] = { 0x0F, 0x1F, 0x00 };
+	auto residency = FindPattern(image.text, ResidencySitePattern);
+
+	if (residency.size() != 1 ||
+		!WriteCode(const_cast<uint8_t*>(residency[0]) + ResidencySiteOffset, Nop, sizeof(Nop)))
+		Log::Warn("Couldn't patch XeFG's residency priority check, it can fail to create heaps on AMD");
+
+	return true;
 }
 
 void XeFG::SetMaxInterpolatedFrames(uint32_t maxFrames)
