@@ -38,6 +38,11 @@ the game loads a compatible one itself.
 of `MultiFrameIndex / (MultiFrameCount + 1)`, the same as DLSS Enabler. Index 1 still starts the pair and index
 `MultiFrameCount` ends it. It patches the 22 bytes where XeFG computes the time, on first use.
 
+XeFG's flow networks take the time as an input, but only place fast, detailed content well at the times its own 2X to
+4X use. With the default network on native D3D12 they run at 0.5 for any other time, a chosen one or those of 5X and
+6X, and the flows they give are scaled to the frame's time, which assumes motion that is linear between the two real
+frames. On Vulkan and with the XMX network they get the time as it is.
+
 ## Which libxess_fg.dll is used
 
 1. Every `libxess_fg.dll` already loaded in the process, the first compatible one wins

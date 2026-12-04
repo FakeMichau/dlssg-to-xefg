@@ -118,6 +118,7 @@ headers = {
     "PortConvAgs.h": ("PortConv.hlsl", "cs_6_6", "dxc", port_convs("Ags", 0)),
     "PortConvLinAlg.h": ("PortConv.hlsl", "cs_6_10", sm610, port_convs("LinAlg", 1)),
     "PortUNetUp.h": ("PortUNetUp.hlsl", "cs_6_6", "dxc", {"PortUNetUp": "-DSKIP_TEX=0", "PortUNetUpTex": "-DSKIP_TEX=1"}),
+    "XeFGFlowUp.h": ("XeFGFlowUp.hlsl", "cs_6_6", "dxc", {"XeFGFlowUp": ""}),
     "PortUNetAgs.h": ("PortUNetConv.hlsl", "cs_6_6", "dxc", *unet_convs("Ags", 0)),
     "PortUNetLinAlg.h": ("PortUNetConv.hlsl", "cs_6_10", sm610, *unet_convs("LinAlg", 1)),
 }

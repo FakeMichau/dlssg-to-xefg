@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 
 // Runs whole parts of XeFG's default network with the dll's own kernels on int8 wave matrices (native D3D12): while
 // XeFG records a frame into the game's command list, the dispatches of a ported part are captured instead of recorded
@@ -20,9 +21,19 @@ namespace NetworkPort
 	// libxess_fg created pipeline state pso from shader blob (its own bytecode, before any replacement)
 	void OnPipeline(ID3D12PipelineState* pso, const void* blob, size_t size);
 
+	// The dll's shader for one of XeFG's (blob) that is replaced whatever the path, empty for every other: the flow
+	// upsample, which then scales its flows (XeFGFlowUp.hlsl)
+	std::span<const uint8_t> Replacement(const void* blob, size_t size);
+
+	// The replacement's pipeline couldn't be created, XeFG's shader runs: flows aren't scaled from now on
+	void ReplacementFailed();
+
 	// XeFG records into list between Begin and End on this thread; path: the wave matrices the port's kernels use,
-	// None records XeFG's own dispatches
-	void Begin(ID3D12GraphicsCommandList* list, WaveMatrix::Path path);
+	// None records XeFG's own dispatches. time: the generated frame's interpolation time when it isn't one of those
+	// XeFG's 2X to 4X use, 0 when it is. XeFG's flow nets are only accurate at those, so for any other time they run
+	// at 0.5 and the flow upsample scales their flows to it. DLSSG_TO_XEFG_FLOW_TIME=0 gives them the frame's time
+	// instead
+	void Begin(ID3D12GraphicsCommandList* list, WaveMatrix::Path path, float time);
 	void End();
 
 	// Kernels created of the ones queued since the queue was last empty, 0 of 0 when idle

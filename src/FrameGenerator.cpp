@@ -610,8 +610,18 @@ FrameGenerator::InterpolateResult FrameGenerator::Interpolate(ID3D12GraphicsComm
 	params.firstFrameIndex = frameIndex - 1;
 	params.frameCount = 1;
 
-	// The network port records its own kernels for the parts of XeFG's network it has
-	NetworkPort::Begin(cmdList, Plugin::options.networkPort ? settings.waveMatrix : WaveMatrix::Path::None);
+	// The network port records its own kernels for the parts of XeFG's network it has, and scales the flows of the
+	// default network on native D3D12 to a chosen time
+	const bool scaleFlows = settings.model == XeFGModel && !D3D12OnVk::IsDevice(device.Get());
+
+	// XeFG's own times above 4X (fifths and sixths) are as much outside what its flow nets place well as a chosen one,
+	// computed the way XeFG does. 2X to 4X stay XeFG's
+	constexpr uint32_t XeFGOwnFrames = 3;
+	const float flowTime = time > 0.0f ? time :
+		frameCount > XeFGOwnFrames ? (float)frameIndex * (1.0f / (float)(frameCount + 1)) : 0.0f;
+
+	NetworkPort::Begin(cmdList, Plugin::options.networkPort ? settings.waveMatrix : WaveMatrix::Path::None,
+		scaleFlows ? flowTime : 0.0f);
 	auto result = XeFG::Execute(context->handle, cmdList, params, time);
 	NetworkPort::End();
 

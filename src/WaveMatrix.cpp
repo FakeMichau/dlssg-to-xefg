@@ -223,7 +223,23 @@ namespace
 		const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID riid, void** pipelineState)
 	{
 		void* const returnAddress = _ReturnAddress();
-		if (auto r = desc ? Find(desc->CS.pShaderBytecode, desc->CS.BytecodeLength, returnAddress) : nullptr)
+		const auto always = desc && FromXeFG(returnAddress) ?
+			NetworkPort::Replacement(desc->CS.pShaderBytecode, desc->CS.BytecodeLength) : std::span<const uint8_t>{};
+
+		if (!always.empty())
+		{
+			auto replaced = *desc;
+			replaced.CS = { always.data(), always.size() };
+			replaced.CachedPSO = {};
+			HRESULT hr = originalCreateComputePipelineState(self, &replaced, riid, pipelineState);
+
+			if (SUCCEEDED(hr))
+				return Created(hr, desc, riid, pipelineState, returnAddress);
+
+			Log::Warn("Flow upsample: pipeline creation failed ({:X}), using XeFG's shader", (uint32_t)hr);
+			NetworkPort::ReplacementFailed();
+		}
+		else if (auto r = desc ? Find(desc->CS.pShaderBytecode, desc->CS.BytecodeLength, returnAddress) : nullptr)
 		{
 			auto replaced = *desc;
 			replaced.CS = { r->shader, r->size };
@@ -587,6 +603,19 @@ WaveMatrix::Support WaveMatrix::Prepare(ID3D12Device* device)
 {
 	static const Support support = [device]
 		{
+			xefgModule = GetModuleHandleW(XeFG::Library().path.c_str());
+
+			if (!xefgModule)
+				return Support{};
+
+			// Without wave matrices too: the network port learns XeFG's pipelines here and the flow upsample is replaced
+			// ponytail: patches the shared vtable of the game's device class for good, everyone else passes through
+			auto vtable = *reinterpret_cast<void***>(device);
+			Patch(vtable, SlotCreateRootSignature, reinterpret_cast<void*>(&CreateRootSignature),
+				originalCreateRootSignature);
+			Patch(vtable, SlotCreateComputePipelineState, reinterpret_cast<void*>(&CreateComputePipelineState),
+				originalCreateComputePipelineState);
+
 			char setting[8]{};
 			if (GetEnvironmentVariableA("DLSSG_TO_XEFG_WMMA", setting, sizeof(setting)) && setting[0] == '0')
 			{
@@ -594,22 +623,11 @@ WaveMatrix::Support WaveMatrix::Prepare(ID3D12Device* device)
 				return Support{};
 			}
 
-			xefgModule = GetModuleHandleW(XeFG::Library().path.c_str());
-
-			if (!xefgModule)
-				return Support{};
-
 			const Support found{ EnableAmdIntrinsics(device), CheckLinAlg(device) };
 
 			if (!found.amdIntrinsics && !found.linAlg)
 				return found;
 
-			// ponytail: patches the shared vtable of the game's device class for good, everyone else passes through
-			auto vtable = *reinterpret_cast<void***>(device);
-			Patch(vtable, SlotCreateRootSignature, reinterpret_cast<void*>(&CreateRootSignature),
-				originalCreateRootSignature);
-			Patch(vtable, SlotCreateComputePipelineState, reinterpret_cast<void*>(&CreateComputePipelineState),
-				originalCreateComputePipelineState);
 			Log::Info("Wave matrices: AMD intrinsics {}, LinAlg {}, XeFG's 3x3 224- and 64-channel convolutions can "
 				"run on int8 wave matrices", found.amdIntrinsics, found.linAlg);
 			return found;

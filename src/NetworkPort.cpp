@@ -17,6 +17,7 @@
 #include "shaders/PortUNetRdna3Emu.h"
 #endif
 #include "shaders/PortUNetUp.h"
+#include "shaders/XeFGFlowUp.h"
 
 #include <Windows.h>
 #include <wrl/client.h>
@@ -70,6 +71,7 @@ namespace
 		UNet8,       // 35316
 		UNet9,       // 35852
 		UNet10,      // 28764
+		FlowUp,      // 3892, not ported: replaced by XeFGFlowUp.hlsl, which scales the flows
 	};
 
 	struct Known
@@ -110,6 +112,7 @@ namespace
 		{ 35316, 0xcab87d4c156b9173, Layer::UNet8, 0 },
 		{ 35852, 0x1f9af5ebb3b64e33, Layer::UNet9, 0 },
 		{ 28764, 0xb162cac2c4a02dad, Layer::UNet10, 0 },
+		{ 3892, 0x0b7ec63a601e6fc4, Layer::FlowUp, 0 },
 	};
 
 	// Where XeFG's root signature puts a register: root parameter and descriptor offset in its table
@@ -163,7 +166,7 @@ namespace
 	constexpr const char* PartNames[Parts] = { "coarse flow net", "refinement flow net", "fusion U-Net" };
 	constexpr const char* LayerNames[] = { "CoarseIn", "CoarseDown", "CoarseConv", "CoarseHead", "RefineIn", "RefineDown",
 		"RefineConv", "RefineHead", "UNet0", "UNet1", "UNet2", "UNet3", "UNet4", "UNet5", "UNet6", "UNet7", "UNet8", "UNet9",
-		"UNet10" };
+		"UNet10", "FlowUp" };
 
 	// Every compute pipeline XeFG created, by blob size and hash: what a part that didn't match should have found
 	struct Seen
@@ -238,6 +241,8 @@ namespace
 	{
 		ID3D12GraphicsCommandList* list = nullptr;
 		Path path = Path::None;
+		float time = 0.0f;         // the frame's interpolation time when the flows are scaled to it, 0: XeFG's nets get it
+		uint32_t retimed = 0;      // flow nets given 0.5 instead of time so far
 		ID3D12RootSignature* rootSignature = nullptr;
 		ID3D12PipelineState* pso = nullptr;
 		const Shader* shader = nullptr;
@@ -1222,6 +1227,62 @@ namespace
 		Apply(r.list, r.rootSignature, r.pso, r.args);
 	}
 
+	// Set when the flow upsample runs XeFG's own shader, which can't scale
+	std::atomic<bool> flowUnscaled = false;
+
+	// The time XeFG's flow nets take, as their first layers get it in word 11 of their root constants
+	constexpr uint32_t NetTime(float time) { return uint32_t(std::clamp(int(time * 127.0f), 0, 127)); }
+
+	// A time to scale the flows to: the first layer of both flow nets gets 0.5 instead, and the flow upsample the scales
+	// from the middle frame's flows to the time's. Just before the dispatch, when the shader and its constants are known
+	void Retime(Recording& r)
+	{
+		if (r.time <= 0.0f || !r.shader || flowUnscaled)
+			return;
+
+		const Layer layer = r.shader->layer;
+		const bool net = layer == Layer::CoarseIn || layer == Layer::RefineIn;
+		if (!net && layer != Layer::FlowUp)
+			return;
+
+		if (net)
+		{
+			// Without the upsample that scales, the nets keep the time
+			std::scoped_lock guard(lock);
+			if (std::ranges::none_of(shaders, [](const auto& s) { return s.second.layer == Layer::FlowUp; }))
+				return;
+		}
+
+		for (auto& [index, arg] : r.args)
+		{
+			if (arg.type != D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS)
+				continue;
+
+			if (net)
+			{
+				if (arg.constants.size() != 12 || arg.constants[11] != NetTime(r.time))
+					continue;
+				arg.constants[11] = NetTime(0.5f);
+				r.retimed++;
+			}
+			else
+			{
+				// Only flows of nets that ran at 0.5 are the middle frame's
+				if (arg.constants.size() != 13 || r.retimed != 2)
+					continue;
+				const float scales[2] = { 2.0f * r.time, 2.0f * (1.0f - r.time) };
+				memcpy(&arg.constants[1], &scales[0], sizeof(float));
+				memcpy(&arg.constants[5], &scales[1], sizeof(float));
+
+				static bool logged = false;
+				if (!std::exchange(logged, true))
+					Log::Info("Interpolation time: XeFG's flow nets run at 0.5, their flows are scaled to the frame's time");
+			}
+
+			setConstants(r.list, index, UINT(arg.constants.size()), arg.constants.data(), 0);
+		}
+	}
+
 	void STDMETHODCALLTYPE HookSetPipelineState(ID3D12GraphicsCommandList* list, ID3D12PipelineState* pso)
 	{
 		if (auto r = On(list))
@@ -1299,6 +1360,9 @@ namespace
 	void STDMETHODCALLTYPE HookDispatch(ID3D12GraphicsCommandList* list, UINT x, UINT y, UINT z)
 	{
 		auto r = On(list);
+		if (r)
+			Retime(*r);
+
 		if (!r || r->path == Path::None)
 			return dispatch(list, x, y, z);
 
@@ -1307,7 +1371,7 @@ namespace
 			(!r->shader || PartOf(r->shader->layer) != PartOf(r->captured.front().shader->layer)))
 			Fail(*r, PartOf(r->captured.front().shader->layer));
 
-		if (!r->shader || partOff[PartOf(r->shader->layer)])
+		if (!r->shader || r->shader->layer == Layer::FlowUp || partOff[PartOf(r->shader->layer)])
 			return dispatch(list, x, y, z);
 
 		r->captured.push_back({ r->shader, r->rootSignature, r->pso, r->args, { x, y, z } });
@@ -1454,7 +1518,24 @@ NetworkPort::KernelProgress NetworkPort::Progress()
 	return { done, total };
 }
 
-void NetworkPort::Begin(ID3D12GraphicsCommandList* list, Path path)
+std::span<const uint8_t> NetworkPort::Replacement(const void* blob, size_t size)
+{
+	if (!blob || flowUnscaled)
+		return {};
+
+	for (const auto& k : KnownShaders)
+		if (k.layer == Layer::FlowUp && k.size == size && Fnv(blob, size) == k.hash)
+			return XeFGFlowUp;
+
+	return {};
+}
+
+void NetworkPort::ReplacementFailed()
+{
+	flowUnscaled = true;
+}
+
+void NetworkPort::Begin(ID3D12GraphicsCommandList* list, Path path, float time)
 {
 	static const bool disabled = []
 		{
@@ -1465,7 +1546,21 @@ void NetworkPort::Begin(ID3D12GraphicsCommandList* list, Path path)
 			return zero;
 		}();
 
-	if (disabled || off || path == Path::None || !list)
+	static const bool ownTime = []
+		{
+			char setting[8]{};
+			const bool zero = GetEnvironmentVariableA("DLSSG_TO_XEFG_FLOW_TIME", setting, sizeof(setting)) && setting[0] == '0';
+			if (zero)
+				Log::Info("Interpolation time: XeFG's flow nets get the frame's time (DLSSG_TO_XEFG_FLOW_TIME=0)");
+			return zero;
+		}();
+
+	if (disabled)
+		path = Path::None;
+	if (ownTime)
+		time = 0.0f;
+
+	if (off || (path == Path::None && time <= 0.0f) || !list)
 		return;
 
 	Hook(list);
@@ -1473,7 +1568,7 @@ void NetworkPort::Begin(ID3D12GraphicsCommandList* list, Path path)
 		return;
 
 	static thread_local Recording r;
-	r = Recording{ list, path };
+	r = Recording{ list, path, time };
 	recording = &r;
 
 	std::scoped_lock guard(lock);
