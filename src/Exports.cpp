@@ -2,6 +2,7 @@
 #include "D3D12OnVk.h"
 #include "FrameGenerator.h"
 #include "Log.h"
+#include "NetworkPort.h"
 #include "Util.h"
 
 #include <dxgi.h>
@@ -248,7 +249,10 @@ NGX_EXPORT NGXResult NVSDK_NGX_VULKAN_Shutdown()
 	DeferredDestroy::Collect(true);
 
 	if (vulkanDevice)
+	{
+		NetworkPort::Release(vulkanDevice.Get());
 		D3D12OnVk::ReleaseHeld(vulkanDevice.Get());
+	}
 
 	vulkanDevice.Reset();
 	return NGX_SUCCESS;

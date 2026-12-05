@@ -8,7 +8,8 @@
 #include <cstdint>
 #include <span>
 
-// Runs whole parts of XeFG's default network with the dll's own kernels on int8 wave matrices (native D3D12): while
+// Runs whole parts of XeFG's default network with the dll's own kernels on int8 wave matrices (native D3D12, and
+// Vulkan's cooperative matrices through D3D12OnVk, once a self-test on the GPU found the layout the kernels need): while
 // XeFG records a frame into the game's command list, the dispatches of a ported part are captured instead of recorded
 // (their bindings and root constants), and at the part's last one the port records its own chain, which reads XeFG's
 // inputs and writes XeFG's output of that part through XeFG's own descriptors, same bits. XeFG's weights are repacked
@@ -35,6 +36,10 @@ namespace NetworkPort
 	// instead
 	void Begin(ID3D12GraphicsCommandList* list, WaveMatrix::Path path, float time);
 	void End();
+
+	// Drops everything the port holds of device (kernels, buffers, XeFG's pipelines) and waits for the worker to be
+	// done with it: for a device whose owner is about to destroy what it stands on (D3D12OnVk)
+	void Release(ID3D12Device* device);
 
 	// Kernels created of the ones queued since the queue was last empty, 0 of 0 when idle
 	struct KernelProgress

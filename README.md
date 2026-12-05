@@ -27,6 +27,12 @@ which translates XeFG's compute shaders from DXIL to SPIR-V with
 [dxil-spirv](https://github.com/HansKristian-Work/dxil-spirv) when they're created. Nothing modified is shipped.
 The XMX network isn't available there.
 
+On Vulkan with int8 cooperative matrices (`VK_KHR_cooperative_matrix` with the element coordinates of
+`VK_EXT_cooperative_matrix_maintenance1`, RDNA4), the default network's flow nets and fusion U-Net run on the dll's own
+SPIR-V kernels instead of XeFG's translated shaders, with the same output bits. The game's device must have cooperative
+matrices enabled, which OptiScaler does, and a self-test on the GPU must find the matrix layout the kernels are written
+for. **Wave matrices** on Auto turns it on, `DLSSG_TO_XEFG_COOPERATIVE_MATRIX=0` off for good.
+
 ## Usage
 
 `dlssg_to_xefg_intel_is_better.dll` exports the same `NVSDK_NGX_D3D12_*` and `NVSDK_NGX_VULKAN_*` functions as

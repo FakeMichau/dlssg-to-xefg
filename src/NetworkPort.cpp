@@ -2,6 +2,7 @@
 #include "D3D12Vtables.h"
 #include "Log.h"
 #include "shaders/PortCoarse.h"
+#include "shaders/PortCoop.h"
 #include "shaders/PortConvAgs.h"
 #include "shaders/PortConvLinAlg.h"
 #include "shaders/PortConvRdna3.h"
@@ -163,6 +164,10 @@ namespace
 	{
 		return layer <= Layer::CoarseHead ? 0 : layer <= Layer::RefineHead ? 1 : 2;
 	}
+	constexpr const char* PathName(Path path)
+	{
+		return path == Path::LinAlg ? "LinAlg" : path == Path::CooperativeMatrix ? "cooperative matrices" : "AMD intrinsics";
+	}
 	constexpr const char* PartNames[Parts] = { "coarse flow net", "refinement flow net", "fusion U-Net" };
 	constexpr const char* LayerNames[] = { "CoarseIn", "CoarseDown", "CoarseConv", "CoarseHead", "RefineIn", "RefineDown",
 		"RefineConv", "RefineHead", "UNet0", "UNet1", "UNet2", "UNet3", "UNet4", "UNet5", "UNet6", "UNet7", "UNet8", "UNet9",
@@ -300,12 +305,19 @@ namespace
 
 	template <size_t N> constexpr Blob B(const uint8_t (&blob)[N]) { return { blob, N }; }
 
+	// Whether the GPU's cooperative matrices have the layout the Vulkan kernels are written for, AMD's of RDNA4
+	// (PortMatrixSelfTest.comp): asked once per device, in the game's command buffer, answered some frames later
+	enum class MatrixTest { NotRun, Recorded, Passed, Failed };
+
 	struct Port
 	{
 		ID3D12Device* device = nullptr;
 		UINT increment = 0;
 		std::map<const uint8_t*, Kernel> kernels; // the created ones, by blob
 		ComPtr<ID3D12Resource> magic;             // the AMD intrinsics' UAV
+		ComPtr<ID3D12Resource> matrixTestOut;     // the self-test's answer, mapped
+		MatrixTest matrixTest = MatrixTest::NotRun;
+		uint32_t matrixTestFrames = 0;            // recordings since the test's
 		Part coarse, refine, unet;
 		std::vector<ComPtr<ID3D12Resource>> retired; // tensors of other sizes, maybe still in flight
 		bool failed = false;
@@ -347,11 +359,12 @@ namespace
 	struct Queue
 	{
 		std::mutex mutex; // never held together with lock the other way round: lock, then this
-		std::condition_variable wake;
+		std::condition_variable wake, idle;
 		std::deque<Job> jobs;
 		std::set<std::pair<uint64_t, const uint8_t*>> pending; // queued or being created, by generation and blob
 		std::atomic_uint32_t total = 0, done = 0;              // of the work since the queue was last empty
 		bool started = false;
+		bool busy = false; // the worker holds a job
 	};
 
 	// Never destroyed, the worker waits on it for the life of the process
@@ -359,14 +372,27 @@ namespace
 	// Counts the port's devices: a job of an older one is dropped instead of written into the port
 	std::atomic_uint64_t generation = 0;
 
+	// Set while this thread creates one of the port's own pipelines, which OnPipeline then leaves alone
+	thread_local bool creatingKernel = false;
+
 	bool CreateKernel(const Job& job, Kernel& kernel)
 	{
 		const auto [data, size] = job.blob;
-		if (FAILED(job.device->CreateRootSignature(0, data, size, IID_PPV_ARGS(&kernel.rootSignature))))
+		// DXIL carries its root signature, the SPIR-V kernels' are apart
+		Blob rootSignature = job.blob;
+		for (const auto& k : PortCoopKernels)
+			if (k.blob == data)
+				rootSignature = { k.rootSignature, k.size };
+
+		if (FAILED(job.device->CreateRootSignature(0, rootSignature.data, rootSignature.size,
+			IID_PPV_ARGS(&kernel.rootSignature))))
 			return false;
 
 		D3D12_COMPUTE_PIPELINE_STATE_DESC desc{ kernel.rootSignature.Get(), { data, size } };
-		return SUCCEEDED(job.device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&kernel.pso)));
+		creatingKernel = true;
+		const HRESULT result = job.device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&kernel.pso));
+		creatingKernel = false;
+		return SUCCEEDED(result);
 	}
 
 	void Work()
@@ -382,6 +408,7 @@ namespace
 				queue.wake.wait(guard, [] { return !queue.jobs.empty(); });
 				job = std::move(queue.jobs.front());
 				queue.jobs.pop_front();
+				queue.busy = true;
 			}
 
 			const bool stale = job.generation != generation;
@@ -409,6 +436,10 @@ namespace
 			if (!ok && !stale)
 				Log::Error("Network port: creating a kernel failed, XeFG's shaders run");
 
+			// Nothing of the job's device is held once the worker is idle (Release waits for that)
+			job.device.Reset();
+			kernel = {};
+
 			bool drained;
 			{
 				std::scoped_lock guard(queue.mutex);
@@ -416,7 +447,9 @@ namespace
 				queue.done++;
 				if (drained = queue.jobs.empty())
 					queue.total = queue.done = 0;
+				queue.busy = false;
 			}
+			queue.idle.notify_all();
 
 			if (drained && created)
 			{
@@ -498,6 +531,12 @@ namespace
 	// As build.py compiles them
 	ConvConfig Config(Path path, ConvKind kind, int sizeClass)
 	{
+		if (path == Path::CooperativeMatrix)
+		{
+			const auto& conv = PortCoopConvs[int(kind)][sizeClass];
+			return { conv.MT, conv.NT, conv.WAVES, conv.KSPLIT };
+		}
+
 		const bool linAlg = path == Path::LinAlg;
 		if (kind == ConvKind::In224 || kind == ConvKind::Stride2In112)
 		{
@@ -530,6 +569,8 @@ namespace
 #undef PORT_CONV
 		if (path == Path::LinAlg)
 			return linAlg[int(kind)][sizeClass];
+		if (path == Path::CooperativeMatrix)
+			return { PortCoopConvs[int(kind)][sizeClass].blob, PortCoopConvs[int(kind)][sizeClass].size };
 		switch (WaveMatrix::Layout())
 		{
 		case WaveMatrix::AmdLayout::Rdna3:
@@ -564,6 +605,8 @@ namespace
 	{
 		if (path == Path::LinAlg)
 			return PortUNetLinAlgLayers;
+		if (path == Path::CooperativeMatrix)
+			return PortUNetCoopLayers;
 
 		switch (WaveMatrix::Layout())
 		{
@@ -648,6 +691,62 @@ namespace
 	{
 		setRootSignature(list, kernel.rootSignature.Get());
 		setPipelineState(list, kernel.pso.Get());
+	}
+
+	// The cooperative matrices of list's device have the kernels' layout. Until the self-test has answered they don't:
+	// it's recorded into list once its kernel is there, and read on a later recording, when the GPU has run it
+	bool MatricesTested(ID3D12GraphicsCommandList* list)
+	{
+		std::scoped_lock guard(lock);
+		ComPtr<ID3D12Device> device;
+		if (FAILED(list->GetDevice(IID_PPV_ARGS(&device))) || !Prepare(device.Get()))
+			return false;
+
+		constexpr uint32_t Words = 33, Sentinel = 0xD0E5 | 32 << 16, WaitFrames = 240;
+		if (port.matrixTest == MatrixTest::NotRun && Ready(device.Get(), { B(PortMatrixSelfTest) }))
+		{
+			D3D12_HEAP_PROPERTIES heap{ D3D12_HEAP_TYPE_READBACK };
+			D3D12_RESOURCE_DESC desc{ D3D12_RESOURCE_DIMENSION_BUFFER, 0, 4096, 1, 1, 1, DXGI_FORMAT_UNKNOWN, { 1, 0 },
+				D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS };
+			// Only D3D12OnVk takes a shader's writes into mapped memory, and only it has cooperative matrices
+			if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
+				nullptr, IID_PPV_ARGS(&port.matrixTestOut))))
+			{
+				port.matrixTest = MatrixTest::Failed;
+				Log::Error("Network port: creating the matrix self-test's buffer failed, XeFG's shaders run");
+				return false;
+			}
+
+			Use(list, K(PortMatrixSelfTest));
+			setUav(list, 0, port.matrixTestOut->GetGPUVirtualAddress());
+			dispatch(list, 1, 1, 1);
+			UavBarrier(list);
+			port.matrixTest = MatrixTest::Recorded;
+		}
+		else if (port.matrixTest == MatrixTest::Recorded)
+		{
+			const uint32_t* words = nullptr;
+			if (FAILED(port.matrixTestOut->Map(0, nullptr, reinterpret_cast<void**>(const_cast<uint32_t**>(&words)))))
+				words = nullptr;
+
+			if (words && words[Words - 1] == Sentinel)
+			{
+				const bool ok = std::all_of(words, words + Words - 1, [](uint32_t w) { return w >> 16 == 0x600D; });
+				port.matrixTest = ok ? MatrixTest::Passed : MatrixTest::Failed;
+				if (ok)
+					Log::Info("Network port: cooperative matrices have the kernels' layout");
+				else
+					Log::Warn("Network port: cooperative matrices have another layout ({:08X} {:08X} .. {:08X}), XeFG's "
+						"shaders run", words[0], words[1], words[31]);
+			}
+			else if (!words || ++port.matrixTestFrames > WaitFrames)
+			{
+				port.matrixTest = MatrixTest::Failed;
+				Log::Warn("Network port: the cooperative matrix self-test never answered, XeFG's shaders run");
+			}
+		}
+
+		return port.matrixTest == MatrixTest::Passed;
 	}
 
 	// halo: rows of zeros around the image (the U-Net's pooling convs read 2 past it)
@@ -800,7 +899,7 @@ namespace
 		{
 			part.logged = true;
 			Log::Info("Network port ({}): coarse flow net {}x{} -> {}x{} -> {}x{} on the port's kernels",
-				r.path == Path::LinAlg ? "LinAlg" : "AMD intrinsics", k0[2], k0[3], w0, h0, w1, h1);
+				PathName(r.path), k0[2], k0[3], w0, h0, w1, h1);
 		}
 
 		UavBarrier(list);
@@ -887,7 +986,8 @@ namespace
 				return Result::Failed;
 
 		const int sizeClass = RefineSizeClass(w1);
-		const Blob in = r.path == Path::LinAlg ? B(PortRefineInLinAlg) : RefineInBlob();
+		const Blob in = r.path == Path::LinAlg ? B(PortRefineInLinAlg)
+			: r.path == Path::CooperativeMatrix ? B(PortRefineInCoop) : RefineInBlob();
 		const Blob convDown = ConvBlob(r.path, ConvKind::Stride2In32, sizeClass);
 		const Blob conv = ConvBlob(r.path, ConvKind::In64, sizeClass);
 		if (!Ready(device.Get(), { B(PortRefineHead), B(PortRepack16432), B(PortRepackConv), B(PortRepackParams), in,
@@ -910,7 +1010,7 @@ namespace
 		{
 			part.logged = true;
 			Log::Info("Network port ({}): refinement flow net {}x{} -> {}x{} on the port's kernels",
-				r.path == Path::LinAlg ? "LinAlg" : "AMD intrinsics", w0, h0, w1, h1);
+				PathName(r.path), w0, h0, w1, h1);
 		}
 
 		UavBarrier(list);
@@ -1035,7 +1135,10 @@ namespace
 			widths[i] = w, heights[i] = h;
 		}
 
-		std::vector<Blob> wanted = { B(PortRepackUNet), B(PortRepackUNetParams), B(PortUNetUp), B(PortUNetUpTex) };
+		const bool coop = r.path == Path::CooperativeMatrix;
+		const Blob upKernel = coop ? B(PortUNetUpCoop) : B(PortUNetUp);
+		const Blob upTexKernel = coop ? B(PortUNetUpTexCoop) : B(PortUNetUpTex);
+		std::vector<Blob> wanted = { B(PortRepackUNet), B(PortRepackUNetParams), upKernel, upTexKernel };
 		for (const auto& v : variants)
 			wanted.push_back({ v.blob, v.size });
 		if (!Ready(device.Get(), wanted))
@@ -1058,7 +1161,7 @@ namespace
 		{
 			part.logged = true;
 			Log::Info("Network port ({}): fusion U-Net {}x{} on the port's kernels",
-				r.path == Path::LinAlg ? "LinAlg" : "AMD intrinsics", W, H);
+				PathName(r.path), W, H);
 		}
 
 		UavBarrier(list);
@@ -1074,7 +1177,7 @@ namespace
 			{
 				// skip + upsampled previous output -> the conv's input
 				const Tensor& up = part.ups[i];
-				Use(list, skip ? K(PortUNetUp) : K(PortUNetUpTex));
+				Use(list, K((skip ? upKernel : upTexKernel).data));
 				const uint32_t ku[12] = { up.width, up.height, up.padded, up.rows, in->padded, in->rows,
 					skip ? skip->padded : 0, skip ? skip->rows : 0, 0, 0, 0, 0 };
 				setConstants(list, 0, 12, ku, 0);
@@ -1459,7 +1562,7 @@ namespace
 
 void NetworkPort::OnPipeline(ID3D12PipelineState* pso, const void* blob, size_t size)
 {
-	if (!pso || !blob || off)
+	if (!pso || !blob || off || creatingKernel)
 		return;
 
 	const uint64_t hash = Fnv(blob, size);
@@ -1510,6 +1613,26 @@ void NetworkPort::OnPipeline(ID3D12PipelineState* pso, const void* blob, size_t 
 
 	std::scoped_lock guard(lock);
 	shaders[pso] = std::move(shader);
+}
+
+void NetworkPort::Release(ID3D12Device* device)
+{
+	{
+		std::scoped_lock guard(lock);
+		if (port.device != device)
+			return;
+
+		port = Port{};
+		generation++;
+		shaders.clear();
+	}
+
+	// The kernels still queued are that device's, and so is the one the worker may be creating
+	std::unique_lock guard(queue.mutex);
+	queue.jobs.clear();
+	queue.pending.clear();
+	queue.total = queue.done = 0;
+	queue.idle.wait(guard, [] { return !queue.busy; });
 }
 
 NetworkPort::KernelProgress NetworkPort::Progress()
@@ -1565,6 +1688,12 @@ void NetworkPort::Begin(ID3D12GraphicsCommandList* list, Path path, float time)
 
 	Hook(list);
 	if (off)
+		return;
+
+	// Before XeFG sets anything on the list: the self-test leaves its own pipeline and root signature there
+	if (path == Path::CooperativeMatrix && !MatricesTested(list))
+		path = Path::None;
+	if (path == Path::None && time <= 0.0f)
 		return;
 
 	static thread_local Recording r;

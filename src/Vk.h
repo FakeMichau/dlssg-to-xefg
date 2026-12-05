@@ -10,7 +10,9 @@
 #define VK_INSTANCE_FUNCTIONS(X) \
 	X(vkGetPhysicalDeviceProperties2) \
 	X(vkGetPhysicalDeviceFeatures2) \
-	X(vkGetPhysicalDeviceMemoryProperties)
+	X(vkGetPhysicalDeviceMemoryProperties) \
+	X(vkEnumerateDeviceExtensionProperties) \
+	X(vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)
 
 #define VK_DEVICE_FUNCTIONS(X) \
 	X(vkAllocateMemory) \

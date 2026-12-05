@@ -19,6 +19,7 @@ namespace WaveMatrix
 		None, // XeFG's own shaders
 		AmdIntrinsics,
 		LinAlg,
+		CooperativeMatrix, // VK_KHR_cooperative_matrix, D3D12OnVk devices: the network port's kernels only
 	};
 
 	// How AMD's int8 16x16x16 wave32 matrices (the driver extension's intrinsics) fill the lanes' registers:

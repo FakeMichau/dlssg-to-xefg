@@ -1,0 +1,33 @@
+// Checks what the network port's Vulkan kernels take from the layout of a cooperative matrix (PortMatrix.glsl), on
+// the GPU: one group of one subgroup, every invocation reports on the accumulator elements it owns.
+// Out[l]: 0x600D0000 | first row << 8 | column of invocation l when it owns OWNED elements of column l % 16 in
+// consecutive rows from (l / 16) * OWNED, else 0xBAD00000 | what failed. Out[32]: 0xD0E5 | subgroup size << 16,
+// written last by every invocation: only a kernel that ran leaves it.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "PortMatrix.glsl"
+
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) buffer OutBuffer { uint Out[]; };
+
+void main()
+{
+	MatC c = MatC(0);
+	const uvec2 first = coopMatGetCoordinateEXT(c, 0);
+	uint failed = 0;
+	if (c.length() != OWNED)
+		failed |= 1;
+	if (first.x != (gl_SubgroupInvocationID / 16) * OWNED || first.y != gl_SubgroupInvocationID % 16)
+		failed |= 2;
+	for (uint i = 1; i < min(uint(c.length()), uint(OWNED)); i++)
+	{
+		const uvec2 at = coopMatGetCoordinateEXT(c, i);
+		if (at.x != first.x + i || at.y != first.y)
+			failed |= 4;
+	}
+	if (gl_SubgroupSize != 32 || gl_NumSubgroups != 1)
+		failed |= 8;
+
+	Out[gl_LocalInvocationIndex] = failed != 0 ? 0xBAD00000u | failed : 0x600D0000u | first.x << 8 | first.y;
+	Out[32] = 0xD0E5u | gl_SubgroupSize << 16;
+}

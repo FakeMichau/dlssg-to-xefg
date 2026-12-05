@@ -1,6 +1,6 @@
-// A D3D12 device on top of a Vulkan device, with just enough of D3D12 for XeFG and FrameGenerator: compute work,
-// copies and the resources they use. Compute shaders are translated from DXIL to SPIR-V with dxil-spirv, linked in
-// statically.
+// A D3D12 device on top of a Vulkan device, with just enough of D3D12 for XeFG, FrameGenerator and the network port:
+// compute work, copies and the resources they use. Compute shaders are translated from DXIL to SPIR-V with dxil-spirv,
+// linked in statically.
 //
 // Our own images always stay in VK_IMAGE_LAYOUT_GENERAL and every barrier is a full memory barrier. Wrapped images
 // take the layouts matching the D3D12 states their barriers name.
@@ -32,6 +32,12 @@ namespace D3D12OnVk
 	ID3D12GraphicsCommandList* WrapCommandBuffer(ID3D12Device* device, VkCommandBuffer commandBuffer);
 
 	bool IsDevice(ID3D12Device* device);
+
+	// The device takes compute shaders as SPIR-V too, for the dll's own kernels: binding N of set 0 is root parameter N
+	// of the pipeline's root signature, push constants its root constants, subgroups are 32 invocations. Whether those
+	// can use int8 16x16x16 cooperative matrices (VK_KHR_cooperative_matrix) and their element coordinates
+	// (VK_EXT_cooperative_matrix_maintenance1). DLSSG_TO_XEFG_COOPERATIVE_MATRIX=0 says no
+	bool CooperativeMatrices(ID3D12Device* device);
 
 	// Releases what the device kept alive for command buffers the GPU may still run, once it's idle
 	void ReleaseHeld(ID3D12Device* device);

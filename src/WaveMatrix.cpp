@@ -164,7 +164,10 @@ namespace
 	std::atomic<Path> usedPath = Path::None;
 	std::atomic<uint64_t> framePixels = 0;
 
-	const char* Name(Path path) { return path == Path::LinAlg ? "LinAlg" : "AMD intrinsics"; }
+	const char* Name(Path path)
+	{
+		return path == Path::LinAlg ? "LinAlg" : path == Path::CooperativeMatrix ? "cooperative matrices" : "AMD intrinsics";
+	}
 
 	bool FromXeFG(void* returnAddress)
 	{

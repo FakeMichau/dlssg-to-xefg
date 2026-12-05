@@ -1,6 +1,7 @@
 #include "D3D12OnVk.h"
 #include "D3D12Vtables.h"
 #include "Log.h"
+#include "NetworkPort.h"
 
 #include <dxil_spirv_c.h>
 #include <wrl/client.h>
@@ -319,6 +320,7 @@ namespace
 		// Raw and structured SRVs can be storage buffers when any 4-byte aligned range can be bound as one
 		bool storageBuffers = false;
 		bool vulkanMemoryModel = false; // assumed enabled, DXIL shaders using Device scope are translated to it
+		bool cooperativeMatrices = false; // see D3D12OnVk::CooperativeMatrices
 		bool fuseDots = false;          // see FuseDotAccumulate
 
 		// The game's command buffer of the evaluation in progress. XeFG's own command lists record into it instead of
@@ -333,6 +335,10 @@ namespace
 
 		// Images that still need their transition out of VK_IMAGE_LAYOUT_UNDEFINED, done by the next recorded command
 		std::vector<std::pair<VkImage, VkImageAspectFlags>> uninitialized;
+
+		// Committed buffers of device memory that still need their zeros, which D3D12 promises and Vulkan memory doesn't
+		// have: filled by the next recorded command
+		std::vector<Resource*> unfilled;
 
 		// Descriptor sets come from a ring of pool groups, a group is reset when the ring comes back to it.
 		// ponytail: assumes 64 command list recordings are enough for the GPU to be done with a group, like
@@ -595,6 +601,7 @@ namespace
 				device->addresses.erase(address);
 
 			std::erase_if(device->uninitialized, [this](auto& pending) { return pending.first == image; });
+			std::erase(device->unfilled, this);
 		}
 
 		vk.vkDestroyBuffer(handle, bounce, nullptr);
@@ -875,7 +882,15 @@ namespace
 
 		D3D12_ROOT_PARAMETER_TYPE type;
 		std::vector<Range> ranges;
-		uint32_t space = 0, reg = 0, words = 0, wordOffset = 0; // root constants
+		uint32_t space = 0, reg = 0;        // root constants and root descriptors
+		uint32_t words = 0, wordOffset = 0; // root constants
+
+		// A buffer bound by its GPU address instead of through a table
+		bool IsRootDescriptor() const
+		{
+			return type == D3D12_ROOT_PARAMETER_TYPE_CBV || type == D3D12_ROOT_PARAMETER_TYPE_SRV ||
+				type == D3D12_ROOT_PARAMETER_TYPE_UAV;
+		}
 	};
 
 	struct StaticSampler
@@ -900,12 +915,23 @@ namespace
 				device->vk.vkDestroySampler(device->handle, sampler.sampler, nullptr);
 		}
 
-		// The root parameter and table offset holding register reg of space
+		// The root parameter and table offset holding register reg of space (offset 0 for a root descriptor)
 		bool Locate(D3D12_DESCRIPTOR_RANGE_TYPE type, uint32_t space, uint32_t reg, uint32_t& parameter,
 			uint32_t& offset) const
 		{
+			const auto rootType = type == D3D12_DESCRIPTOR_RANGE_TYPE_SRV ? D3D12_ROOT_PARAMETER_TYPE_SRV
+				: type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV ? D3D12_ROOT_PARAMETER_TYPE_UAV : D3D12_ROOT_PARAMETER_TYPE_CBV;
+
 			for (uint32_t p = 0; p < parameters.size(); p++)
 			{
+				if (parameters[p].type == rootType && type != D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER &&
+					parameters[p].space == space && parameters[p].reg == reg)
+				{
+					parameter = p;
+					offset = 0;
+					return true;
+				}
+
 				for (auto& range : parameters[p].ranges)
 				{
 					if (range.type == type && range.space == space && reg >= range.base &&
@@ -1028,6 +1054,7 @@ namespace
 		VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
 		std::vector<Binding> bindings;
 		uint32_t rootWords = 0;
+		std::vector<bool> rootDescriptors; // per root parameter: a buffer bound by its address
 
 		~PipelineState()
 		{
@@ -1564,15 +1591,21 @@ namespace
 		VkCommandBuffer Record()
 		{
 			std::vector<VkImageMemoryBarrier> barriers;
+			bool filled = false;
 			{
 				std::scoped_lock lock(device->mutex);
 				for (auto& [image, aspect] : device->uninitialized)
 					barriers.push_back(ImageBarrier(image, aspect, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL));
 
+				for (Resource* buffer : device->unfilled)
+					device->vk.vkCmdFillBuffer(cmd, buffer->buffer, 0, VK_WHOLE_SIZE, 0);
+
+				filled = !device->unfilled.empty();
 				device->uninitialized.clear();
+				device->unfilled.clear();
 			}
 
-			if (!started || !barriers.empty())
+			if (!started || !barriers.empty() || filled)
 				FullBarrier(device, cmd, barriers);
 
 			started = true;
@@ -1615,10 +1648,34 @@ namespace
 			self->tables[index] = base.ptr;
 		}
 
+		static void STDMETHODCALLTYPE SetComputeRoot32BitConstant(CommandList* self, UINT index, UINT value, UINT offset)
+		{
+			self->rootWords[self->rootSignature->parameters[index].wordOffset + offset] = value;
+		}
+
 		static void STDMETHODCALLTYPE SetComputeRoot32BitConstants(CommandList* self, UINT index, UINT count,
 			const void* data, UINT offset)
 		{
 			memcpy(self->rootWords.data() + self->rootSignature->parameters[index].wordOffset + offset, data, count * 4);
+		}
+
+		// Root descriptors: the buffer's GPU address takes the table's place
+		static void STDMETHODCALLTYPE SetComputeRootConstantBufferView(CommandList* self, UINT index,
+			D3D12_GPU_VIRTUAL_ADDRESS address)
+		{
+			self->tables[index] = address;
+		}
+
+		static void STDMETHODCALLTYPE SetComputeRootShaderResourceView(CommandList* self, UINT index,
+			D3D12_GPU_VIRTUAL_ADDRESS address)
+		{
+			self->tables[index] = address;
+		}
+
+		static void STDMETHODCALLTYPE SetComputeRootUnorderedAccessView(CommandList* self, UINT index,
+			D3D12_GPU_VIRTUAL_ADDRESS address)
+		{
+			self->tables[index] = address;
 		}
 
 		static void STDMETHODCALLTYPE Dispatch(CommandList* self, UINT x, UINT y, UINT z);
@@ -1726,6 +1783,26 @@ namespace
 				write.pTexelBufferView = views.data() + views.size();
 
 				UINT64 table = self->tables[b.parameter];
+				if (b.parameter < pso->rootDescriptors.size() && pso->rootDescriptors[b.parameter])
+				{
+					// The buffer from its address on, as words
+					uint64_t offset = 0;
+					Resource* r = self->device->FindAddress(table, offset);
+					if (!r)
+					{
+						Log::Error("D3D12OnVk: binding {} of a dispatch has no buffer at its address", b.binding);
+						continue;
+					}
+
+					if (b.type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER || b.type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER)
+						views.push_back(r->BufferView(VK_FORMAT_R32_UINT, offset, (r->desc.Width - offset) & ~3ull));
+					else
+						buffers.push_back({ r->buffer, offset, VK_WHOLE_SIZE });
+
+					writes.push_back(write);
+					continue;
+				}
+
 				for (uint32_t i = 0; i < b.count; i++)
 				{
 					static const Descriptor empty;
@@ -1919,7 +1996,10 @@ namespace
 			CommonMethods,
 			{ METHOD(CommandList, Close), METHOD(CommandList, Reset), METHOD(CommandList, SetPipelineState),
 				METHOD(CommandList, SetDescriptorHeaps), METHOD(CommandList, SetComputeRootSignature),
-				METHOD(CommandList, SetComputeRootDescriptorTable), METHOD(CommandList, SetComputeRoot32BitConstants),
+				METHOD(CommandList, SetComputeRootDescriptorTable), METHOD(CommandList, SetComputeRoot32BitConstant),
+				METHOD(CommandList, SetComputeRoot32BitConstants), METHOD(CommandList, SetComputeRootConstantBufferView),
+				METHOD(CommandList, SetComputeRootShaderResourceView),
+				METHOD(CommandList, SetComputeRootUnorderedAccessView),
 				METHOD(CommandList, Dispatch), METHOD(CommandList, ResourceBarrier), METHOD(CommandList, CopyBufferRegion),
 				METHOD(CommandList, CopyTextureRegion), METHOD(CommandList, CopyResource),
 				METHOD(CommandList, ClearUnorderedAccessViewUint) });
@@ -1947,6 +2027,90 @@ namespace
 		static void** vtable = BuildVTable("ID3D12CommandQueue", D3D12Vtables::CommandQueueMethods, CommonMethods,
 			{ METHOD(CommandQueue, ExecuteCommandLists), METHOD(CommandQueue, Signal) });
 		return vtable;
+	}
+
+	constexpr uint32_t SpirvMagic = 0x07230203;
+	constexpr uint32_t MatrixSubgroupSize = 32;
+
+	bool IsSpirv(const D3D12_SHADER_BYTECODE& bytecode)
+	{
+		return bytecode.BytecodeLength >= 20 && bytecode.BytecodeLength % 4 == 0 &&
+			*static_cast<const uint32_t*>(bytecode.pShaderBytecode) == SpirvMagic;
+	}
+
+	// The bindings of one of the dll's own SPIR-V kernels. Those are written against a root signature: binding N of
+	// set 0 is root parameter N (a root descriptor or a table of one descriptor) and the push constants are its root
+	// constants
+	bool Reflect(std::span<const uint32_t> spirv, const RootSignature& rootSignature, std::vector<Binding>& bindings)
+	{
+		constexpr uint32_t OpTypeInt = 21, OpTypeImage = 25, OpTypePointer = 32, OpVariable = 59, OpDecorate = 71,
+			DecorationBinding = 33, UniformConstant = 0, Uniform = 2, StorageBuffer = 12;
+
+		struct Image
+		{
+			uint32_t sampledType, sampled;
+		};
+
+		std::map<uint32_t, uint32_t> bindingOf, pointees; // variable to binding, pointer type to its type
+		std::map<uint32_t, IntegerSign> ints;
+		std::map<uint32_t, Image> images;
+		std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> variables; // id, pointer type, storage class
+		for (size_t i = 5; i < spirv.size() && spirv[i] >> 16 && i + (spirv[i] >> 16) <= spirv.size(); i += spirv[i] >> 16)
+		{
+			const uint32_t op = spirv[i] & 0xFFFF, words = spirv[i] >> 16;
+			if (op == OpDecorate && words == 4 && spirv[i + 2] == DecorationBinding)
+				bindingOf[spirv[i + 1]] = spirv[i + 3];
+			else if (op == OpTypeInt && words == 4)
+				ints[spirv[i + 1]] = spirv[i + 3] ? IntegerSign::Signed : IntegerSign::Unsigned;
+			else if (op == OpTypeImage && words >= 9)
+				images[spirv[i + 1]] = { spirv[i + 2], spirv[i + 7] };
+			else if (op == OpTypePointer && words == 4)
+				pointees[spirv[i + 1]] = spirv[i + 3];
+			else if (op == OpVariable && words >= 4)
+				variables.emplace_back(spirv[i + 2], spirv[i + 1], spirv[i + 3]);
+		}
+
+		for (auto [variable, pointer, storageClass] : variables)
+		{
+			auto binding = bindingOf.find(variable);
+			if (binding == bindingOf.end())
+				continue;
+
+			if (binding->second >= rootSignature.parameters.size())
+			{
+				Log::Error("D3D12OnVk: binding {} of a kernel isn't a root parameter", binding->second);
+				return false;
+			}
+
+			Binding b{ binding->second, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, binding->second, 0, VK_NULL_HANDLE,
+				VK_IMAGE_VIEW_TYPE_2D };
+			if (storageClass == Uniform)
+			{
+				b.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+			}
+			else if (storageClass == UniformConstant)
+			{
+				auto image = images.find(pointees[pointer]);
+				if (image == images.end())
+				{
+					Log::Error("D3D12OnVk: binding {} of a kernel is neither a buffer nor an image", binding->second);
+					return false;
+				}
+
+				// 2: a storage image, else read through texelFetch
+				b.type = image->second.sampled == 2 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+				if (auto sign = ints.find(image->second.sampledType); sign != ints.end())
+					b.sign = sign->second;
+			}
+			else if (storageClass != StorageBuffer)
+			{
+				continue;
+			}
+
+			bindings.push_back(b);
+		}
+
+		return true;
 	}
 
 	// The device's methods
@@ -2063,7 +2227,8 @@ namespace
 				}
 				else
 				{
-					Log::Error("D3D12OnVk: root descriptors aren't supported");
+					parameter.space = in.Descriptor.RegisterSpace;
+					parameter.reg = in.Descriptor.ShaderRegister;
 				}
 
 				rs->parameters.push_back(std::move(parameter));
@@ -2085,12 +2250,25 @@ namespace
 			Translation translation{ As<RootSignature>(desc->pRootSignature), self->storageBuffers };
 			std::vector<uint32_t> spirv;
 
-			if (!Translate(self, desc->CS, translation, spirv))
+			// The dll's own kernels come as SPIR-V, everything else is DXIL
+			const bool own = IsSpirv(desc->CS);
+			if (own)
+			{
+				spirv.assign(static_cast<const uint32_t*>(desc->CS.pShaderBytecode),
+					static_cast<const uint32_t*>(desc->CS.pShaderBytecode) + desc->CS.BytecodeLength / 4);
+				if (!Reflect(spirv, *translation.rootSignature, translation.bindings))
+					return E_INVALIDARG;
+			}
+			else if (!Translate(self, desc->CS, translation, spirv))
+			{
 				return E_INVALIDARG;
+			}
 
 			auto pso = New<PipelineState>(self);
 			pso->bindings = std::move(translation.bindings);
 			pso->rootWords = translation.rootSignature->rootWords;
+			for (auto& parameter : translation.rootSignature->parameters)
+				pso->rootDescriptors.push_back(parameter.IsRootDescriptor());
 
 			std::vector<VkDescriptorSetLayoutBinding> bindings;
 			for (auto& b : pso->bindings)
@@ -2115,8 +2293,13 @@ namespace
 			VkShaderModule module = VK_NULL_HANDLE;
 			vk.vkCreateShaderModule(self->handle, &moduleInfo, nullptr, &module);
 
+			// The dll's kernels are written for the 32 invocations a 16x16x16 matrix is spread over
+			VkPipelineShaderStageRequiredSubgroupSizeCreateInfo subgroupSize{
+				VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, nullptr, MatrixSubgroupSize };
+
 			VkComputePipelineCreateInfo pipelineInfo{ VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
-			pipelineInfo.stage = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
+			pipelineInfo.stage = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, own ? &subgroupSize : nullptr,
+				own ? VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT : 0u,
 				VK_SHADER_STAGE_COMPUTE_BIT, module, "main" }; // dxil-spirv's entry point, whatever the DXIL called it
 			pipelineInfo.layout = pso->layout;
 			VkResult result = vk.vkCreateComputePipelines(self->handle, self->pipelineCache, 1, &pipelineInfo, nullptr,
@@ -2128,6 +2311,13 @@ namespace
 				Log::Error("D3D12OnVk: vkCreateComputePipelines error {}", (int)result);
 				Object::Release(pso);
 				return E_FAIL;
+			}
+
+			// The port knows XeFG's network shaders by their bytecode
+			if (!own)
+			{
+				NetworkPort::OnPipeline(reinterpret_cast<ID3D12PipelineState*>(pso), desc->CS.pShaderBytecode,
+					desc->CS.BytecodeLength);
 			}
 
 			return Return(pso, riid, out);
@@ -2359,6 +2549,17 @@ namespace
 				return E_OUTOFMEMORY;
 			}
 
+			// D3D12 hands out committed resources zeroed
+			if (resource->mapped)
+			{
+				memset(resource->mapped, 0, (size_t)reqs.size);
+			}
+			else if (resource->buffer)
+			{
+				std::scoped_lock lock(self->mutex);
+				self->unfilled.push_back(resource);
+			}
+
 			return Return(resource, riid, out);
 		}
 
@@ -2465,6 +2666,81 @@ namespace
 	}
 } // namespace
 
+namespace
+{
+	// The feature struct of VK_EXT_cooperative_matrix_maintenance1, which the Vulkan headers here don't have yet
+	struct CooperativeMatrixMaintenance1Features
+	{
+		VkStructureType sType = static_cast<VkStructureType>(1000659000);
+		void* pNext = nullptr;
+		VkBool32 cooperativeMatrixProperties2 = VK_FALSE;
+		VkBool32 cooperativeMatrixReductions = VK_FALSE;
+		VkBool32 cooperativeMatrixConversions = VK_FALSE;
+		VkBool32 cooperativeMatrixPerElementOperations = VK_FALSE;
+		VkBool32 cooperativeMatrixGetCoordinate = VK_FALSE;
+	};
+
+	// What the network port's kernels need of the GPU: VK_KHR_cooperative_matrix with 16x16x16 matrices of signed bytes
+	// summed into 32-bit integers, VK_EXT_cooperative_matrix_maintenance1's element coordinates and compute shaders of
+	// full 32-invocation subgroups.
+	// ponytail: like integer dot products, assumes the game's device enabled what the GPU has (OptiScaler does that for
+	// cooperative matrices). AMD's driver answers the maintenance features without listing the extension, and takes
+	// its SPIR-V either way, so the features decide
+	bool HasCooperativeMatrices(Device* device)
+	{
+		auto& vk = device->vk;
+		char setting[8]{};
+		if (GetEnvironmentVariableA("DLSSG_TO_XEFG_COOPERATIVE_MATRIX", setting, sizeof(setting)) && setting[0] == '0')
+			return false;
+
+		if (!vk.vkEnumerateDeviceExtensionProperties || !vk.vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)
+			return false;
+
+		uint32_t count = 0;
+		vk.vkEnumerateDeviceExtensionProperties(device->physicalDevice, nullptr, &count, nullptr);
+		std::vector<VkExtensionProperties> extensions(count);
+		vk.vkEnumerateDeviceExtensionProperties(device->physicalDevice, nullptr, &count, extensions.data());
+		extensions.resize(count);
+		if (std::ranges::none_of(extensions, [](const VkExtensionProperties& e)
+			{ return strcmp(e.extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) == 0; }))
+			return false;
+
+		CooperativeMatrixMaintenance1Features maintenance;
+		VkPhysicalDeviceCooperativeMatrixFeaturesKHR matrices{
+			VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR, &maintenance };
+		VkPhysicalDeviceVulkan13Features features13{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, &matrices };
+		VkPhysicalDeviceFeatures2 features{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &features13 };
+		vk.vkGetPhysicalDeviceFeatures2(device->physicalDevice, &features);
+		if (!matrices.cooperativeMatrix || !maintenance.cooperativeMatrixGetCoordinate || !features13.subgroupSizeControl ||
+			!features13.computeFullSubgroups)
+			return false;
+
+		VkPhysicalDeviceVulkan11Properties properties11{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES };
+		VkPhysicalDeviceVulkan13Properties properties13{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES,
+			&properties11 };
+		VkPhysicalDeviceProperties2 properties{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &properties13 };
+		vk.vkGetPhysicalDeviceProperties2(device->physicalDevice, &properties);
+		if (properties13.minSubgroupSize > MatrixSubgroupSize || properties13.maxSubgroupSize < MatrixSubgroupSize ||
+			!(properties13.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) ||
+			!(properties11.subgroupSupportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) ||
+			properties.properties.limits.maxComputeSharedMemorySize < 32768) // the kernels' sums and staged inputs
+			return false;
+
+		count = 0;
+		vk.vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(device->physicalDevice, &count, nullptr);
+		std::vector<VkCooperativeMatrixPropertiesKHR> shapes(count,
+			{ VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR });
+		vk.vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(device->physicalDevice, &count, shapes.data());
+		shapes.resize(count);
+		return std::ranges::any_of(shapes, [](const VkCooperativeMatrixPropertiesKHR& s)
+			{
+				return s.MSize == 16 && s.NSize == 16 && s.KSize == 16 && s.AType == VK_COMPONENT_TYPE_SINT8_KHR &&
+					s.BType == VK_COMPONENT_TYPE_SINT8_KHR && s.CType == VK_COMPONENT_TYPE_SINT32_KHR &&
+					s.ResultType == VK_COMPONENT_TYPE_SINT32_KHR && s.scope == VK_SCOPE_SUBGROUP_KHR;
+			});
+	}
+} // namespace
+
 ID3D12Device* D3D12OnVk::CreateDevice(const DeviceInfo& info)
 {
 	auto device = New<Device>(nullptr);
@@ -2507,7 +2783,10 @@ ID3D12Device* D3D12OnVk::CreateDevice(const DeviceInfo& info)
 	VkPipelineCacheCreateInfo cacheInfo{ VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
 	vk.vkCreatePipelineCache(info.device, &cacheInfo, nullptr, &device->pipelineCache);
 
-	Log::Info("D3D12OnVk: device on {}, integer dot product: {}", device->properties.deviceName, device->integerDotProduct);
+	device->cooperativeMatrices = HasCooperativeMatrices(device);
+
+	Log::Info("D3D12OnVk: device on {}, integer dot product: {}, int8 cooperative matrices: {}",
+		device->properties.deviceName, device->integerDotProduct, device->cooperativeMatrices);
 	return reinterpret_cast<ID3D12Device*>(device);
 }
 
@@ -2521,6 +2800,8 @@ ID3D12GraphicsCommandList* D3D12OnVk::WrapCommandBuffer(ID3D12Device* device, Vk
 }
 
 bool D3D12OnVk::IsDevice(ID3D12Device* device) { return *reinterpret_cast<void***>(device) == Device::VTable(); }
+
+bool D3D12OnVk::CooperativeMatrices(ID3D12Device* device) { return IsDevice(device) && As<Device>(device)->cooperativeMatrices; }
 
 void D3D12OnVk::ReleaseHeld(ID3D12Device* device)
 {

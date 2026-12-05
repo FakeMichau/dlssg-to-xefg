@@ -78,6 +78,8 @@ namespace
 				line += " \xC2\xB7 WMMA (AMD)";
 			else if (current.waveMatrix == WaveMatrix::Path::LinAlg)
 				line += " \xC2\xB7 WMMA (LinAlg)";
+			else if (current.waveMatrix == WaveMatrix::Path::CooperativeMatrix)
+				line += " \xC2\xB7 cooperative matrices";
 		}
 
 		api->Text(line.c_str());
@@ -112,7 +114,8 @@ namespace
 
 		const bool noAmd = Plugin::amdIntrinsics == Plugin::Xmx::Unsupported;
 		const bool noLinAlg = Plugin::linAlg == Plugin::Xmx::Unsupported;
-		const bool none = noAmd && noLinAlg;
+		const bool noCooperative = Plugin::cooperativeMatrices != Plugin::Xmx::Supported;
+		const bool none = noAmd && noLinAlg && noCooperative;
 		bool networkPort = Plugin::options.networkPort;
 
 		api->SameLine();
@@ -129,19 +132,31 @@ namespace
 			: "Runs whole parts of the default network with dlssg-to-xefg's own kernels on the wave matrices\n"
 			  "picked below (the flow nets and the fusion U-Net), same output. Off: XeFG's shaders for them.");
 
-		const char* const items[] = { "Off", "Auto", "AMD intrinsics", "LinAlg (SM 6.10)" };
-		const bool disabled[] = { false, none, noAmd, noLinAlg };
-		auto waveMatrices = static_cast<int32_t>(Plugin::options.waveMatrices.load());
+		// The API's own ways only: Off and Auto, then AMD intrinsics and LinAlg on D3D12, cooperative matrices on Vulkan
+		using Plugin::WaveMatrices;
+		const bool vulkan = Plugin::vulkan;
+		const char* const d3d12Items[] = { "Off", "Auto", "AMD intrinsics", "LinAlg (SM 6.10)" };
+		const bool d3d12Disabled[] = { false, none, noAmd, noLinAlg };
+		const char* const vulkanItems[] = { "Off", "Auto", "Cooperative matrices" };
+		const bool vulkanDisabled[] = { false, noCooperative, noCooperative };
+		const auto picked = Plugin::ForApi(Plugin::options.waveMatrices, vulkan);
+		auto item = picked == WaveMatrices::CooperativeMatrix ? 2 : static_cast<int32_t>(picked);
 
-		if (api->Combo("Wave matrices", &waveMatrices, items, (int32_t)std::size(items), disabled))
+		if (api->Combo("Wave matrices", &item, vulkan ? vulkanItems : d3d12Items, vulkan ? 3 : 4,
+			vulkan ? vulkanDisabled : d3d12Disabled))
 		{
-			Plugin::options.waveMatrices = static_cast<Plugin::WaveMatrices>(waveMatrices);
-			api->SetInt(self, "WaveMatrices", waveMatrices);
+			const auto value = vulkan && item == 2 ? WaveMatrices::CooperativeMatrix : static_cast<WaveMatrices>(item);
+			Plugin::options.waveMatrices = value;
+			api->SetInt(self, "WaveMatrices", static_cast<int32_t>(value));
 		}
 
 		api->ItemTooltip(none
-			? "Only for GPUs with int8 wave matrices, on DX12, default network: AMD's driver extension (RDNA4)\n"
-			  "or Shader Model 6.10 LinAlg (needs the 1.621 Agility SDK, OptiScaler's FsrAgilitySDKUpgrade)"
+			? "Only for GPUs with int8 wave matrices, default network. DX12: AMD's driver extension (RDNA4)\n"
+			  "or Shader Model 6.10 LinAlg (needs the 1.621 Agility SDK, OptiScaler's FsrAgilitySDKUpgrade).\n"
+			  "Vulkan: VK_KHR_cooperative_matrix with VK_EXT_cooperative_matrix_maintenance1"
+			: vulkan
+			? "Runs the default network's flow nets and fusion U-Net on int8 cooperative matrices\n"
+			  "(the network port's kernels), same output. Off uses XeFG's own shaders. Recreates XeFG's context."
 			: "Runs the default network's heaviest convolutions on int8 wave matrices, same output.\n"
 			  "Auto: AMD's driver extension where it's there, else Shader Model 6.10 LinAlg.\n"
 			  "Off uses XeFG's own shaders. Recreates XeFG's context.");
@@ -193,7 +208,7 @@ extern "C" __declspec(dllexport) bool OptiPluginInit(const OptiPluginApi* optiAp
 	// Wmma=false is the older AMD WMMA checkbox, off
 	const auto waveMatrices = api->GetInt(self, "WaveMatrices", api->GetBool(self, "Wmma", true)
 		? (int32_t)Plugin::WaveMatrices::Auto : (int32_t)Plugin::WaveMatrices::Off);
-	if (waveMatrices >= (int32_t)Plugin::WaveMatrices::Off && waveMatrices <= (int32_t)Plugin::WaveMatrices::LinAlg)
+	if (waveMatrices >= (int32_t)Plugin::WaveMatrices::Off && waveMatrices <= (int32_t)Plugin::WaveMatrices::CooperativeMatrix)
 		Plugin::options.waveMatrices = static_cast<Plugin::WaveMatrices>(waveMatrices);
 
 	return api->RegisterTab(self, "dlssg-to-xefg", "XeFG replacing DLSS Frame Generation", DrawTab, nullptr);

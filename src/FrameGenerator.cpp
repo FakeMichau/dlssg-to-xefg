@@ -405,24 +405,30 @@ static int32_t PickModel(ID3D12Device* device)
 	return xmx && Plugin::options.xmxNetwork ? XeFGXmxModel : XeFGModel;
 }
 
-// int8 wave matrices only replace default network shaders, on native D3D12
+// int8 wave matrices only run the default network: on native D3D12 AMD's intrinsics or LinAlg, on Vulkan the network
+// port's cooperative matrix kernels
 static WaveMatrix::Path PickWaveMatrix(ID3D12Device* device, int32_t model)
 {
 	using Plugin::Xmx;
 	using enum WaveMatrix::Path;
 
+	const bool cooperative = model == XeFGModel && D3D12OnVk::CooperativeMatrices(device);
+	const auto picked = Plugin::ForApi(Plugin::options.waveMatrices, D3D12OnVk::IsDevice(device));
+	Plugin::vulkan = D3D12OnVk::IsDevice(device);
+	Plugin::cooperativeMatrices = cooperative ? Xmx::Supported : Xmx::Unsupported;
+
 	if (model != XeFGModel || D3D12OnVk::IsDevice(device))
 	{
 		Plugin::amdIntrinsics = Xmx::Unsupported;
 		Plugin::linAlg = Xmx::Unsupported;
-		return None;
+		return cooperative && picked != Plugin::WaveMatrices::Off ? CooperativeMatrix : None;
 	}
 
 	const auto support = WaveMatrix::Prepare(device);
 	Plugin::amdIntrinsics = support.amdIntrinsics ? Xmx::Supported : Xmx::Unsupported;
 	Plugin::linAlg = support.linAlg ? Xmx::Supported : Xmx::Unsupported;
 
-	switch (Plugin::options.waveMatrices)
+	switch (picked)
 	{
 	case Plugin::WaveMatrices::Auto:
 		return support.amdIntrinsics ? AmdIntrinsics : support.linAlg ? LinAlg : None;

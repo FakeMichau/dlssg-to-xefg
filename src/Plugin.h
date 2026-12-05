@@ -12,10 +12,19 @@ namespace Plugin
 	enum class WaveMatrices : int32_t
 	{
 		Off,
-		Auto, // AMD intrinsics where there, else LinAlg
+		Auto, // AMD intrinsics where there, else LinAlg; on Vulkan cooperative matrices
 		AmdIntrinsics,
 		LinAlg,
+		CooperativeMatrix, // Vulkan
 	};
+
+	// One setting for both APIs: a pick that is the other API's counts as Auto
+	constexpr WaveMatrices ForApi(WaveMatrices picked, bool vulkan)
+	{
+		const bool vulkanPick = picked == WaveMatrices::CooperativeMatrix;
+		const bool d3d12Pick = picked == WaveMatrices::AmdIntrinsics || picked == WaveMatrices::LinAlg;
+		return (vulkan ? d3d12Pick : vulkanPick) ? WaveMatrices::Auto : picked;
+	}
 
 	struct Options
 	{
@@ -45,6 +54,10 @@ namespace Plugin
 	// The same for the two ways to int8 wave matrices (WaveMatrix)
 	inline std::atomic<Xmx> amdIntrinsics = Xmx::Unknown;
 	inline std::atomic<Xmx> linAlg = Xmx::Unknown;
+	// and for Vulkan's int8 cooperative matrices, which the network port's kernels use there
+	inline std::atomic<Xmx> cooperativeMatrices = Xmx::Unknown;
+	// The frame generator that ran last is on Vulkan: the tab offers that API's wave matrices
+	inline std::atomic_bool vulkan = false;
 
 	// One real frame of the frame generator that ran last
 	struct Status
