@@ -175,14 +175,15 @@ static DXGI_FORMAT VectorViewFormat(DXGI_FORMAT format)
 }
 
 // Whether CaptureHalf can halve this depth and these motion vectors, their regions in data: plain 2D textures of the
-// back buffer's size that a shader can read as they are, on native D3D12
+// back buffer's size that a shader can read as they are.
+// ponytail: on Vulkan the game's images are taken to allow sampling, a Vulkan image can't be asked for its usage
 bool FrameGenerator::HalfUsable(ID3D12Resource* depth, ID3D12Resource* mvecs, const xefgd_frame_t& data) const
 {
 	const auto size = data.backBuffer.size;
 	const auto same = [](xefgd_2d_t a, xefgd_2d_t b) { return a.x == b.x && a.y == b.y; };
 
-	if (halfPass.failed || D3D12OnVk::IsDevice(device.Get()) || !same(data.depth.size, size) ||
-		!same(data.motionVectors.size, size) || size.x < 2 || size.y < 2)
+	if (halfPass.failed || !same(data.depth.size, size) || !same(data.motionVectors.size, size) || size.x < 2 ||
+		size.y < 2)
 	{
 		return false;
 	}
@@ -731,7 +732,7 @@ void FrameGenerator::CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const 
 
 	// XeFG splats at the motion vectors' size where they are smaller than the output, an upscaler's as much as halved
 	// ones, and its own splat loses edges there (shaders/XeFGSplatPadded.hlsl)
-	const bool smallInputs = !D3D12OnVk::IsDevice(device.Get()) && data.motionVectors.size.x < data.backBuffer.size.x &&
+	const bool smallInputs = data.motionVectors.size.x < data.backBuffer.size.x &&
 		data.motionVectors.size.y < data.backBuffer.size.y;
 	frame.halved = halfUsable && Plugin::options.halfInputs && CaptureHalf(cmdList, depth, mvecs, depthInverted, frame);
 	frame.padSplat = frame.halved || smallInputs;
@@ -813,8 +814,8 @@ FrameGenerator::InterpolateResult FrameGenerator::Interpolate(ID3D12GraphicsComm
 	params.frameCount = 1;
 
 	// The network port records its own kernels for the parts of XeFG's network it has, and scales the flows of the
-	// default network on native D3D12 to a chosen time
-	const bool scaleFlows = settings.model == XeFGModel && !D3D12OnVk::IsDevice(device.Get());
+	// default network to a chosen time
+	const bool scaleFlows = settings.model == XeFGModel;
 
 	// XeFG's own times above 4X (fifths and sixths) are as much outside what its flow nets place well as a chosen one,
 	// computed the way XeFG does. At 3X and 4X the tab's switch decides: XeFG's own times, or 0.5 as well. Wherever the

@@ -38,10 +38,10 @@ namespace Plugin
 		// the game gives one
 		std::atomic_bool uiInterpolation = true;
 		// 3X and 4X: XeFG's flow nets run at 0.5 like they do above 4X and at chosen times, so that the generated
-		// frames of a pair share them (NetworkPort::Pair). Default network on native D3D12
+		// frames of a pair share them (NetworkPort::Pair). Default network
 		std::atomic_bool shareFlows = true;
 		// Depth and motion vectors that come at the back buffer's size go to XeFG at half of it per axis
-		// (FrameGenerator::CaptureHalf). Native D3D12
+		// (FrameGenerator::CaptureHalf)
 		std::atomic_bool halfInputs = false;
 		// Not saved
 		std::atomic_bool debugLines = false;

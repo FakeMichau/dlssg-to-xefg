@@ -45,9 +45,9 @@ of `MultiFrameIndex / (MultiFrameCount + 1)`, the same as DLSS Enabler. Index 1 
 `MultiFrameCount` ends it. It patches the 22 bytes where XeFG computes the time, on first use.
 
 XeFG's flow networks take the time as an input, but only place fast, detailed content well at the times its own 2X to
-4X use. With the default network on native D3D12 they run at 0.5 for any other time, a chosen one or those of 5X and
-6X, and the flows they give are scaled to the frame's time, which assumes motion that is linear between the two real
-frames. On Vulkan and with the XMX network they get the time as it is.
+4X use. With the default network they run at 0.5 for any other time, a chosen one or those of 5X and 6X, and the
+flows they give are scaled to the frame's time, which assumes motion that is linear between the two real frames. With
+the XMX network they get the time as it is.
 
 ## Which libxess_fg.dll is used
 
@@ -66,26 +66,25 @@ were only verified for 1.3.1 and 1.3.4.
 Loaded by OptiScaler from `custom\<name>\dlssg`, the dll adds a **dlssg-to-xefg** tab under PLUGINS with XeFG's status
 and its settings, kept in `[Plugin.<name>]` of `OptiScaler.ini`.
 
-While the menu is open on DX12, the status shows the GPU time frame generation takes, per fake frame and per real
-frame.
+While the menu is open, the status shows the GPU time frame generation takes, per fake frame and per real frame.
 
-**Share flow nets between fake frames** (on by default, default network on DX12): XeFG's flow networks run once per
+**Share flow nets between fake frames** (on by default, default network): XeFG's flow networks run once per
 pair of real frames, at 0.5, and every generated frame scales their flows to its own time, instead of once per
 generated frame. Faster at 3X and 4X, whose image then differs a little from XeFG's own, which runs the networks at
 each frame's time. 5X, 6X and chosen times always work this way.
 
-**Half-res MVs and depth** (off by default, DX12): where the game gives motion vectors and depth at the
+**Half-res MVs and depth** (off by default): where the game gives motion vectors and depth at the
 output's size (no upscaler, or one at native resolution), XeFG gets them at half the size per axis, one pixel of
 each 2x2 block. That is what it gets from any game with an upscaler, and its motion vector pass then covers a quarter
-of the pixels: about 9% less GPU time at 1440p and 14% at 4K on an RX 9070 XT, for edges of moving objects that
-are a little less exact.
+of the pixels: about 9% less GPU time at 1440p and 14% at 4K on an RX 9070 XT (7% at 1440p on Vulkan), for edges of
+moving objects that are a little less exact.
 
 **UI interpolation** (on by default): the UI is interpolated together with the scene. Off takes it from the game's
 HUDless image where the game gives one.
 
 With motion vectors smaller than the output, an upscaler's or the halved ones, XeFG loses up to two pixels along
-every edge that uncovers background. On DX12 with the default network the dll runs its own motion vector pass
-there, which pads those edges (`DLSSG_TO_XEFG_PADDED_SPLAT=0` keeps XeFG's).
+every edge that uncovers background. With the default network the dll runs its own motion vector pass there, which
+pads those edges (`DLSSG_TO_XEFG_PADDED_SPLAT=0` keeps XeFG's).
 
 ## Build
 

@@ -1,5 +1,4 @@
 #include "Timing.h"
-#include "D3D12OnVk.h"
 #include "Log.h"
 
 #include <Windows.h>
@@ -99,7 +98,7 @@ bool GpuTimer::Create(ID3D12Device* device)
 
 void GpuTimer::Begin(ID3D12Device* device, ID3D12GraphicsCommandList* list)
 {
-	if (failed || !Timing::Wanted() || D3D12OnVk::IsDevice(device))
+	if (failed || !Timing::Wanted())
 		return;
 
 	if (!heap && !Create(device))

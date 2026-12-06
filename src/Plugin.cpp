@@ -209,7 +209,7 @@ namespace
 		}
 
 		api->ItemTooltip("Only takes effect without upscaling or with native AA.\n"
-						 "Edges of moving objects become less defined. DX12 only.");
+						 "Edges of moving objects become less defined.");
 		api->Disabled(false);
 
 		// Without a HUDless image the UI is interpolated whatever the setting says

@@ -86,6 +86,11 @@ namespace D3D12Vtables
 		"GetDevice"
 	};
 
+	constexpr const char* QueryHeapMethods[] = {
+		"QueryInterface", "AddRef", "Release", "GetPrivateData", "SetPrivateData", "SetPrivateDataInterface", "SetName",
+		"GetDevice"
+	};
+
 	constexpr const char* PipelineStateMethods[] = {
 		"QueryInterface", "AddRef", "Release", "GetPrivateData", "SetPrivateData", "SetPrivateDataInterface", "SetName",
 		"GetDevice", "GetCachedBlob"

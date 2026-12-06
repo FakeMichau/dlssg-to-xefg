@@ -1477,6 +1477,24 @@ namespace
 		return vtable;
 	}
 
+	// Timestamp query heaps
+	struct QueryHeap : Object
+	{
+		static inline const IID Iids[] = { __uuidof(IUnknown), __uuidof(ID3D12Object), __uuidof(ID3D12DeviceChild),
+			__uuidof(ID3D12Pageable), __uuidof(ID3D12QueryHeap) };
+		static void** VTable();
+
+		VkQueryPool pool = VK_NULL_HANDLE;
+
+		~QueryHeap() { device->vk.vkDestroyQueryPool(device->handle, pool, nullptr); }
+	};
+
+	void** QueryHeap::VTable()
+	{
+		static void** vtable = BuildVTable("ID3D12QueryHeap", D3D12Vtables::QueryHeapMethods, CommonMethods, {});
+		return vtable;
+	}
+
 	// Command allocators and lists. XeFG's own lists record into the game's command buffer, allocators hold nothing
 	struct CommandAllocator : Object
 	{
@@ -1574,10 +1592,11 @@ namespace
 			rootSignature = nullptr;
 		}
 
-		// Keeps object alive until the GPU is done with this evaluation's work, for XeFG's own lists
-		void Hold(void* object)
+		// Keeps object alive until the GPU is done with this evaluation's work: for XeFG's own lists, and wrapped
+		// images a dispatch reads, whose views the descriptor set holds past the evaluation that wrapped them
+		void Hold(void* object, bool wrapped = false)
 		{
-			if (!allocator)
+			if (!allocator && !wrapped)
 				return;
 
 			auto o = reinterpret_cast<Object*>(object);
@@ -1746,6 +1765,28 @@ namespace
 			VkDeviceSize size = descriptor.kind == Descriptor::Buffer ? descriptor.buffer.range & ~3ull : VK_WHOLE_SIZE;
 			self->device->vk.vkCmdFillBuffer(cmd, r->buffer, offset, size, values[0]);
 		}
+
+		// Timestamps only, written once all work recorded before them is done
+		static void STDMETHODCALLTYPE EndQuery(CommandList* self, ID3D12QueryHeap* heap, D3D12_QUERY_TYPE type, UINT index)
+		{
+			if (type != D3D12_QUERY_TYPE_TIMESTAMP)
+				return;
+
+			auto cmd = self->Record();
+			VkQueryPool pool = As<QueryHeap>(heap)->pool;
+			self->device->vk.vkCmdResetQueryPool(cmd, pool, index, 1);
+			self->device->vk.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, index);
+		}
+
+		static void STDMETHODCALLTYPE ResolveQueryData(CommandList* self, ID3D12QueryHeap* heap, D3D12_QUERY_TYPE type,
+			UINT first, UINT count, ID3D12Resource* destination, UINT64 offset)
+		{
+			if (type != D3D12_QUERY_TYPE_TIMESTAMP)
+				return;
+
+			self->device->vk.vkCmdCopyQueryPoolResults(self->Record(), As<QueryHeap>(heap)->pool, first, count,
+				As<Resource>(destination)->buffer, offset, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+		}
 	};
 
 	void CommandList::Dispatch(CommandList* self, UINT x, UINT y, UINT z)
@@ -1835,7 +1876,11 @@ namespace
 							view = d.resource->ImageView(key);
 						}
 
-						images.push_back({ VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL });
+						// Wrapped images are read in the layout their last barrier put them in
+						const bool sampled = b.type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && d.kind == Descriptor::Image;
+						images.push_back({ VK_NULL_HANDLE, view, sampled ? Layout(d.resource) : VK_IMAGE_LAYOUT_GENERAL });
+						if (d.kind == Descriptor::Image && d.resource->external)
+							self->Hold(d.resource, true);
 						break;
 					}
 					case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
@@ -2002,7 +2047,8 @@ namespace
 				METHOD(CommandList, SetComputeRootUnorderedAccessView),
 				METHOD(CommandList, Dispatch), METHOD(CommandList, ResourceBarrier), METHOD(CommandList, CopyBufferRegion),
 				METHOD(CommandList, CopyTextureRegion), METHOD(CommandList, CopyResource),
-				METHOD(CommandList, ClearUnorderedAccessViewUint) });
+				METHOD(CommandList, ClearUnorderedAccessViewUint), METHOD(CommandList, EndQuery),
+				METHOD(CommandList, ResolveQueryData) });
 		return vtable;
 	}
 
@@ -2020,12 +2066,24 @@ namespace
 		{
 			return Fence::Signal(As<Fence>(fence), value);
 		}
+
+		// Timestamps count in steps of the device's timestampPeriod nanoseconds
+		static HRESULT STDMETHODCALLTYPE GetTimestampFrequency(CommandQueue* self, UINT64* frequency)
+		{
+			const float period = self->device->properties.limits.timestampPeriod;
+			if (period <= 0.0f)
+				return E_FAIL;
+
+			*frequency = UINT64(1e9 / period + 0.5);
+			return S_OK;
+		}
 	};
 
 	void** CommandQueue::VTable()
 	{
 		static void** vtable = BuildVTable("ID3D12CommandQueue", D3D12Vtables::CommandQueueMethods, CommonMethods,
-			{ METHOD(CommandQueue, ExecuteCommandLists), METHOD(CommandQueue, Signal) });
+			{ METHOD(CommandQueue, ExecuteCommandLists), METHOD(CommandQueue, Signal),
+				METHOD(CommandQueue, GetTimestampFrequency) });
 		return vtable;
 	}
 
@@ -2259,9 +2317,20 @@ namespace
 				if (!Reflect(spirv, *translation.rootSignature, translation.bindings))
 					return E_INVALIDARG;
 			}
-			else if (!Translate(self, desc->CS, translation, spirv))
+			else
 			{
-				return E_INVALIDARG;
+				// XeFG's flow upsample becomes the dll's (NetworkPort::Replacement), which takes XeFG's root signature
+				const auto replacement = NetworkPort::Replacement(desc->CS.pShaderBytecode, desc->CS.BytecodeLength);
+				const bool replaced = !replacement.empty() &&
+					Translate(self, { replacement.data(), replacement.size() }, translation, spirv);
+				if (!replacement.empty() && !replaced)
+				{
+					Log::Warn("Flow upsample: the replacement can't be translated, using XeFG's shader");
+					NetworkPort::ReplacementFailed();
+				}
+
+				if (!replaced && !Translate(self, desc->CS, translation, spirv))
+					return E_INVALIDARG;
 			}
 
 			auto pso = New<PipelineState>(self);
@@ -2365,7 +2434,10 @@ namespace
 			if (desc)
 			{
 				mapping = desc->Shader4ComponentMapping;
-				if (desc->Format != DXGI_FORMAT_UNKNOWN)
+
+				// A depth image is read through a view of its own format, its depth aspect: the DXGI formats D3D12
+				// reads depth through (R32_FLOAT, R24_UNORM_X8_TYPELESS, ..) would be color views here
+				if (desc->Format != DXGI_FORMAT_UNKNOWN && !IsDepth(r->format->vk))
 				{
 					auto format = FindFormat(desc->Format);
 					if (!format)
@@ -2608,6 +2680,24 @@ namespace
 			return Return(fence, riid, out);
 		}
 
+		static HRESULT STDMETHODCALLTYPE CreateQueryHeap(Device* self, const D3D12_QUERY_HEAP_DESC* desc, REFIID riid,
+			void** out)
+		{
+			if (desc->Type != D3D12_QUERY_HEAP_TYPE_TIMESTAMP || !self->properties.limits.timestampComputeAndGraphics)
+				return E_NOTIMPL;
+
+			auto heap = New<QueryHeap>(self);
+			VkQueryPoolCreateInfo info{ VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP,
+				desc->Count };
+			if (self->vk.vkCreateQueryPool(self->handle, &info, nullptr, &heap->pool) != VK_SUCCESS)
+			{
+				Object::Release(heap);
+				return E_OUTOFMEMORY;
+			}
+
+			return Return(heap, riid, out);
+		}
+
 		static void STDMETHODCALLTYPE GetCopyableFootprints(Device*, const D3D12_RESOURCE_DESC* desc, UINT first, UINT count,
 			UINT64 baseOffset, D3D12_PLACED_SUBRESOURCE_FOOTPRINT* layouts, UINT* rowCounts, UINT64* rowSizes, UINT64* total)
 		{
@@ -2660,6 +2750,7 @@ namespace
 				METHOD(DeviceMethods, CreateUnorderedAccessView), METHOD(DeviceMethods, GetResourceAllocationInfo),
 				METHOD(DeviceMethods, CreateCommittedResource), METHOD(DeviceMethods, CreateHeap),
 				METHOD(DeviceMethods, CreatePlacedResource), METHOD(DeviceMethods, CreateFence),
+				METHOD(DeviceMethods, CreateQueryHeap),
 				METHOD(DeviceMethods, GetCopyableFootprints), METHOD(DeviceMethods, GetAdapterLuid),
 				METHOD(DeviceMethods, SetResidencyPriority) });
 		return vtable;

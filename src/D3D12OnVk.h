@@ -1,6 +1,6 @@
 // A D3D12 device on top of a Vulkan device, with just enough of D3D12 for XeFG, FrameGenerator and the network port:
-// compute work, copies and the resources they use. Compute shaders are translated from DXIL to SPIR-V with dxil-spirv,
-// linked in statically.
+// compute work, copies, timestamps and the resources they use. Compute shaders are translated from DXIL to SPIR-V with
+// dxil-spirv, linked in statically.
 //
 // Our own images always stay in VK_IMAGE_LAYOUT_GENERAL and every barrier is a full memory barrier. Wrapped images
 // take the layouts matching the D3D12 states their barriers name.

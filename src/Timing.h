@@ -31,7 +31,7 @@ namespace Timing
 } // namespace Timing
 
 // Times what is recorded into the game's command list between Begin and End with timestamp queries, and hands the
-// result to Timing some evaluations later, when the GPU is surely done with it. Native D3D12 only
+// result to Timing some evaluations later, when the GPU is surely done with it
 class GpuTimer
 {
 public:

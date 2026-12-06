@@ -59,7 +59,12 @@
 	X(vkCmdCopyBufferToImage) \
 	X(vkCmdCopyImageToBuffer) \
 	X(vkCmdClearColorImage) \
-	X(vkCmdFillBuffer)
+	X(vkCmdFillBuffer) \
+	X(vkCreateQueryPool) \
+	X(vkDestroyQueryPool) \
+	X(vkCmdResetQueryPool) \
+	X(vkCmdWriteTimestamp) \
+	X(vkCmdCopyQueryPoolResults)
 
 struct Vk
 {
