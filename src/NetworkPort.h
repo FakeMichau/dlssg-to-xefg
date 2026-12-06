@@ -34,7 +34,17 @@ namespace NetworkPort
 	// XeFG's 2X to 4X use, 0 when it is. XeFG's flow nets are only accurate at those, so for any other time they run
 	// at 0.5 and the flow upsample scales their flows to it. DLSSG_TO_XEFG_FLOW_TIME=0 gives them the frame's time
 	// instead
-	void Begin(ID3D12GraphicsCommandList* list, WaveMatrix::Path path, float time);
+	//
+	// pair: with a key, the generated frames of a pair share the flow nets when those run at 0.5 (time above 0): the
+	// evaluation with first set runs them, the ones after it with the same key leave their dispatches out and scale the
+	// flows XeFG's buffers still hold. They must be evaluations of the same two real frames on the same XeFG context
+	struct Pair
+	{
+		const void* key = nullptr; // null: every evaluation runs the flow nets
+		bool first = true;
+	};
+
+	void Begin(ID3D12GraphicsCommandList* list, WaveMatrix::Path path, float time, Pair pair = {});
 	void End();
 
 	// Drops everything the port holds of device (kernels, buffers, XeFG's pipelines) and waits for the worker to be

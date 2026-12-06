@@ -1,6 +1,7 @@
 #include "Plugin.h"
 #include "Log.h"
 #include "NetworkPort.h"
+#include "Timing.h"
 #include "Util.h"
 #include "XeFG.h"
 #include "optiscaler_plugin.h"
@@ -21,11 +22,24 @@ namespace
 	// No real frame for this long and frame generation is off
 	constexpr ULONGLONG IdleAfterMs = 1000;
 
+	// DLSSG_TO_XEFG_SHARE_FLOWS=0 or 1 sets the tab's switch before OptiScaler's settings are read, for runs without
+	// the menu
+	const bool environmentRead = []
+		{
+			char setting[8]{};
+			if (GetEnvironmentVariableA("DLSSG_TO_XEFG_SHARE_FLOWS", setting, sizeof(setting)))
+				Plugin::options.shareFlows = setting[0] != '0';
+			return true;
+		}();
+
 	void Green(const char* text) { api->TextColored(0.45f, 0.85f, 0.45f, 1.0f, text); }
 	void Red(const char* text) { api->TextColored(1.0f, 0.45f, 0.4f, 1.0f, text); }
 
 	void DrawStatus()
 	{
+		// The evaluations are timed while someone looks at the result
+		Timing::TabDrawn();
+
 		Plugin::Status current;
 		bool active;
 		{
@@ -85,6 +99,14 @@ namespace
 		api->Text(line.c_str());
 		api->ItemTooltip(std::format("{}\n{}", library.path.string(),
 			library.knownBuild ? "Known build" : "Functions found by scanning").c_str());
+
+		if (const auto time = Timing::Get(); active && !current.failed && time.generated)
+		{
+			api->Text(std::format("GPU time: {:.2f} ms per fake frame, {:.2f} ms per real frame", time.perGenerated,
+				time.perReal).c_str());
+			api->ItemTooltip("What frame generation takes on the GPU, the average of the last 60 real frames.\n"
+							 "Measured while this menu is open. Compare settings with this, not with the frame rate.");
+		}
 
 		if (const auto progress = NetworkPort::Progress(); progress.total)
 		{
@@ -162,6 +184,17 @@ namespace
 			  "Off uses XeFG's own shaders. Recreates XeFG's context.");
 		api->Disabled(false);
 
+		bool shareFlows = Plugin::options.shareFlows;
+
+		if (api->Checkbox("Share flow nets between fake frames", &shareFlows))
+		{
+			Plugin::options.shareFlows = shareFlows;
+			api->SetBool(self, "ShareFlows", shareFlows);
+		}
+
+		api->ItemTooltip("Improves performance at 3x and 4x but may introduce artifacting with objects that left\n"
+						 "the screen between the two frames. Always active in 5x, 6x and constant fps mode.");
+
 		bool hudlessUi = Plugin::options.hudlessUi;
 
 		if (api->Checkbox("HUDless UI", &hudlessUi))
@@ -205,6 +238,7 @@ extern "C" __declspec(dllexport) bool OptiPluginInit(const OptiPluginApi* optiAp
 	Plugin::options.xmxNetwork = api->GetBool(self, "XmxNetwork", Plugin::options.xmxNetwork);
 	Plugin::options.hudlessUi = api->GetBool(self, "HudlessUi", Plugin::options.hudlessUi);
 	Plugin::options.networkPort = api->GetBool(self, "NetworkPort", Plugin::options.networkPort);
+	Plugin::options.shareFlows = api->GetBool(self, "ShareFlows", Plugin::options.shareFlows);
 	// Wmma=false is the older AMD WMMA checkbox, off
 	const auto waveMatrices = api->GetInt(self, "WaveMatrices", api->GetBool(self, "Wmma", true)
 		? (int32_t)Plugin::WaveMatrices::Auto : (int32_t)Plugin::WaveMatrices::Off);

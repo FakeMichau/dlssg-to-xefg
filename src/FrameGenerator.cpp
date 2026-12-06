@@ -621,13 +621,15 @@ FrameGenerator::InterpolateResult FrameGenerator::Interpolate(ID3D12GraphicsComm
 	const bool scaleFlows = settings.model == XeFGModel && !D3D12OnVk::IsDevice(device.Get());
 
 	// XeFG's own times above 4X (fifths and sixths) are as much outside what its flow nets place well as a chosen one,
-	// computed the way XeFG does. 2X to 4X stay XeFG's
+	// computed the way XeFG does. At 3X and 4X the tab's switch decides: XeFG's own times, or 0.5 as well. Wherever the
+	// nets run at 0.5 the generated frames of a pair share them
 	constexpr uint32_t XeFGOwnFrames = 3;
-	const float flowTime = time > 0.0f ? time :
-		frameCount > XeFGOwnFrames ? (float)frameIndex * (1.0f / (float)(frameCount + 1)) : 0.0f;
+	const bool ownTimes = time <= 0.0f && frameCount <= XeFGOwnFrames;
+	const bool middle = !ownTimes || (frameCount > 1 && Plugin::options.shareFlows);
+	const float flowTime = !middle ? 0.0f : time > 0.0f ? time : (float)frameIndex * (1.0f / (float)(frameCount + 1));
 
 	NetworkPort::Begin(cmdList, Plugin::options.networkPort ? settings.waveMatrix : WaveMatrix::Path::None,
-		scaleFlows ? flowTime : 0.0f);
+		scaleFlows ? flowTime : 0.0f, { scaleFlows && frameCount > 1 ? context.get() : nullptr, frameIndex == 1 });
 	auto result = XeFG::Execute(context->handle, cmdList, params, time);
 	NetworkPort::End();
 
@@ -679,6 +681,18 @@ NGXResult FrameGenerator::Evaluate(ID3D12GraphicsCommandList* cmdList, const NGX
 		Log::Error("Missing backbuffer or output");
 		return NGX_FAIL_INVALID_PARAMETER;
 	}
+
+	if (params.GetOr<uint32_t>("DLSSG.MultiFrameIndex", 1) <= 1)
+		Timing::RealFrame();
+
+	// Everything recorded from here on, whichever way out
+	struct Timed
+	{
+		GpuTimer& timer;
+		ID3D12GraphicsCommandList* list;
+		~Timed() { timer.End(list); }
+	} timed{ timer, cmdList };
+	timer.Begin(device.Get(), cmdList);
 
 	// While the network port's kernels are being created: a bar in the real and the generated frames, only where the
 	// game gets both, else it would blink with every other frame. Never in the back buffer

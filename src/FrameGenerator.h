@@ -1,6 +1,7 @@
 #pragma once
 
 #include "NGX.h"
+#include "Timing.h"
 #include "WaveMatrix.h"
 #include "XeFG.h"
 
@@ -90,5 +91,6 @@ private:
 	Settings settings;
 	std::shared_ptr<Context> context;
 	Bar bar;
+	GpuTimer timer;
 	bool createFailed = false; // retried when the settings change
 };

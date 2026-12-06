@@ -253,6 +253,15 @@ namespace
 		const Shader* shader = nullptr;
 		std::map<UINT, Arg> args;
 		std::vector<Capture> captured;
+
+		// Sharing the flow nets between the generated frames of a pair, see PairFlows
+		const void* pair = nullptr;    // the pair's key, null: not shared
+		bool reuse = false;            // the flow nets' dispatches are left out, XeFG's buffers hold the pair's flows
+		bool between = false;          // inside the flow nets: after the coarse net's first dispatch, before the flow upsample
+		bool left = false;             // the flow nets were left out in this evaluation
+		bool scaled = false;           // the flow upsample got its scales
+		uint32_t span = 0;             // dispatches of the flow nets: counted while they run, expected while left out
+		std::vector<Capture> skipped;  // the dispatches left out so far, should XeFG record something else than expected
 	};
 
 	thread_local Recording* recording = nullptr;
@@ -1333,6 +1342,85 @@ namespace
 	// Set when the flow upsample runs XeFG's own shader, which can't scale
 	std::atomic<bool> flowUnscaled = false;
 
+	// With both flow nets at 0.5 their outputs don't depend on the generated frame: the coarse flow at 1/4 and the
+	// refinement's residual at 1/16 are the same for every frame of a pair, and nothing but the nets writes XeFG's two
+	// buffers that hold them. So only a pair's first evaluation runs the nets (with what feeds them: the coarse flow's
+	// upsamples and the feature warp), the others leave everything from the coarse net's first dispatch up to the flow
+	// upsample out and only scale the flows again. This is the pair whose flows the buffers hold
+	struct PairFlows
+	{
+		const void* key = nullptr;
+		uint32_t dispatches = 0; // of the flow nets in the first evaluation
+	};
+	PairFlows pairFlows;
+	// XeFG didn't record the flow nets the same way in a later evaluation: every evaluation runs them from then on
+	std::atomic<bool> shareOff = false;
+
+	// XeFG recorded something else than the first evaluation's flow nets: the dispatches left out run after all, as
+	// XeFG set them up (with the frame's own time, so its flows aren't scaled either)
+	void Unshare(Recording& r)
+	{
+		Log::Error("Network port: XeFG recorded {} dispatches where the pair's first evaluation had {} for its flow nets, "
+			"every generated frame runs them from now on", r.skipped.size(), r.span);
+		shareOff = true;
+		for (const auto& c : r.skipped)
+		{
+			Apply(r.list, c.rootSignature, c.pso, c.args);
+			dispatch(r.list, c.groups[0], c.groups[1], c.groups[2]);
+			UavBarrier(r.list);
+		}
+		r.skipped.clear();
+		r.reuse = r.between = false;
+		r.time = 0.0f;
+		// XeFG's state as it left it
+		Apply(r.list, r.rootSignature, r.pso, r.args);
+	}
+
+	// True for a dispatch of the flow nets that is left out. In the evaluation that runs them it only counts them
+	bool Shared(Recording& r, UINT x, UINT y, UINT z)
+	{
+		if (!r.pair)
+			return false;
+
+		const bool first = r.shader && r.shader->layer == Layer::CoarseIn;
+		const bool up = r.shader && r.shader->layer == Layer::FlowUp;
+
+		if (!r.reuse)
+		{
+			if (r.between && up)
+				r.between = false;
+			else if (r.between)
+				r.span++;
+			else if (first && r.span == 0)
+				r.between = true, r.span = 1;
+			return false;
+		}
+
+		if (r.between)
+		{
+			if (up)
+			{
+				r.between = false;
+				if (r.skipped.size() != r.span)
+					Unshare(r);
+				r.skipped.clear();
+				return false;
+			}
+
+			r.skipped.push_back({ r.shader, r.rootSignature, r.pso, r.args, { x, y, z } });
+			if (r.skipped.size() > r.span)
+				Unshare(r);
+			return true;
+		}
+
+		if (!first || r.left)
+			return false;
+
+		r.between = r.left = true;
+		r.skipped.push_back({ r.shader, r.rootSignature, r.pso, r.args, { x, y, z } });
+		return true;
+	}
+
 	// The time XeFG's flow nets take, as their first layers get it in word 11 of their root constants
 	constexpr uint32_t NetTime(float time) { return uint32_t(std::clamp(int(time * 127.0f), 0, 127)); }
 
@@ -1376,6 +1464,7 @@ namespace
 				const float scales[2] = { 2.0f * r.time, 2.0f * (1.0f - r.time) };
 				memcpy(&arg.constants[1], &scales[0], sizeof(float));
 				memcpy(&arg.constants[5], &scales[1], sizeof(float));
+				r.scaled = true;
 
 				static bool logged = false;
 				if (!std::exchange(logged, true))
@@ -1463,6 +1552,8 @@ namespace
 	void STDMETHODCALLTYPE HookDispatch(ID3D12GraphicsCommandList* list, UINT x, UINT y, UINT z)
 	{
 		auto r = On(list);
+		if (r && Shared(*r, x, y, z))
+			return;
 		if (r)
 			Retime(*r);
 
@@ -1658,8 +1749,15 @@ void NetworkPort::ReplacementFailed()
 	flowUnscaled = true;
 }
 
-void NetworkPort::Begin(ID3D12GraphicsCommandList* list, Path path, float time)
+void NetworkPort::Begin(ID3D12GraphicsCommandList* list, Path path, float time, Pair pair)
 {
+	{
+		// Whatever this evaluation turns out to record, a pair's first one ends the flows of the pair before
+		std::scoped_lock guard(lock);
+		if (pair.first || !pair.key)
+			pairFlows = {};
+	}
+
 	static const bool disabled = []
 		{
 			char setting[8]{};
@@ -1701,6 +1799,13 @@ void NetworkPort::Begin(ID3D12GraphicsCommandList* list, Path path, float time)
 	recording = &r;
 
 	std::scoped_lock guard(lock);
+	if (time > 0.0f && !shareOff)
+	{
+		r.pair = pair.key;
+		// The buffers hold flows of nets that ran at 0.5, which is what the flow upsample scales
+		if (!pair.first && pair.key && pairFlows.key == pair.key && pairFlows.dispatches)
+			r.reuse = true, r.retimed = 2, r.span = pairFlows.dispatches;
+	}
 	// Pipelines XeFG released (only the map holds them): XeFG's previous contexts'
 	for (auto it = shaders.begin(); it != shaders.end();)
 	{
@@ -1714,6 +1819,20 @@ void NetworkPort::Begin(ID3D12GraphicsCommandList* list, Path path, float time)
 
 void NetworkPort::End()
 {
+	if (recording && recording->pair)
+	{
+		auto& r = *recording;
+		// XeFG never got to the flow upsample
+		if (r.reuse && r.between)
+			Unshare(r);
+
+		std::scoped_lock guard(lock);
+		if (!r.reuse && !r.between && r.span && r.retimed == 2 && r.scaled && !shareOff)
+			pairFlows = { r.pair, r.span };
+		else if (!r.left)
+			pairFlows = {};
+	}
+
 	if (recording && !recording->captured.empty())
 	{
 		// XeFG stopped in the middle of a ported part: that part is XeFG's from here on, the others stay

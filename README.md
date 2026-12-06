@@ -66,6 +66,14 @@ were only verified for 1.3.1 and 1.3.4.
 Loaded by OptiScaler from `custom\<name>\dlssg`, the dll adds a **dlssg-to-xefg** tab under PLUGINS with XeFG's status
 and its settings, kept in `[Plugin.<name>]` of `OptiScaler.ini`.
 
+While the menu is open on DX12, the status shows the GPU time frame generation takes, per fake frame and per real
+frame.
+
+**Share flow nets between fake frames** (on by default, default network on DX12): XeFG's flow networks run once per
+pair of real frames, at 0.5, and every generated frame scales their flows to its own time, instead of once per
+generated frame. Faster at 3X and 4X, whose image then differs a little from XeFG's own, which runs the networks at
+each frame's time. 5X, 6X and chosen times always work this way.
+
 ## Build
 
 Visual Studio 2026 (v145 toolset) and CMake on PATH. Clone with `--recursive` (or run

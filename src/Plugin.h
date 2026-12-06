@@ -36,6 +36,9 @@ namespace Plugin
 		std::atomic_bool networkPort = true;
 		// Lets XeFG composite the UI from the game's HUDless color instead of interpolating it with the scene
 		std::atomic_bool hudlessUi = true;
+		// 3X and 4X: XeFG's flow nets run at 0.5 like they do above 4X and at chosen times, so that the generated
+		// frames of a pair share them (NetworkPort::Pair). Default network on native D3D12
+		std::atomic_bool shareFlows = true;
 		// Not saved
 		std::atomic_bool debugLines = false;
 	};

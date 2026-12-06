@@ -64,6 +64,7 @@
     <ClCompile Include="src\FrameGenerator.cpp" />
     <ClCompile Include="src\Log.cpp" />
     <ClCompile Include="src\Plugin.cpp" />
+    <ClCompile Include="src\Timing.cpp" />
     <ClCompile Include="src\XeFG.cpp" />
     <ClCompile Include="src\XeFGLoader.cpp" />
   </ItemGroup>
@@ -78,6 +79,7 @@
     <ClInclude Include="src\NGX.h" />
     <ClInclude Include="src\optiscaler_plugin.h" />
     <ClInclude Include="src\Plugin.h" />
+    <ClInclude Include="src\Timing.h" />
     <ClInclude Include="src\Util.h" />
     <ClInclude Include="src\Vk.h" />
     <ClInclude Include="src\XeFG.h" />
