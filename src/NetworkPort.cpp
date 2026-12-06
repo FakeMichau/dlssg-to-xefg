@@ -19,6 +19,7 @@
 #endif
 #include "shaders/PortUNetUp.h"
 #include "shaders/XeFGFlowUp.h"
+#include "shaders/XeFGSplatPadded.h"
 
 #include <Windows.h>
 #include <wrl/client.h>
@@ -187,6 +188,20 @@ namespace
 	auto& seen = *new std::vector<Seen>;
 	constexpr size_t MaxSeen = 512;
 	std::atomic_bool off = false;
+
+	// XeFG's motion vector splat (4000 bytes) and the dll's padded one for the same root signature, which takes its
+	// place on a list while padSplat is set (shaders/XeFGSplatPadded.hlsl). splatLock is its own lock: the hook that
+	// reads the pairs also runs for pipelines the port sets while it holds lock
+	constexpr size_t SplatSize = 4000;
+	constexpr uint64_t SplatHash = 0xde5e3e4d72bb12dc;
+	struct Splat
+	{
+		ComPtr<ID3D12PipelineState> xefg, padded;
+	};
+	auto& splats = *new std::vector<Splat>;
+	std::mutex splatLock;
+	thread_local bool padSplat = false;
+
 	// A part that didn't match runs XeFG's shaders for good, its dispatches aren't captured any more
 	std::atomic_bool partOff[Parts];
 
@@ -1484,6 +1499,13 @@ namespace
 			auto it = shaders.find(pso);
 			r->shader = it == shaders.end() ? nullptr : &it->second;
 		}
+		if (padSplat)
+		{
+			std::scoped_lock guard(splatLock);
+			for (const auto& splat : splats)
+				if (splat.xefg.Get() == pso)
+					pso = splat.padded.Get();
+		}
 		setPipelineState(list, pso);
 	}
 
@@ -1653,10 +1675,39 @@ namespace
 
 void NetworkPort::OnPipeline(ID3D12PipelineState* pso, const void* blob, size_t size)
 {
-	if (!pso || !blob || off || creatingKernel)
+	if (!pso || !blob || creatingKernel)
 		return;
 
 	const uint64_t hash = Fnv(blob, size);
+
+	if (size == SplatSize && hash == SplatHash)
+	{
+		// XeFG's shaders carry their root signature
+		ComPtr<ID3D12Device> device;
+		ComPtr<ID3D12RootSignature> rootSignature;
+		Splat splat{ pso };
+		D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+		desc.CS = { XeFGSplatPadded, sizeof(XeFGSplatPadded) };
+		creatingKernel = true;
+		const bool created = SUCCEEDED(pso->GetDevice(IID_PPV_ARGS(&device))) &&
+			SUCCEEDED(device->CreateRootSignature(0, blob, size, IID_PPV_ARGS(&rootSignature))) &&
+			(desc.pRootSignature = rootSignature.Get(), true) &&
+			SUCCEEDED(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&splat.padded)));
+		creatingKernel = false;
+
+		if (!created)
+			Log::Warn("Padded motion vector splat: the pipeline couldn't be created, XeFG's own is used");
+		else
+		{
+			std::scoped_lock guard(splatLock);
+			splats.push_back(std::move(splat));
+		}
+
+		return;
+	}
+
+	if (off)
+		return;
 	const Known* known = nullptr;
 	for (const auto& k : KnownShaders)
 		if (k.size == size && !known && hash == k.hash)
@@ -1749,8 +1800,27 @@ void NetworkPort::ReplacementFailed()
 	flowUnscaled = true;
 }
 
-void NetworkPort::Begin(ID3D12GraphicsCommandList* list, Path path, float time, Pair pair)
+void NetworkPort::Begin(ID3D12GraphicsCommandList* list, Path path, float time, Pair pair, bool paddedSplat)
 {
+	static const bool ownSplat = []
+		{
+			char setting[8]{};
+			const bool zero = GetEnvironmentVariableA("DLSSG_TO_XEFG_PADDED_SPLAT", setting, sizeof(setting)) && setting[0] == '0';
+			if (zero)
+				Log::Info("Half-res motion vectors: XeFG's own splat (DLSSG_TO_XEFG_PADDED_SPLAT=0)");
+			return zero;
+		}();
+
+	if (paddedSplat && !ownSplat && list)
+	{
+		Hook(list);
+		padSplat = true;
+
+		// Pairs XeFG released its pipeline of (only this list holds it): XeFG's previous contexts'
+		std::scoped_lock guard(splatLock);
+		std::erase_if(splats, [](const Splat& s) { s.xefg->AddRef(); return s.xefg->Release() == 1; });
+	}
+
 	{
 		// Whatever this evaluation turns out to record, a pair's first one ends the flows of the pair before
 		std::scoped_lock guard(lock);
@@ -1819,6 +1889,8 @@ void NetworkPort::Begin(ID3D12GraphicsCommandList* list, Path path, float time, 
 
 void NetworkPort::End()
 {
+	padSplat = false;
+
 	if (recording && recording->pair)
 	{
 		auto& r = *recording;

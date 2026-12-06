@@ -47,6 +47,8 @@ private:
 		ComPtr<ID3D12Resource> mvecs;
 		xefgd_frame_t data{};
 		bool valid = false;
+		bool halved = false;    // depth and mvecs are half-size ones CaptureHalf wrote
+		bool padSplat = false;  // XeFG's motion vector splat is recorded as the dll's padded one
 	};
 
 	struct Context
@@ -72,6 +74,19 @@ private:
 		Failed,
 	};
 
+	// The pass that halves depth and motion vectors (shaders/HalfInputs.hlsl), created at its first use
+	struct HalfPass
+	{
+		// Descriptor sets handed out in turn: command lists recorded a few frames back still use theirs
+		static constexpr uint32_t Sets = 16;
+
+		ComPtr<ID3D12RootSignature> rootSignature;
+		ComPtr<ID3D12PipelineState> pipeline;
+		ComPtr<ID3D12DescriptorHeap> heap;
+		uint32_t next = 0;
+		bool failed = false;
+	};
+
 	// Progress of the network port's kernels in the real and generated frames, see DrawProgressBar
 	struct Bar
 	{
@@ -84,6 +99,9 @@ private:
 	bool CreateContext();
 	void DrawProgressBar(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* target, uint32_t done, uint32_t total);
 	void CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const NGXParameter& params);
+	bool HalfUsable(ID3D12Resource* depth, ID3D12Resource* mvecs, const xefgd_frame_t& data) const;
+	bool CaptureHalf(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* depth, ID3D12Resource* mvecs, bool depthInverted,
+		Frame& frame);
 	InterpolateResult Interpolate(ID3D12GraphicsCommandList* cmdList, D3D12_RESOURCE_DESC outputDesc,
 		uint32_t frameIndex, uint32_t frameCount, float time);
 
@@ -91,6 +109,7 @@ private:
 	Settings settings;
 	std::shared_ptr<Context> context;
 	Bar bar;
+	HalfPass halfPass;
 	GpuTimer timer;
 	bool createFailed = false; // retried when the settings change
 };

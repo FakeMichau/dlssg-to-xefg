@@ -44,7 +44,10 @@ namespace NetworkPort
 		bool first = true;
 	};
 
-	void Begin(ID3D12GraphicsCommandList* list, WaveMatrix::Path path, float time, Pair pair = {});
+	//
+	// paddedSplat: XeFG's motion vector splat is recorded as the dll's own (shaders/XeFGSplatPadded.hlsl), for depth
+	// and motion vectors smaller than the output. DLSSG_TO_XEFG_PADDED_SPLAT=0 keeps XeFG's
+	void Begin(ID3D12GraphicsCommandList* list, WaveMatrix::Path path, float time, Pair pair = {}, bool paddedSplat = false);
 	void End();
 
 	// Drops everything the port holds of device (kernels, buffers, XeFG's pipelines) and waits for the worker to be

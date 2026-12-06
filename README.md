@@ -74,6 +74,19 @@ pair of real frames, at 0.5, and every generated frame scales their flows to its
 generated frame. Faster at 3X and 4X, whose image then differs a little from XeFG's own, which runs the networks at
 each frame's time. 5X, 6X and chosen times always work this way.
 
+**Half-res MVs and depth** (off by default, DX12): where the game gives motion vectors and depth at the
+output's size (no upscaler, or one at native resolution), XeFG gets them at half the size per axis, one pixel of
+each 2x2 block. That is what it gets from any game with an upscaler, and its motion vector pass then covers a quarter
+of the pixels: about 9% less GPU time at 1440p and 14% at 4K on an RX 9070 XT, for edges of moving objects that
+are a little less exact.
+
+**UI interpolation** (on by default): the UI is interpolated together with the scene. Off takes it from the game's
+HUDless image where the game gives one.
+
+With motion vectors smaller than the output, an upscaler's or the halved ones, XeFG loses up to two pixels along
+every edge that uncovers background. On DX12 with the default network the dll runs its own motion vector pass
+there, which pads those edges (`DLSSG_TO_XEFG_PADDED_SPLAT=0` keeps XeFG's).
+
 ## Build
 
 Visual Studio 2026 (v145 toolset) and CMake on PATH. Clone with `--recursive` (or run

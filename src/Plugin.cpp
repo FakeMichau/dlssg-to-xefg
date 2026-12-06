@@ -22,13 +22,15 @@ namespace
 	// No real frame for this long and frame generation is off
 	constexpr ULONGLONG IdleAfterMs = 1000;
 
-	// DLSSG_TO_XEFG_SHARE_FLOWS=0 or 1 sets the tab's switch before OptiScaler's settings are read, for runs without
-	// the menu
+	// DLSSG_TO_XEFG_SHARE_FLOWS and DLSSG_TO_XEFG_HALF_INPUTS, 0 or 1, set the tab's switches before OptiScaler's
+	// settings are read, for runs without the menu
 	const bool environmentRead = []
 		{
 			char setting[8]{};
 			if (GetEnvironmentVariableA("DLSSG_TO_XEFG_SHARE_FLOWS", setting, sizeof(setting)))
 				Plugin::options.shareFlows = setting[0] != '0';
+			if (GetEnvironmentVariableA("DLSSG_TO_XEFG_HALF_INPUTS", setting, sizeof(setting)))
+				Plugin::options.halfInputs = setting[0] != '0';
 			return true;
 		}();
 
@@ -195,16 +197,38 @@ namespace
 		api->ItemTooltip("Improves performance at 3x and 4x but may introduce artifacting with objects that left\n"
 						 "the screen between the two frames. Always active in 5x, 6x and constant fps mode.");
 
-		bool hudlessUi = Plugin::options.hudlessUi;
+		// Where it can't apply nothing is halved whatever the setting says
+		const bool halfUsable = Plugin::halfInputsUsable;
+		bool halfInputs = halfUsable && Plugin::options.halfInputs;
+		api->Disabled(!halfUsable);
 
-		if (api->Checkbox("HUDless UI", &hudlessUi))
+		if (api->Checkbox("Half-res MVs and depth", &halfInputs))
 		{
-			Plugin::options.hudlessUi = hudlessUi;
-			api->SetBool(self, "HudlessUi", hudlessUi);
+			Plugin::options.halfInputs = halfInputs;
+			api->SetBool(self, "HalfInputs", halfInputs);
 		}
 
-		api->ItemTooltip("Takes the UI from the game's HUDless image, so it isn't warped by interpolation.\n"
-						 "Turn off if the game's HUDless image is broken.");
+		api->ItemTooltip("Only takes effect without upscaling or with native AA.\n"
+						 "Edges of moving objects become less defined. DX12 only.");
+		api->Disabled(false);
+
+		// Without a HUDless image the UI is interpolated whatever the setting says
+		const bool hudlessProvided = Plugin::hudlessProvided;
+		bool uiInterpolation = !hudlessProvided || Plugin::options.uiInterpolation;
+		api->Disabled(!hudlessProvided);
+
+		if (api->Checkbox("UI interpolation", &uiInterpolation))
+		{
+			Plugin::options.uiInterpolation = uiInterpolation;
+			api->SetBool(self, "UiInterpolation", uiInterpolation);
+		}
+
+		api->ItemTooltip(hudlessProvided
+			? "The UI is interpolated together with the scene. Turn off to take it from the game's\n"
+			  "HUDless image instead, so it isn't warped, if that image is correct."
+			: "The UI is interpolated together with the scene.\n"
+			  "The game gives no HUDless image to take it from instead.");
+		api->Disabled(false);
 
 		bool debugLines = Plugin::options.debugLines;
 
@@ -236,9 +260,10 @@ extern "C" __declspec(dllexport) bool OptiPluginInit(const OptiPluginApi* optiAp
 	Log::Info("OptiScaler plugin API version {}", api->version);
 
 	Plugin::options.xmxNetwork = api->GetBool(self, "XmxNetwork", Plugin::options.xmxNetwork);
-	Plugin::options.hudlessUi = api->GetBool(self, "HudlessUi", Plugin::options.hudlessUi);
+	Plugin::options.uiInterpolation = api->GetBool(self, "UiInterpolation", Plugin::options.uiInterpolation);
 	Plugin::options.networkPort = api->GetBool(self, "NetworkPort", Plugin::options.networkPort);
 	Plugin::options.shareFlows = api->GetBool(self, "ShareFlows", Plugin::options.shareFlows);
+	Plugin::options.halfInputs = api->GetBool(self, "HalfInputs", Plugin::options.halfInputs);
 	// Wmma=false is the older AMD WMMA checkbox, off
 	const auto waveMatrices = api->GetInt(self, "WaveMatrices", api->GetBool(self, "Wmma", true)
 		? (int32_t)Plugin::WaveMatrices::Auto : (int32_t)Plugin::WaveMatrices::Off);

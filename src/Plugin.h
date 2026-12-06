@@ -34,11 +34,15 @@ namespace Plugin
 		std::atomic<WaveMatrices> waveMatrices = WaveMatrices::Auto;
 		// The dll's own kernels for whole parts of the default network (NetworkPort), on those wave matrices
 		std::atomic_bool networkPort = true;
-		// Lets XeFG composite the UI from the game's HUDless color instead of interpolating it with the scene
-		std::atomic_bool hudlessUi = true;
+		// XeFG interpolates the UI with the scene. Off lets it composite the UI from the game's HUDless color, where
+		// the game gives one
+		std::atomic_bool uiInterpolation = true;
 		// 3X and 4X: XeFG's flow nets run at 0.5 like they do above 4X and at chosen times, so that the generated
 		// frames of a pair share them (NetworkPort::Pair). Default network on native D3D12
 		std::atomic_bool shareFlows = true;
+		// Depth and motion vectors that come at the back buffer's size go to XeFG at half of it per axis
+		// (FrameGenerator::CaptureHalf). Native D3D12
+		std::atomic_bool halfInputs = false;
 		// Not saved
 		std::atomic_bool debugLines = false;
 	};
@@ -59,6 +63,10 @@ namespace Plugin
 	inline std::atomic<Xmx> linAlg = Xmx::Unknown;
 	// and for Vulkan's int8 cooperative matrices, which the network port's kernels use there
 	inline std::atomic<Xmx> cooperativeMatrices = Xmx::Unknown;
+	// Depth and motion vectors of the last real frame are ones Options::halfInputs applies to
+	inline std::atomic_bool halfInputsUsable = false;
+	// The game gave a HUDless color with its last real frame
+	inline std::atomic_bool hudlessProvided = false;
 	// The frame generator that ran last is on Vulkan: the tab offers that API's wave matrices
 	inline std::atomic_bool vulkan = false;
 

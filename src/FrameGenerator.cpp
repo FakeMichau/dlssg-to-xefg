@@ -6,6 +6,7 @@
 #include "NetworkPort.h"
 #include "Plugin.h"
 #include "Util.h"
+#include "shaders/HalfInputs.h"
 
 #include <DirectXMath.h>
 
@@ -90,6 +91,27 @@ static void MakeReadableDepth(D3D12_RESOURCE_DESC& desc)
 	}
 }
 
+// A texture of desc in XeFGInputState: texture when it is one, else a fresh one
+static bool Ensure(ID3D12Device* device, ComPtr<ID3D12Resource>& texture, const D3D12_RESOURCE_DESC& desc)
+{
+	if (texture)
+	{
+		auto current = texture->GetDesc();
+
+		// The old one can still be in use by the GPU
+		if (current.Width != desc.Width || current.Height != desc.Height || current.Format != desc.Format ||
+			current.Flags != desc.Flags)
+		{
+			DeferredDestroy::Add(std::make_shared<ComPtr<ID3D12Resource>>(std::move(texture)));
+		}
+	}
+
+	if (!texture)
+		texture = CreateTexture(device, desc, XeFGInputState, L"dlssg-to-xefg input copy");
+
+	return texture != nullptr;
+}
+
 // Copies source into copy, (re)created when the source changes, the copy is left in XeFGInputState
 static bool Capture(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList, ID3D12Resource* source,
 	D3D12_RESOURCE_STATES sourceState, ComPtr<ID3D12Resource>& copy, bool isDepth = false)
@@ -106,25 +128,180 @@ static bool Capture(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList, ID
 	if (isDepth)
 		MakeReadableDepth(desc);
 
-	if (copy)
-	{
-		auto copyDesc = copy->GetDesc();
-
-		// The old one can still be in use by the GPU
-		if (copyDesc.Width != desc.Width || copyDesc.Height != desc.Height || copyDesc.Format != desc.Format ||
-			copyDesc.Flags != desc.Flags)
-		{
-			DeferredDestroy::Add(std::make_shared<ComPtr<ID3D12Resource>>(std::move(copy)));
-		}
-	}
-
-	if (!copy)
-		copy = CreateTexture(device, desc, XeFGInputState, L"dlssg-to-xefg input copy");
-
-	if (!copy)
+	if (!Ensure(device, copy, desc))
 		return false;
 
 	Copy(cmdList, copy.Get(), XeFGInputState, source, sourceState);
+	return true;
+}
+
+// The format a shader reads a depth buffer's depth through, UNKNOWN for what isn't one
+static DXGI_FORMAT DepthViewFormat(DXGI_FORMAT format)
+{
+	switch (format)
+	{
+	case DXGI_FORMAT_R32_TYPELESS:
+	case DXGI_FORMAT_D32_FLOAT:
+	case DXGI_FORMAT_R32_FLOAT:
+		return DXGI_FORMAT_R32_FLOAT;
+	case DXGI_FORMAT_R16_TYPELESS:
+	case DXGI_FORMAT_D16_UNORM:
+	case DXGI_FORMAT_R16_UNORM:
+		return DXGI_FORMAT_R16_UNORM;
+	case DXGI_FORMAT_R24G8_TYPELESS:
+	case DXGI_FORMAT_D24_UNORM_S8_UINT:
+		return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+	case DXGI_FORMAT_R32G8X24_TYPELESS:
+	case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+		return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+	default:
+		return DXGI_FORMAT_UNKNOWN;
+	}
+}
+
+// The same for motion vectors: float formats with x and y in the first two channels
+static DXGI_FORMAT VectorViewFormat(DXGI_FORMAT format)
+{
+	switch (TypedFormat(format))
+	{
+	case DXGI_FORMAT_R16G16_FLOAT:
+	case DXGI_FORMAT_R32G32_FLOAT:
+	case DXGI_FORMAT_R16G16B16A16_FLOAT:
+	case DXGI_FORMAT_R32G32B32A32_FLOAT:
+		return TypedFormat(format);
+	default:
+		return DXGI_FORMAT_UNKNOWN;
+	}
+}
+
+// Whether CaptureHalf can halve this depth and these motion vectors, their regions in data: plain 2D textures of the
+// back buffer's size that a shader can read as they are, on native D3D12
+bool FrameGenerator::HalfUsable(ID3D12Resource* depth, ID3D12Resource* mvecs, const xefgd_frame_t& data) const
+{
+	const auto size = data.backBuffer.size;
+	const auto same = [](xefgd_2d_t a, xefgd_2d_t b) { return a.x == b.x && a.y == b.y; };
+
+	if (halfPass.failed || D3D12OnVk::IsDevice(device.Get()) || !same(data.depth.size, size) ||
+		!same(data.motionVectors.size, size) || size.x < 2 || size.y < 2)
+	{
+		return false;
+	}
+
+	const auto depthDesc = depth->GetDesc(), vectorDesc = mvecs->GetDesc();
+	const auto readable = [](const D3D12_RESOURCE_DESC& desc)
+		{
+			return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.SampleDesc.Count == 1 &&
+				!(desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
+		};
+
+	return readable(depthDesc) && readable(vectorDesc) && DepthViewFormat(depthDesc.Format) != DXGI_FORMAT_UNKNOWN &&
+		VectorViewFormat(vectorDesc.Format) != DXGI_FORMAT_UNKNOWN;
+}
+
+// Gives frame depth and motion vectors of half the size per axis, written by a pass that reads the game's own
+// (shaders/HalfInputs.hlsl), and their regions in frame.data. XeFG's motion vector splat is the costliest of its
+// passes at the output's size, and it runs over the motion vectors' pixels.
+//
+// For inputs HalfUsable accepts. False when the pass or its textures can't be created: the caller copies them
+bool FrameGenerator::CaptureHalf(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* depth, ID3D12Resource* mvecs,
+	bool depthInverted, Frame& frame)
+{
+	auto& data = frame.data;
+	const auto size = data.backBuffer.size;
+	const DXGI_FORMAT depthFormat = DepthViewFormat(depth->GetDesc().Format);
+	const DXGI_FORMAT vectorFormat = VectorViewFormat(mvecs->GetDesc().Format);
+
+	if (!halfPass.pipeline)
+	{
+		D3D12_COMPUTE_PIPELINE_STATE_DESC pipelineDesc{};
+		pipelineDesc.CS = { HalfInputs, sizeof(HalfInputs) };
+		const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, HalfPass::Sets * 4,
+			D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE };
+
+		HRESULT hr = device->CreateRootSignature(0, HalfInputs, sizeof(HalfInputs), IID_PPV_ARGS(&halfPass.rootSignature));
+		pipelineDesc.pRootSignature = halfPass.rootSignature.Get();
+
+		if (SUCCEEDED(hr))
+			hr = device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&halfPass.heap));
+
+		if (SUCCEEDED(hr))
+			hr = device->CreateComputePipelineState(&pipelineDesc, IID_PPV_ARGS(&halfPass.pipeline));
+
+		if (FAILED(hr))
+		{
+			Log::Warn("Half-size depth and motion vectors: the pass couldn't be created ({:X}), copying them", (uint32_t)hr);
+			halfPass.failed = true;
+			return false;
+		}
+	}
+
+	const xefgd_2d_t half{ (size.x + 1) / 2, (size.y + 1) / 2 };
+	D3D12_RESOURCE_DESC halfDesc{ D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, half.x, half.y, 1, 1, DXGI_FORMAT_R32_FLOAT, { 1, 0 },
+		D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS };
+
+	if (!Ensure(device.Get(), frame.depth, halfDesc))
+		return false;
+
+	// XeFG stores the vectors it splats as halves itself
+	halfDesc.Format = DXGI_FORMAT_R16G16_FLOAT;
+
+	if (!Ensure(device.Get(), frame.mvecs, halfDesc))
+		return false;
+
+	const uint32_t increment = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+	const uint32_t first = (halfPass.next++ % HalfPass::Sets) * 4;
+	auto cpu = halfPass.heap->GetCPUDescriptorHandleForHeapStart();
+	auto gpu = halfPass.heap->GetGPUDescriptorHandleForHeapStart();
+	cpu.ptr += size_t(first) * increment;
+	gpu.ptr += uint64_t(first) * increment;
+
+	const auto view = [&](ID3D12Resource* resource, DXGI_FORMAT format, bool write)
+		{
+			if (write)
+			{
+				D3D12_UNORDERED_ACCESS_VIEW_DESC desc{ format, D3D12_UAV_DIMENSION_TEXTURE2D };
+				device->CreateUnorderedAccessView(resource, nullptr, &desc, cpu);
+			}
+			else
+			{
+				D3D12_SHADER_RESOURCE_VIEW_DESC desc{ format, D3D12_SRV_DIMENSION_TEXTURE2D,
+					D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING };
+				desc.Texture2D.MipLevels = 1;
+				device->CreateShaderResourceView(resource, &desc, cpu);
+			}
+
+			cpu.ptr += increment;
+		};
+
+	view(depth, depthFormat, false);
+	view(mvecs, vectorFormat, false);
+	view(frame.depth.Get(), DXGI_FORMAT_R32_FLOAT, true);
+	view(frame.mvecs.Get(), DXGI_FORMAT_R16G16_FLOAT, true);
+
+	const uint32_t constants[7] = { data.depth.base.x, data.depth.base.y, data.motionVectors.base.x,
+		data.motionVectors.base.y, size.x, size.y, depthInverted };
+	ID3D12DescriptorHeap* heaps[] = { halfPass.heap.Get() };
+
+	Barrier(cmdList, depth, InputState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+	Barrier(cmdList, mvecs, InputState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+	Barrier(cmdList, frame.depth.Get(), XeFGInputState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+	Barrier(cmdList, frame.mvecs.Get(), XeFGInputState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+	cmdList->SetDescriptorHeaps(1, heaps);
+	cmdList->SetComputeRootSignature(halfPass.rootSignature.Get());
+	cmdList->SetPipelineState(halfPass.pipeline.Get());
+	cmdList->SetComputeRoot32BitConstants(0, 7, constants, 0);
+	cmdList->SetComputeRootDescriptorTable(1, gpu);
+	cmdList->Dispatch((half.x + 7) / 8, (half.y + 7) / 8, 1);
+	Barrier(cmdList, depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, InputState);
+	Barrier(cmdList, mvecs, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, InputState);
+	Barrier(cmdList, frame.depth.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, XeFGInputState);
+	Barrier(cmdList, frame.mvecs.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, XeFGInputState);
+
+	// The vectors are still in pixels of their source
+	data.motionVectorScale[0] *= (float)half.x / (float)size.x;
+	data.motionVectorScale[1] *= (float)half.y / (float)size.y;
+	data.depth = { nullptr, {}, half };
+	data.motionVectors = { nullptr, {}, half };
 	return true;
 }
 
@@ -490,7 +667,12 @@ void FrameGenerator::CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const 
 		Log::Warn("DLSSG.CameraMotionIncluded is 0, the camera's motion is missing from the motion vectors");
 
 	auto backbuffer = params.GetOr<ID3D12Resource*>("DLSSG.Backbuffer", nullptr);
-	auto hudless = Plugin::options.hudlessUi ? params.GetOr<ID3D12Resource*>("DLSSG.HUDLess", nullptr) : nullptr;
+	auto hudless = params.GetOr<ID3D12Resource*>("DLSSG.HUDLess", nullptr);
+	Plugin::hudlessProvided = hudless != nullptr;
+
+	if (Plugin::options.uiInterpolation)
+		hudless = nullptr;
+
 	auto depth = params.GetOr<ID3D12Resource*>("DLSSG.Depth", nullptr);
 	auto mvecs = params.GetOr<ID3D12Resource*>("DLSSG.MVecs", nullptr);
 	auto output = params.GetOr<ID3D12Resource*>("DLSSG.OutputInterpolated", nullptr);
@@ -529,23 +711,44 @@ void FrameGenerator::CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const 
 	auto& frame = context->frames[context->current];
 	auto& previous = context->frames[context->current ^ 1];
 
-	bool captured = Capture(device.Get(), cmdList, backbuffer, BackbufferState, frame.backbuffer);
-	captured &= Capture(device.Get(), cmdList, depth, InputState, frame.depth, true);
-	captured &= Capture(device.Get(), cmdList, mvecs, InputState, frame.mvecs);
-	Capture(device.Get(), cmdList, hudless, InputState, frame.hudless);
-
 	auto& data = frame.data;
 	data = {};
+	data.backBuffer = Subrect(params, "Backbuffer", backbuffer);
+	data.depth = Subrect(params, "Depth", depth);
+	data.motionVectors = Subrect(params, "MVecs", mvecs);
 
-	if (captured)
+	// Unlike Streamline's constant, the NGX parameter already converts to pixels
+	data.motionVectorScale[0] = params.GetOr("DLSSG.MvecScaleX", 1.0f);
+	data.motionVectorScale[1] = params.GetOr("DLSSG.MvecScaleY", 1.0f);
+
+	if (data.motionVectorScale[0] == 0.0f || data.motionVectorScale[1] == 0.0f)
+		data.motionVectorScale[0] = data.motionVectorScale[1] = 1.0f;
+
+	bool captured = Capture(device.Get(), cmdList, backbuffer, BackbufferState, frame.backbuffer);
+
+	const bool halfUsable = HalfUsable(depth, mvecs, data);
+	Plugin::halfInputsUsable = halfUsable;
+
+	// XeFG splats at the motion vectors' size where they are smaller than the output, an upscaler's as much as halved
+	// ones, and its own splat loses edges there (shaders/XeFGSplatPadded.hlsl)
+	const bool smallInputs = !D3D12OnVk::IsDevice(device.Get()) && data.motionVectors.size.x < data.backBuffer.size.x &&
+		data.motionVectors.size.y < data.backBuffer.size.y;
+	frame.halved = halfUsable && Plugin::options.halfInputs && CaptureHalf(cmdList, depth, mvecs, depthInverted, frame);
+	frame.padSplat = frame.halved || smallInputs;
+
+	if (!frame.halved)
 	{
-		data.backBuffer = Subrect(params, "Backbuffer", backbuffer);
-		data.depth = Subrect(params, "Depth", depth);
-		data.motionVectors = Subrect(params, "MVecs", mvecs);
-
-		if (hudless)
-			data.hudlessColor = Subrect(params, "HUDLess", hudless);
+		captured &= Capture(device.Get(), cmdList, depth, InputState, frame.depth, true);
+		captured &= Capture(device.Get(), cmdList, mvecs, InputState, frame.mvecs);
 	}
+
+	Capture(device.Get(), cmdList, hudless, InputState, frame.hudless);
+
+	if (hudless)
+		data.hudlessColor = Subrect(params, "HUDLess", hudless);
+
+	if (!captured)
+		data.backBuffer = data.depth = data.motionVectors = data.hudlessColor = {};
 
 	// The outputs are full size, XeFG writes its region at the back buffer's offset to keep letterboxing aligned
 	std::ranges::fill(context->outputBases, data.backBuffer.base);
@@ -558,13 +761,6 @@ void FrameGenerator::CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const 
 	data.outputResolution[1] = (float)settings.height;
 	data.jitterOffset[0] = params.GetOr("DLSSG.JitterOffsetX", 0.0f);
 	data.jitterOffset[1] = params.GetOr("DLSSG.JitterOffsetY", 0.0f);
-
-	// Unlike Streamline's constant, the NGX parameter already converts to pixels
-	data.motionVectorScale[0] = params.GetOr("DLSSG.MvecScaleX", 1.0f);
-	data.motionVectorScale[1] = params.GetOr("DLSSG.MvecScaleY", 1.0f);
-
-	if (data.motionVectorScale[0] == 0.0f || data.motionVectorScale[1] == 0.0f)
-		data.motionVectorScale[0] = data.motionVectorScale[1] = 1.0f;
 
 	const bool reset = params.GetOr<uint32_t>("DLSSG.Reset", 0) != 0;
 	data.resetHistory = reset;
@@ -629,7 +825,8 @@ FrameGenerator::InterpolateResult FrameGenerator::Interpolate(ID3D12GraphicsComm
 	const float flowTime = !middle ? 0.0f : time > 0.0f ? time : (float)frameIndex * (1.0f / (float)(frameCount + 1));
 
 	NetworkPort::Begin(cmdList, Plugin::options.networkPort ? settings.waveMatrix : WaveMatrix::Path::None,
-		scaleFlows ? flowTime : 0.0f, { scaleFlows && frameCount > 1 ? context.get() : nullptr, frameIndex == 1 });
+		scaleFlows ? flowTime : 0.0f, { scaleFlows && frameCount > 1 ? context.get() : nullptr, frameIndex == 1 },
+		context->frames[context->current].padSplat);
 	auto result = XeFG::Execute(context->handle, cmdList, params, time);
 	NetworkPort::End();
 
