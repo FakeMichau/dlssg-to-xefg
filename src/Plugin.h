@@ -43,6 +43,10 @@ namespace Plugin
 		// Depth and motion vectors that come at the back buffer's size go to XeFG at half of it per axis
 		// (FrameGenerator::CaptureHalf)
 		std::atomic_bool halfInputs = false;
+		// On vkd3d-proton, where its D3D12 has int8 wave matrices and its Vulkan device the network port's cooperative
+		// matrices: XeFG runs on a D3D12OnVk device over the Vulkan device (Exports.cpp). Off: on vkd3d-proton's D3D12.
+		// Where only one of the two has them XeFG runs there
+		std::atomic_bool vkd3dVulkan = true;
 		// Not saved
 		std::atomic_bool debugLines = false;
 	};
@@ -67,6 +71,8 @@ namespace Plugin
 	inline std::atomic_bool halfInputsUsable = false;
 	// The game gave a HUDless color with its last real frame
 	inline std::atomic_bool hudlessProvided = false;
+	// The game's device is vkd3d-proton's and Options::vkd3dVulkan decides where XeFG runs
+	inline std::atomic_bool vkd3dVulkanAvailable = false;
 	// The frame generator that ran last is on Vulkan: the tab offers that API's wave matrices
 	inline std::atomic_bool vulkan = false;
 

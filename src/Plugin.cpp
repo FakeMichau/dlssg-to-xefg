@@ -186,6 +186,22 @@ namespace
 			  "Off uses XeFG's own shaders. Recreates XeFG's context.");
 		api->Disabled(false);
 
+		// Only there on vkd3d-proton where both its D3D12 and its Vulkan device have matrices to run the network on
+		if (Plugin::vkd3dVulkanAvailable)
+		{
+			bool vkd3dVulkan = Plugin::options.vkd3dVulkan;
+
+			if (api->Checkbox("Run on vkd3d-proton's Vulkan device", &vkd3dVulkan))
+			{
+				Plugin::options.vkd3dVulkan = vkd3dVulkan;
+				api->SetBool(self, "Vkd3dVulkan", vkd3dVulkan);
+			}
+
+			api->ItemTooltip("XeFG runs on the Vulkan device behind vkd3d-proton's D3D12, on int8 cooperative\n"
+							 "matrices. Off runs it on vkd3d-proton's D3D12, on that API's wave matrices.\n"
+							 "Same output, Wave matrices below offers the picked one's. Recreates XeFG's context.");
+		}
+
 		bool shareFlows = Plugin::options.shareFlows;
 
 		if (api->Checkbox("Share flow nets between fake frames", &shareFlows))
@@ -264,6 +280,7 @@ extern "C" __declspec(dllexport) bool OptiPluginInit(const OptiPluginApi* optiAp
 	Plugin::options.networkPort = api->GetBool(self, "NetworkPort", Plugin::options.networkPort);
 	Plugin::options.shareFlows = api->GetBool(self, "ShareFlows", Plugin::options.shareFlows);
 	Plugin::options.halfInputs = api->GetBool(self, "HalfInputs", Plugin::options.halfInputs);
+	Plugin::options.vkd3dVulkan = api->GetBool(self, "Vkd3dVulkan", Plugin::options.vkd3dVulkan);
 	// Wmma=false is the older AMD WMMA checkbox, off
 	const auto waveMatrices = api->GetInt(self, "WaveMatrices", api->GetBool(self, "Wmma", true)
 		? (int32_t)Plugin::WaveMatrices::Auto : (int32_t)Plugin::WaveMatrices::Off);

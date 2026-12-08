@@ -54,6 +54,10 @@ namespace NetworkPort
 	// done with it: for a device whose owner is about to destroy what it stands on (D3D12OnVk)
 	void Release(ID3D12Device* device);
 
+	// The cooperative matrix self-test found another layout than the kernels', or never answered: XeFG's shaders run
+	// on that device from now on
+	bool MatricesFailed();
+
 	// Kernels created of the ones queued since the queue was last empty, 0 of 0 when idle
 	struct KernelProgress
 	{

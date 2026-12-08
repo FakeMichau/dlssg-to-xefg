@@ -33,6 +33,16 @@ SPIR-V kernels instead of XeFG's translated shaders, with the same output bits. 
 matrices enabled, which OptiScaler does, and a self-test on the GPU must find the matrix layout the kernels are written
 for. **Wave matrices** on Auto turns it on, `DLSSG_TO_XEFG_COOPERATIVE_MATRIX=0` off for good.
 
+On Linux a D3D12 game runs on vkd3d-proton, whose D3D12 has no int8 wave matrices. Where its Vulkan device can run
+those cooperative matrix kernels (RADV on RDNA4), XeFG runs on the same D3D12 layer over that device instead of on
+vkd3d-proton's D3D12, through vkd3d-proton's own interop interface: the command buffer behind the game's command list
+and the images behind its resources. Nothing of vkd3d-proton is modified and OptiScaler calls the D3D12 exports as
+ever. Same output bits as on vkd3d-proton's D3D12, and on an RX 9070 XT with 3 generated frames 31% less GPU time at
+720p, about 25% at 1440p and 28% at 4K. vkd3d-proton enables the element coordinates on its device from 3.2 on; RADV
+compiles the kernels without that too. Should vkd3d-proton's D3D12 have int8 wave matrices of its own as well, the
+tab's **Run on vkd3d-proton's Vulkan device** picks between the two; with matrices on neither side XeFG stays on
+vkd3d-proton's D3D12. `DLSSG_TO_XEFG_VKD3D_INTEROP=0` keeps it there for good.
+
 ## Usage
 
 `dlssg_to_xefg_intel_is_better.dll` exports the same `NVSDK_NGX_D3D12_*` and `NVSDK_NGX_VULKAN_*` functions as
@@ -67,6 +77,11 @@ Loaded by OptiScaler from `custom\<name>\dlssg`, the dll adds a **dlssg-to-xefg*
 and its settings, kept in `[Plugin.<name>]` of `OptiScaler.ini`.
 
 While the menu is open, the status shows the GPU time frame generation takes, per fake frame and per real frame.
+
+**Run on vkd3d-proton's Vulkan device** (on by default): only shown on vkd3d-proton where both its D3D12 has int8
+wave matrices (AMD's intrinsics or LinAlg) and its Vulkan device int8 cooperative matrices. XeFG then runs on the
+picked one, and **Wave matrices** offers that one's. Where only one of the two has matrices XeFG runs there, with
+neither on vkd3d-proton's D3D12. XeFG's context is recreated.
 
 **Share flow nets between fake frames** (on by default, default network): XeFG's flow networks run once per
 pair of real frames, at 0.5, and every generated frame scales their flows to its own time, instead of once per

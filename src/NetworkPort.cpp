@@ -1777,6 +1777,12 @@ void NetworkPort::Release(ID3D12Device* device)
 	queue.idle.wait(guard, [] { return !queue.busy; });
 }
 
+bool NetworkPort::MatricesFailed()
+{
+	std::scoped_lock guard(lock);
+	return port.matrixTest == MatrixTest::Failed;
+}
+
 NetworkPort::KernelProgress NetworkPort::Progress()
 {
 	const uint32_t total = queue.total, done = (std::min)(uint32_t(queue.done), total);

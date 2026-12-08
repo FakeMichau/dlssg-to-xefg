@@ -13,6 +13,8 @@
 
 #include <d3d12.h>
 
+#include <functional>
+
 namespace D3D12OnVk
 {
 	struct DeviceInfo
@@ -45,4 +47,14 @@ namespace D3D12OnVk
 	// A 2D image the caller owns. Its layout is whatever the D3D12 state of the first barrier on it says
 	ID3D12Resource* WrapImage(ID3D12Device* device, VkImage image, VkFormat format, uint32_t width, uint32_t height,
 		bool unorderedAccess);
+
+	// A 2D image of another owner of the Vulkan device who tracks it in D3D12 states, with layouts of its own for them
+	// (vkd3d-proton). desc: the owner's description of it. layout: the layout the owner has it in, in a state. The
+	// first barrier on it takes it from there, RestoreLayouts gives it back
+	ID3D12Resource* WrapImage(ID3D12Device* device, VkImage image, VkFormat format, const D3D12_RESOURCE_DESC& desc,
+		std::function<VkImageLayout(D3D12_RESOURCE_STATES)> layout);
+
+	// Returns every image wrapped with a layout function to its owner's layout of the state its barriers left it in.
+	// Recorded into list, a wrapped command buffer's
+	void RestoreLayouts(ID3D12GraphicsCommandList* list);
 } // namespace D3D12OnVk

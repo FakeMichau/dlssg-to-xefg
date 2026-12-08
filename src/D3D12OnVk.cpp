@@ -333,6 +333,9 @@ namespace
 		std::map<uint64_t, Resource*> addresses;
 		uint64_t nextAddress = 1ull << 40;
 
+		// Images away from their owner's layout, see Resource::ownerLayout
+		std::vector<Resource*> borrowed;
+
 		// Images that still need their transition out of VK_IMAGE_LAYOUT_UNDEFINED, done by the next recorded command
 		std::vector<std::pair<VkImage, VkImageAspectFlags>> uninitialized;
 
@@ -540,6 +543,12 @@ namespace
 		// Images the caller owns, their layout follows the barriers
 		bool external = false;
 		VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL;
+
+		// Images of an owner with layouts of its own per D3D12 state: the first barrier takes the image from the
+		// owner's layout of the state before, RestoreLayouts returns it in the one of the state it was left in
+		std::function<VkImageLayout(D3D12_RESOURCE_STATES)> ownerLayout;
+		D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+		bool borrowed = false;
 
 		std::map<ViewKey, VkImageView> imageViews;
 		std::map<std::tuple<VkFormat, VkDeviceSize, VkDeviceSize>, VkBufferView> bufferViews;
@@ -1716,6 +1725,15 @@ namespace
 				VkImageLayout from = StateLayout(barriers[i].Transition.StateBefore, resource->format->vk);
 				VkImageLayout to = StateLayout(barriers[i].Transition.StateAfter, resource->format->vk);
 				resource->layout = to;
+				resource->state = barriers[i].Transition.StateAfter;
+
+				if (resource->ownerLayout && !std::exchange(resource->borrowed, true))
+				{
+					from = resource->ownerLayout(barriers[i].Transition.StateBefore);
+					Object::AddRef(resource);
+					std::scoped_lock lock(self->device->mutex);
+					self->device->borrowed.push_back(resource);
+				}
 
 				if (from != to)
 					images.push_back(ImageBarrier(resource->image, Aspect(resource->format->vk), from, to));
@@ -2898,6 +2916,53 @@ void D3D12OnVk::ReleaseHeld(ID3D12Device* device)
 {
 	for (uint32_t i = 0; i < Device::PoolRing; i++)
 		As<Device>(device)->NextPoolSlot();
+}
+
+ID3D12Resource* D3D12OnVk::WrapImage(ID3D12Device* device, VkImage image, VkFormat format,
+	const D3D12_RESOURCE_DESC& desc, std::function<VkImageLayout(D3D12_RESOURCE_STATES)> layout)
+{
+	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D)
+		return nullptr;
+
+	auto wrapped = WrapImage(device, image, format, (uint32_t)desc.Width, desc.Height,
+		(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0);
+	if (!wrapped)
+		return nullptr;
+
+	auto resource = As<Resource>(wrapped);
+	resource->desc.SampleDesc = desc.SampleDesc;
+	resource->desc.Flags |= desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+	resource->ownerLayout = std::move(layout);
+	return wrapped;
+}
+
+void D3D12OnVk::RestoreLayouts(ID3D12GraphicsCommandList* list)
+{
+	auto self = As<CommandList>(list);
+	std::vector<Resource*> borrowed;
+	{
+		std::scoped_lock lock(self->device->mutex);
+		borrowed.swap(self->device->borrowed);
+	}
+
+	if (borrowed.empty())
+		return;
+
+	std::vector<VkImageMemoryBarrier> images;
+	for (Resource* resource : borrowed)
+	{
+		const VkImageLayout to = resource->ownerLayout(resource->state);
+		if (resource->layout != to)
+			images.push_back(ImageBarrier(resource->image, Aspect(resource->format->vk), resource->layout, to));
+
+		resource->layout = to;
+		resource->borrowed = false;
+	}
+
+	FullBarrier(self->device, self->Record(), images);
+
+	for (Resource* resource : borrowed)
+		Object::Release(resource);
 }
 
 ID3D12Resource* D3D12OnVk::WrapImage(ID3D12Device* device, VkImage image, VkFormat format, uint32_t width,
