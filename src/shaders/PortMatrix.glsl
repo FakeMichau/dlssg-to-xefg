@@ -14,6 +14,13 @@
 #extension GL_EXT_shader_explicit_arithmetic_types : require
 #extension GL_EXT_cooperative_matrix_maintenance1 : require
 
+#ifndef RDNA3
+#define RDNA3 0
+#endif
+#ifndef EMULATE_RDNA3
+#define EMULATE_RDNA3 0
+#endif
+
 #define MatA coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
 #define MatB coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
 #define MatC coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
@@ -50,4 +57,40 @@
 #define ALL_U(F, a, b) PORT_CAT(REPU, BATCH)(F, a, b)
 
 // The OWNED elements of accumulator m this invocation owns
-#define OWNED_SUMS(m) int[OWNED](m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7])
+#define OWNED_ELEMENTS(m) int[OWNED](m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7])
+
+#if RDNA3
+// Kernels built with RDNA3 are for AMD's other layout (RDNA3), which the self-test tells apart: invocation l owns the
+// elements of column l % 16 in rows l / 16 + 2 * r, r < OWNED. An invocation then has every other channel of its
+// pixel and invocation l ^ 16 the ones between, so a pixel's dwords take both. Nothing else differs: operands are
+// loaded from memory and accumulators stored to it by their matrix coordinates.
+//
+// EMULATE_RDNA3 gives the kernels those elements on a GPU with the first layout, to check them there.
+#if EMULATE_RDNA3
+int[OWNED] Rdna3Elements(int own[OWNED])
+{
+	int other[OWNED];
+	for (uint r = 0; r < OWNED; r++)
+		other[r] = subgroupShuffleXor(own[r], 16);
+
+	// Rows 0 .. 7 are the lower invocation's, 8 .. 15 the upper one's
+	const bool lower = gl_SubgroupInvocationID < 16;
+	return lower ? int[OWNED](own[0], own[2], own[4], own[6], other[0], other[2], other[4], other[6])
+		: int[OWNED](other[1], other[3], other[5], other[7], own[1], own[3], own[5], own[7]);
+}
+#define OWNED_SUMS(m) Rdna3Elements(OWNED_ELEMENTS(m))
+#else
+#define OWNED_SUMS(m) OWNED_ELEMENTS(m)
+#endif
+
+// The 16 channel bytes of this invocation's pixel as 4 dwords, from the requantized bytes b of the sums it owns
+// (b[r]: channel 2 * r + l / 16, in 0 .. 255) and the ones invocation l ^ 16 owns
+uvec4 PixelDwords(uint b[OWNED])
+{
+	const uvec4 o = uvec4(b[0] | b[1] << 16, b[2] | b[3] << 16, b[4] | b[5] << 16, b[6] | b[7] << 16)
+		<< (8 * (gl_SubgroupInvocationID / 16));
+	return o | subgroupShuffleXor(o, 16);
+}
+#else
+#define OWNED_SUMS(m) OWNED_ELEMENTS(m)
+#endif

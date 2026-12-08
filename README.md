@@ -28,14 +28,15 @@ which translates XeFG's compute shaders from DXIL to SPIR-V with
 The XMX network isn't available there.
 
 On Vulkan with int8 cooperative matrices (`VK_KHR_cooperative_matrix` with the element coordinates of
-`VK_EXT_cooperative_matrix_maintenance1`, RDNA4), the default network's flow nets and fusion U-Net run on the dll's own
+`VK_EXT_cooperative_matrix_maintenance1`; RDNA4 and RDNA3, each with its own register layout), the default network's
+flow nets and fusion U-Net run on the dll's own
 SPIR-V kernels instead of XeFG's translated shaders, with the same output bits. The game's device must have cooperative
 matrices enabled, which OptiScaler does, and a self-test on the GPU must find the matrix layout the kernels are written
 for. **Wave matrices** on Auto turns it on, `DLSSG_TO_XEFG_COOPERATIVE_MATRIX=0` off for good.
 
 On Linux a D3D12 game runs on vkd3d-proton, whose D3D12 has no int8 wave matrices. Where its Vulkan device can run
-those cooperative matrix kernels (RADV on RDNA4), XeFG runs on the same D3D12 layer over that device instead of on
-vkd3d-proton's D3D12, through vkd3d-proton's own interop interface: the command buffer behind the game's command list
+those cooperative matrix kernels (RADV on RDNA4 or RDNA3), XeFG runs on the same D3D12 layer over that device instead
+of on vkd3d-proton's D3D12, through vkd3d-proton's own interop interface: the command buffer behind the game's command list
 and the images behind its resources. Nothing of vkd3d-proton is modified and OptiScaler calls the D3D12 exports as
 ever. Same output bits as on vkd3d-proton's D3D12, and on an RX 9070 XT with 3 generated frames 31% less GPU time at
 720p, about 25% at 1440p and 28% at 4K. vkd3d-proton enables the element coordinates on its device from 3.2 on; RADV

@@ -3,6 +3,7 @@
 #include "Log.h"
 #include "shaders/PortCoarse.h"
 #include "shaders/PortCoop.h"
+#include "shaders/PortCoopRdna3.h"
 #include "shaders/PortConvAgs.h"
 #include "shaders/PortConvLinAlg.h"
 #include "shaders/PortConvRdna3.h"
@@ -13,6 +14,7 @@
 #include "shaders/PortUNetLinAlg.h"
 #include "shaders/PortUNetRdna3.h"
 #ifdef WMMA_EMULATION
+#include "shaders/PortCoopRdna3Emu.h"
 #include "shaders/PortConvRdna3Emu.h"
 #include "shaders/PortRefineRdna3Emu.h"
 #include "shaders/PortUNetRdna3Emu.h"
@@ -333,6 +335,12 @@ namespace
 	// (PortMatrixSelfTest.comp): asked once per device, in the game's command buffer, answered some frames later
 	enum class MatrixTest { NotRun, Recorded, Passed, Failed };
 
+	// Which of the two layouts the Vulkan kernels are built for the self-test found: an invocation's accumulator
+	// elements in consecutive rows (RDNA4) or in every other row (RDNA3), see shaders/PortMatrix.glsl. Rdna3Emulated:
+	// the RDNA3 kernels on a GPU with the other layout, which shuffles them the elements (dev builds,
+	// DLSSG_TO_XEFG_COOP_RDNA3_EMU=1)
+	enum class MatrixLayout { Rdna4, Rdna3, Rdna3Emulated };
+
 	struct Port
 	{
 		ID3D12Device* device = nullptr;
@@ -341,6 +349,7 @@ namespace
 		ComPtr<ID3D12Resource> magic;             // the AMD intrinsics' UAV
 		ComPtr<ID3D12Resource> matrixTestOut;     // the self-test's answer, mapped
 		MatrixTest matrixTest = MatrixTest::NotRun;
+		MatrixLayout matrixLayout = MatrixLayout::Rdna4;
 		uint32_t matrixTestFrames = 0;            // recordings since the test's
 		Part coarse, refine, unet;
 		std::vector<ComPtr<ID3D12Resource>> retired; // tensors of other sizes, maybe still in flight
@@ -404,9 +413,17 @@ namespace
 		const auto [data, size] = job.blob;
 		// DXIL carries its root signature, the SPIR-V kernels' are apart
 		Blob rootSignature = job.blob;
-		for (const auto& k : PortCoopKernels)
-			if (k.blob == data)
-				rootSignature = { k.rootSignature, k.size };
+		const auto find = [&](std::span<const PortCoopKernel> kernels)
+			{
+				for (const auto& k : kernels)
+					if (k.blob == data)
+						rootSignature = { k.rootSignature, k.size };
+			};
+		find(PortCoopKernels);
+		find(PortCoopRdna3Kernels);
+#ifdef WMMA_EMULATION
+		find(PortCoopRdna3EmuKernels);
+#endif
 
 		if (FAILED(job.device->CreateRootSignature(0, rootSignature.data, rootSignature.size,
 			IID_PPV_ARGS(&kernel.rootSignature))))
@@ -552,12 +569,43 @@ namespace
 		uint32_t MT, NT, WAVES, KSPLIT;
 	};
 
+	// The cooperative matrix kernels of the layout the self-test found
+	const PortCoopConv& CoopConv(ConvKind kind, int sizeClass)
+	{
+		switch (port.matrixLayout)
+		{
+		case MatrixLayout::Rdna3:
+			return PortCoopRdna3Convs[int(kind)][sizeClass];
+#ifdef WMMA_EMULATION
+		case MatrixLayout::Rdna3Emulated:
+			return PortCoopRdna3EmuConvs[int(kind)][sizeClass];
+#endif
+		default:
+			return PortCoopConvs[int(kind)][sizeClass];
+		}
+	}
+
+	Blob CoopRefineIn()
+	{
+		switch (port.matrixLayout)
+		{
+		case MatrixLayout::Rdna3:
+			return B(PortRefineInCoopRdna3);
+#ifdef WMMA_EMULATION
+		case MatrixLayout::Rdna3Emulated:
+			return B(PortRefineInCoopRdna3Emu);
+#endif
+		default:
+			return B(PortRefineInCoop);
+		}
+	}
+
 	// As build.py compiles them
 	ConvConfig Config(Path path, ConvKind kind, int sizeClass)
 	{
 		if (path == Path::CooperativeMatrix)
 		{
-			const auto& conv = PortCoopConvs[int(kind)][sizeClass];
+			const auto& conv = CoopConv(kind, sizeClass);
 			return { conv.MT, conv.NT, conv.WAVES, conv.KSPLIT };
 		}
 
@@ -594,7 +642,7 @@ namespace
 		if (path == Path::LinAlg)
 			return linAlg[int(kind)][sizeClass];
 		if (path == Path::CooperativeMatrix)
-			return { PortCoopConvs[int(kind)][sizeClass].blob, PortCoopConvs[int(kind)][sizeClass].size };
+			return { CoopConv(kind, sizeClass).blob, CoopConv(kind, sizeClass).size };
 		switch (WaveMatrix::Layout())
 		{
 		case WaveMatrix::AmdLayout::Rdna3:
@@ -630,7 +678,19 @@ namespace
 		if (path == Path::LinAlg)
 			return PortUNetLinAlgLayers;
 		if (path == Path::CooperativeMatrix)
-			return PortUNetCoopLayers;
+		{
+			switch (port.matrixLayout)
+			{
+			case MatrixLayout::Rdna3:
+				return PortUNetCoopRdna3Layers;
+#ifdef WMMA_EMULATION
+			case MatrixLayout::Rdna3Emulated:
+				return PortUNetCoopRdna3EmuLayers;
+#endif
+			default:
+				return PortUNetCoopLayers;
+			}
+		}
 
 		switch (WaveMatrix::Layout())
 		{
@@ -755,10 +815,21 @@ namespace
 
 			if (words && words[Words - 1] == Sentinel)
 			{
-				const bool ok = std::all_of(words, words + Words - 1, [](uint32_t w) { return w >> 16 == 0x600D; });
+				const auto all = [words](uint32_t code)
+					{ return std::all_of(words, words + Words - 1, [code](uint32_t w) { return w >> 16 == code; }); };
+				const bool rdna4 = all(0x600D), rdna3 = all(0x600E), ok = rdna4 || rdna3;
 				port.matrixTest = ok ? MatrixTest::Passed : MatrixTest::Failed;
+				port.matrixLayout = rdna3 ? MatrixLayout::Rdna3 : MatrixLayout::Rdna4;
+#ifdef WMMA_EMULATION
+				char setting[8]{};
+				if (rdna4 && GetEnvironmentVariableA("DLSSG_TO_XEFG_COOP_RDNA3_EMU", setting, sizeof(setting)) &&
+					setting[0] == '1')
+					port.matrixLayout = MatrixLayout::Rdna3Emulated;
+#endif
 				if (ok)
-					Log::Info("Network port: cooperative matrices have the kernels' layout");
+					Log::Info("Network port: cooperative matrices have the kernels' {} layout",
+						port.matrixLayout == MatrixLayout::Rdna4 ? "RDNA4" :
+						port.matrixLayout == MatrixLayout::Rdna3 ? "RDNA3" : "RDNA3 (emulated by shuffles)");
 				else
 					Log::Warn("Network port: cooperative matrices have another layout ({:08X} {:08X} .. {:08X}), XeFG's "
 						"shaders run", words[0], words[1], words[31]);
@@ -1011,7 +1082,7 @@ namespace
 
 		const int sizeClass = RefineSizeClass(w1);
 		const Blob in = r.path == Path::LinAlg ? B(PortRefineInLinAlg)
-			: r.path == Path::CooperativeMatrix ? B(PortRefineInCoop) : RefineInBlob();
+			: r.path == Path::CooperativeMatrix ? CoopRefineIn() : RefineInBlob();
 		const Blob convDown = ConvBlob(r.path, ConvKind::Stride2In32, sizeClass);
 		const Blob conv = ConvBlob(r.path, ConvKind::In64, sizeClass);
 		if (!Ready(device.Get(), { B(PortRefineHead), B(PortRepack16432), B(PortRepackConv), B(PortRepackParams), in,

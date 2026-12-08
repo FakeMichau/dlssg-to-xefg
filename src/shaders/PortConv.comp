@@ -110,6 +110,29 @@ void Finish(uint m, uint n, int sums[OWNED], bool tileInside)
 	}
 }
 
+#if RDNA3
+// The same from the sums of the other layout: channels 2 * r + l / 16 of the tile
+void FinishAlternate(uint m, uint n, int sums[OWNED])
+{
+	const uint x = (ux * MT + m) * 16 + pixel, upper = gl_SubgroupInvocationID / 16;
+	const uint oc0 = (ng * NT + n) * 16 + upper;
+	uint b[OWNED];
+	for (uint r = 0; r < OWNED; r++)
+	{
+		const ivec2 p = Params[oc0 + 2 * r];
+		b[r] = uint(Requant(sums[r] + p.x, p.y)) & 0xFF;
+	}
+
+	const uvec4 o = PixelDwords(b);
+	if (unitAll < unitsX * H && x < W)
+	{
+		const uint at = PixelOffset(ng * NT + n, x + 1, row + 1) + 2 * upper;
+		Out[at] = upper == 0 ? o.x : o.z;
+		Out[at + 1] = upper == 0 ? o.y : o.w;
+	}
+}
+#endif
+
 void main()
 {
 	const uint wave = gl_SubgroupID;
@@ -138,8 +161,13 @@ void main()
 #endif
 
 	// The elements this invocation owns of every accumulator: OWNED sums of one pixel, output channels chan0 .. + OWNED - 1
+#if RDNA3
+	// What the sums read back from LDS are taken by; the accumulators' own elements go by FinishAlternate
+	chan0 = (gl_SubgroupInvocationID / 16) * OWNED, pixel = gl_SubgroupInvocationID % 16;
+#else
 	const uvec2 first = coopMatGetCoordinateEXT(c00, 0);
 	chan0 = first.x, pixel = first.y;
+#endif
 
 #if KSPLIT > 1
 	// All tiles to LDS, column major (word pixel * 16 + channel), then each wave of the unit finishes some of them
@@ -162,7 +190,11 @@ void main()
 		Finish(m, n, sums, tile < MT * NT);
 	}
 #else
+#if RDNA3
+#define FINISH_N(z, m, n) FinishAlternate(m, n, OWNED_SUMS(c##m##n));
+#else
 #define FINISH_N(z, m, n) Finish(m, n, OWNED_SUMS(c##m##n), true);
+#endif
 #define FINISH_M(z, y, m) ALL_N(FINISH_N, 0, m)
 	ALL_M(FINISH_M, 0, 0)
 #endif

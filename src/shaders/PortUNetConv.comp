@@ -184,7 +184,28 @@ uvec4 Input(uint cb, int x, int y)
 uint ng, ux, row, chan0, pixel;
 bool unitInside;
 
-#if OUT_TEX
+#if RDNA3 && !USE_LDS
+// The other layout's: the sums are of channels 2 * r + l / 16
+uvec4 PixelOf(uint oc0, int sums[OWNED])
+{
+	const uint upper = gl_SubgroupInvocationID / 16;
+	uint b[OWNED];
+	for (uint r = 0; r < OWNED; r++)
+		b[r] = Requant(sums[r], oc0 + upper + 2 * r);
+	return PixelDwords(b);
+}
+#endif
+
+#if OUT_TEX && RDNA3
+// The sums this invocation owns of pixel tile m -> its pixel's texel (invocation ^ 16 stores the same one)
+void FinishTexel(uint m, int sums[OWNED])
+{
+	const uvec4 o = PixelOf(0, sums);
+	const uint x = TILE_X(m) + pixel, y = TILE_Y(m);
+	if (unitInside && x < outW && y < outH)
+		imageStore(OutTex, ivec2(x, y), o);
+}
+#elif OUT_TEX
 // The sums this invocation owns of pixel tile m -> its pixel's texel, with the other 8 channels from invocation ^ 16
 // (which stores the same texel)
 void FinishTexel(uint m, int sums[OWNED])
@@ -196,6 +217,19 @@ void FinishTexel(uint m, int sums[OWNED])
 	const uint x = TILE_X(m) + pixel, y = TILE_Y(m);
 	if (unitInside && x < outW && y < outH)
 		imageStore(OutTex, ivec2(x, y), chan0 == 0 ? uvec4(o, p) : uvec4(p, o));
+}
+#elif !USE_LDS && RDNA3
+// The sums this invocation owns of pixel tile m, output channel tile n -> their bytes of the output tensor
+void Finish(uint m, uint n, int sums[OWNED])
+{
+	const uint x = TILE_X(m) + pixel, y = TILE_Y(m), upper = gl_SubgroupInvocationID / 16;
+	const uvec4 o = PixelOf((ng * NT + n) * 16, sums);
+	if (unitInside && x < outW && y < outH)
+	{
+		const uint at = OutOffset(ng * NT + n, x, y) + 2 * upper;
+		Out[at] = upper == 0 ? o.x : o.z;
+		Out[at + 1] = upper == 0 ? o.y : o.w;
+	}
 }
 #elif !USE_LDS
 // The sums this invocation owns of pixel tile m, output channel tile n -> their bytes of the output tensor
@@ -287,6 +321,8 @@ void main()
 		if (unitInside && x < outW && row < outH)
 			Out[OutOffset(ng * NT + n, x, row) + oc4 / 4] = o;
 	}
+#elif RDNA3
+	pixel = lane % 16;
 #else
 	const uvec2 first = coopMatGetCoordinateEXT(c00, 0);
 	chan0 = first.x, pixel = first.y;

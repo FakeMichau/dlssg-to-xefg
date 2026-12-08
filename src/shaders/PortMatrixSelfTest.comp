@@ -1,8 +1,9 @@
 // Checks what the network port's Vulkan kernels take from the layout of a cooperative matrix (PortMatrix.glsl), on
 // the GPU: one group of one subgroup, every invocation reports on the accumulator elements it owns.
 // Out[l]: 0x600D0000 | first row << 8 | column of invocation l when it owns OWNED elements of column l % 16 in
-// consecutive rows from (l / 16) * OWNED, else 0xBAD00000 | what failed. Out[32]: 0xD0E5 | subgroup size << 16,
-// written last by every invocation: only a kernel that ran leaves it.
+// consecutive rows from (l / 16) * OWNED, 0x600E0000 | the same when they are rows l / 16 + 2 * r (the layout of the
+// kernels built with RDNA3), else 0xBAD00000 | what failed. Out[32]: 0xD0E5 | subgroup size << 16, written last by
+// every invocation: only a kernel that ran leaves it.
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #include "PortMatrix.glsl"
@@ -14,20 +15,25 @@ void main()
 {
 	MatC c = MatC(0);
 	const uvec2 first = coopMatGetCoordinateEXT(c, 0);
+	// Rows apart by 1 from (l / 16) * OWNED, or by 2 from l / 16
+	const bool alternate = first.x == gl_SubgroupInvocationID / 16 && OWNED > 1 &&
+		coopMatGetCoordinateEXT(c, 1).x == first.x + 2;
+	const uint step = alternate ? 2 : 1;
 	uint failed = 0;
 	if (c.length() != OWNED)
 		failed |= 1;
-	if (first.x != (gl_SubgroupInvocationID / 16) * OWNED || first.y != gl_SubgroupInvocationID % 16)
+	if (first.x != (gl_SubgroupInvocationID / 16) * (alternate ? 1 : OWNED) || first.y != gl_SubgroupInvocationID % 16)
 		failed |= 2;
 	for (uint i = 1; i < min(uint(c.length()), uint(OWNED)); i++)
 	{
 		const uvec2 at = coopMatGetCoordinateEXT(c, i);
-		if (at.x != first.x + i || at.y != first.y)
+		if (at.x != first.x + i * step || at.y != first.y)
 			failed |= 4;
 	}
 	if (gl_SubgroupSize != 32 || gl_NumSubgroups != 1)
 		failed |= 8;
 
-	Out[gl_LocalInvocationIndex] = failed != 0 ? 0xBAD00000u | failed : 0x600D0000u | first.x << 8 | first.y;
+	Out[gl_LocalInvocationIndex] = failed != 0 ? 0xBAD00000u | failed
+		: (alternate ? 0x600E0000u : 0x600D0000u) | first.x << 8 | first.y;
 	Out[32] = 0xD0E5u | gl_SubgroupSize << 16;
 }
