@@ -58,6 +58,11 @@ namespace NetworkPort
 	// on that device from now on
 	bool MatricesFailed();
 
+	// How many of the network's 3 parts (coarse flow net, refinement flow net, fusion U-Net) the port's kernels ran
+	// when XeFG last recorded them
+	uint32_t PortedParts();
+	constexpr uint32_t Parts = 3;
+
 	// Kernels created of the ones queued since the queue was last empty, 0 of 0 when idle
 	struct KernelProgress
 	{

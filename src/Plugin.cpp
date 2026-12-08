@@ -89,7 +89,11 @@ namespace
 
 		if (active && !current.failed)
 		{
-			line += current.xmxNetwork ? " \xC2\xB7 XMX network" : " \xC2\xB7 default network";
+			// The default network, as far as the port's kernels don't run it instead of XeFG's shaders
+			const uint32_t ported = current.xmxNetwork ? 0 : NetworkPort::PortedParts();
+			line += current.xmxNetwork ? " \xC2\xB7 XMX network" : ported == NetworkPort::Parts ? " \xC2\xB7 network port"
+				: ported ? std::format(" \xC2\xB7 network port ({} of {} parts)", ported, NetworkPort::Parts)
+				: " \xC2\xB7 default network";
 			if (current.waveMatrix == WaveMatrix::Path::AmdIntrinsics)
 				line += " \xC2\xB7 WMMA (AMD)";
 			else if (current.waveMatrix == WaveMatrix::Path::LinAlg)

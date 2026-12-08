@@ -161,8 +161,9 @@ namespace
 		UINT groups[3]{};
 	};
 
+	using NetworkPort::Parts;
+
 	// The layers by part: coarse flow net, refinement flow net, fusion U-Net
-	constexpr uint32_t Parts = 3;
 	constexpr uint32_t PartOf(Layer layer)
 	{
 		return layer <= Layer::CoarseHead ? 0 : layer <= Layer::RefineHead ? 1 : 2;
@@ -206,6 +207,8 @@ namespace
 
 	// A part that didn't match runs XeFG's shaders for good, its dispatches aren't captured any more
 	std::atomic_bool partOff[Parts];
+	// A part whose dispatches the port's kernels took when XeFG last recorded it
+	std::atomic_bool partPorted[Parts];
 
 	// Command list methods, hooked process wide; they only do something on the list and thread XeFG records into
 	using SetPipelineStateFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, ID3D12PipelineState*);
@@ -1677,6 +1680,7 @@ namespace
 					IsUNet(r->captured) ? RecordUNet(*r) : Result::Failed;
 		}
 
+		partPorted[PartOf(layer)] = result == Result::Done;
 		if (result == Result::NotReady)
 		{
 			// The kernels are being created, XeFG's own shaders run meanwhile
@@ -1854,6 +1858,14 @@ bool NetworkPort::MatricesFailed()
 	return port.matrixTest == MatrixTest::Failed;
 }
 
+uint32_t NetworkPort::PortedParts()
+{
+	uint32_t count = 0;
+	for (const auto& ported : partPorted)
+		count += ported;
+	return count;
+}
+
 NetworkPort::KernelProgress NetworkPort::Progress()
 {
 	const uint32_t total = queue.total, done = (std::min)(uint32_t(queue.done), total);
@@ -1887,6 +1899,10 @@ void NetworkPort::Begin(ID3D12GraphicsCommandList* list, Path path, float time, 
 				Log::Info("Half-res motion vectors: XeFG's own splat (DLSSG_TO_XEFG_PADDED_SPLAT=0)");
 			return zero;
 		}();
+
+	if (path == Path::None)
+		for (auto& ported : partPorted)
+			ported = false;
 
 	if (paddedSplat && !ownSplat && list)
 	{
