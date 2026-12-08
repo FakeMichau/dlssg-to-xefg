@@ -2,7 +2,7 @@
 the Vulkan SDK's), the Shader Model 6.10 LinAlg ones DXC 1.10.2611 or newer in DXC_SM610 (path to its dxc.exe), the
 Vulkan cooperative matrix ones (PortCoop.h) glslang and spirv-opt on PATH. The headers are committed, so building the dll doesn't
 need any of them."""
-import os, subprocess, sys, tempfile
+import os, re, subprocess, sys, tempfile
 
 here = os.path.dirname(os.path.abspath(__file__))
 sm610 = os.environ.get("DXC_SM610")
@@ -206,6 +206,12 @@ def coop_header(layout=""):
     if layout:
         out[1:2] = ["// PortUNetConv.comp for the layout PortMatrix.glsl calls RDNA3, don't edit"]
         out[5:5] = ['#include "PortCoop.h"']
+    # Kernels with the same code are one array: the ones whose defines only differ in what their code doesn't use, and
+    # a layout's that don't read their own elements, which PortCoop.h has
+    seen = {}
+    if layout:
+        for known, body in re.findall(r"uint8_t (\w+)\[\] = \{(.*?)\};", open(os.path.join(here, "PortCoop.h")).read(), re.S):
+            seen.setdefault(bytes(int(b, 16) for b in re.findall(r"0x([0-9A-F]{2})", body)), known)
     with tempfile.TemporaryDirectory() as tmp:
         for rs, signature in signatures.items() if not layout else ():
             src, blob = os.path.join(tmp, "rs.hlsl"), os.path.join(tmp, "rs.bin")
@@ -218,7 +224,12 @@ def coop_header(layout=""):
                            + ["-o", spv, os.path.join(here, comp)], check=True)
             # A quarter of the size: the kernels repeat their statements per matrix
             subprocess.run(["spirv-opt", "-O", spv, "-o", spv], check=True)
-            out += array(name, open(spv, "rb").read(), f"{comp} {defines}".rstrip(), True)
+            data = open(spv, "rb").read()
+            if data in seen:
+                out += [f"// {comp} {defines}".rstrip(), f"inline constexpr auto& {name} = {seen[data]};", ""]
+            else:
+                seen[data] = name
+                out += array(name, data, f"{comp} {defines}".rstrip(), True)
     out += ["// A kernel's root signature"]
     if not layout:
         out += ["struct PortCoopKernel { const uint8_t* blob; const uint8_t* rootSignature; size_t size; };"]
