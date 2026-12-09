@@ -112,6 +112,23 @@ static bool Ensure(ID3D12Device* device, ComPtr<ID3D12Resource>& texture, const 
 	return texture != nullptr;
 }
 
+// The UNORM twin of an 8-bit sRGB format. XeFG reads its inputs through views of their own format: an sRGB copy would
+// give it linear values, which it writes to its UNORM outputs as they are, darkening the generated frames
+static DXGI_FORMAT StoredFormat(DXGI_FORMAT format)
+{
+	switch (format)
+	{
+	case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+		return DXGI_FORMAT_R8G8B8A8_UNORM;
+	case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+		return DXGI_FORMAT_B8G8R8A8_UNORM;
+	case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+		return DXGI_FORMAT_B8G8R8X8_UNORM;
+	default:
+		return format;
+	}
+}
+
 // Copies source into copy, (re)created when the source changes, the copy is left in XeFGInputState
 static bool Capture(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList, ID3D12Resource* source,
 	D3D12_RESOURCE_STATES sourceState, ComPtr<ID3D12Resource>& copy, bool isDepth = false)
@@ -127,6 +144,8 @@ static bool Capture(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList, ID
 
 	if (isDepth)
 		MakeReadableDepth(desc);
+	else
+		desc.Format = StoredFormat(desc.Format);
 
 	if (!Ensure(device, copy, desc))
 		return false;
