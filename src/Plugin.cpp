@@ -179,7 +179,7 @@ namespace
 		}
 
 		api->ItemTooltip(none
-			? "Only for GPUs with int8 wave matrices, default network. DX12: AMD's driver extension (RDNA4)\n"
+			? "Only for GPUs with int8 wave matrices, default network. DX12: AMD's driver extension (RDNA3, RDNA4)\n"
 			  "or Shader Model 6.10 LinAlg (needs the 1.621 Agility SDK, OptiScaler's FsrAgilitySDKUpgrade).\n"
 			  "Vulkan: VK_KHR_cooperative_matrix with VK_EXT_cooperative_matrix_maintenance1"
 			: vulkan

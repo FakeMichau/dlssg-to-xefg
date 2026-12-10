@@ -1,4 +1,5 @@
-# Builds the dll on every push to master and publishes it, with the license, as a release
+# Builds the dll on every push to master and publishes it, with the license, as a release. The zip holds OptiScaler's
+# custom\dlssg-to-xefg\dlssg layout, so it extracts straight into the OptiScaler folder
 name: Release
 
 on:
@@ -45,7 +46,11 @@ jobs:
         shell: pwsh
         run: |
           $zip = "dlssg-to-xefg-${{ github.run_number }}.zip"
-          Compress-Archive -Path bin\Release\dlssg_to_xefg_intel_is_better.dll, LICENSE -DestinationPath $zip
+          $plugin = "package\custom\dlssg-to-xefg"
+          New-Item -ItemType Directory -Force "$plugin\dlssg" | Out-Null
+          Copy-Item bin\Release\dlssg_to_xefg_intel_is_better.dll "$plugin\dlssg"
+          Copy-Item LICENSE $plugin
+          Compress-Archive -Path package\custom -DestinationPath $zip
           "ZIP=$zip" >> $env:GITHUB_ENV
 
       - name: Release
