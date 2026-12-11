@@ -23,9 +23,24 @@ You need [OptiScaler](https://github.com/optiscaler/OptiScaler).
 2. Extract it into your OptiScaler folder (the one with `OptiScaler.ini`). It adds a `custom` folder.
 3. The OptiScaler folder also needs `libxess_fg.dll` from XeFG 1.3.1 or 1.3.4, unless the game already comes with
    one.
-4. Start the game and turn on DLSS Frame Generation.
+4. Start the game, open the OptiScaler menu and set up frame generation in one of these two ways:
 
-Open the OptiScaler menu and you'll find a **dlssg-to-xefg** tab under Plugins.
+   **The game has DLSS Frame Generation**
+
+   - **FG Input**: `DLSSG via Nvngx`
+   - **FG Nvngx**: `dlssg-to-xefg`
+   - Turn on DLSS Frame Generation in the game's settings.
+
+   **The game doesn't have it, or you want another input**
+
+   - **FG Input**: any other one, for example `OptiFG (Upscaler)` or `FSR 3.1 FG`
+   - **FG Output**: `DLSSG`
+   - **FG Nvngx Replacement**: `dlssg-to-xefg`
+   - This way also needs the Streamline dlls in OptiScaler's `streamline` folder.
+
+5. Click **Save Settings** and restart the game.
+
+After that you'll find a **dlssg-to-xefg** tab under Plugins in the OptiScaler menu.
 
 ## Settings
 
