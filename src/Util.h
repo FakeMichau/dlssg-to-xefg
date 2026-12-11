@@ -65,6 +65,52 @@ inline std::filesystem::path ThisModulePath()
 	return ModulePath(module);
 }
 
+// Keeps this dll mapped for good: its hooks stay in vtables the game and other mods share, and hooks installed after
+// them call into them
+inline void PinThisModule()
+{
+	static const bool pinned = []
+		{
+			HMODULE self = nullptr;
+			return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+				reinterpret_cast<LPCWSTR>(&PinThisModule), &self) != FALSE;
+		}();
+	(void)pinned;
+}
+
+// Whether module made the call a hook is in: the hook's return address is in it, or another hook sits in front of this
+// one (installed after it, OptiScaler's other frame generation providers do) and module is a few calls up the stack.
+// layered tells which
+inline bool CalledFrom(HMODULE module, void* returnAddress, bool* layered = nullptr)
+{
+	if (!module)
+		return false;
+
+	const auto base = reinterpret_cast<uintptr_t>(module);
+	const auto headers = reinterpret_cast<const IMAGE_NT_HEADERS*>(
+		base + reinterpret_cast<const IMAGE_DOS_HEADER*>(module)->e_lfanew);
+	const auto inModule = [base, size = headers->OptionalHeader.SizeOfImage](void* address)
+		{ return reinterpret_cast<uintptr_t>(address) - base < size; };
+
+	if (layered)
+		*layered = false;
+
+	if (inModule(returnAddress))
+		return true;
+
+	// This function's, the hook's, the hooks' in front of it, then the caller's
+	void* frames[12];
+	const USHORT count = RtlCaptureStackBackTrace(0, ULONG(std::size(frames)), frames, nullptr);
+
+	if (!std::any_of(frames, frames + count, inModule))
+		return false;
+
+	if (layered)
+		*layered = true;
+
+	return true;
+}
+
 inline void Barrier(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* resource, D3D12_RESOURCE_STATES before,
 	D3D12_RESOURCE_STATES after)
 {

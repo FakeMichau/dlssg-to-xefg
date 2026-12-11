@@ -1,6 +1,7 @@
 #include "NetworkPort.h"
 #include "D3D12Vtables.h"
 #include "Log.h"
+#include "Util.h"
 #include "shaders/PortCoarse.h"
 #include "shaders/PortCoop.h"
 #include "shaders/PortCoopRdna3.h"
@@ -520,9 +521,7 @@ namespace
 			}
 			queue.started = true;
 			// The worker runs dll code, which must stay mapped for as long as it does
-			HMODULE self;
-			GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-				reinterpret_cast<LPCWSTR>(&Work), &self);
+			PinThisModule();
 		}
 
 		for (const auto& blob : blobs)
@@ -1564,7 +1563,12 @@ namespace
 		}
 	}
 
-	void STDMETHODCALLTYPE HookSetPipelineState(ID3D12GraphicsCommandList* list, ID3D12PipelineState* pso)
+	// The hooks below run for every list of the class, the game's and other mods' too. Unless XeFG records into it
+	// they only tail call the original, so hooks behind them see their caller's return address and no frame of the
+	// dll's. The recording's work is in functions of its own, which keep the hooks free of anything needing a frame
+
+	__declspec(noinline) ID3D12PipelineState* SetPipelineStateSeen(ID3D12GraphicsCommandList* list,
+		ID3D12PipelineState* pso)
 	{
 		if (auto r = On(list))
 		{
@@ -1580,80 +1584,102 @@ namespace
 				if (splat.xefg.Get() == pso)
 					pso = splat.padded.Get();
 		}
-		setPipelineState(list, pso);
+		return pso;
+	}
+
+	void STDMETHODCALLTYPE HookSetPipelineState(ID3D12GraphicsCommandList* list, ID3D12PipelineState* pso)
+	{
+		if (On(list) || padSplat)
+			pso = SetPipelineStateSeen(list, pso);
+		return setPipelineState(list, pso);
+	}
+
+	__declspec(noinline) void RootSignatureSeen(Recording& r, ID3D12RootSignature* rootSignature)
+	{
+		r.rootSignature = rootSignature;
+		r.args.clear();
 	}
 
 	void STDMETHODCALLTYPE HookSetRootSignature(ID3D12GraphicsCommandList* list, ID3D12RootSignature* rootSignature)
 	{
 		if (auto r = On(list))
-			r->rootSignature = rootSignature, r->args.clear();
-		setRootSignature(list, rootSignature);
+			RootSignatureSeen(*r, rootSignature);
+		return setRootSignature(list, rootSignature);
+	}
+
+	__declspec(noinline) void ArgSeen(Recording& r, UINT i, D3D12_ROOT_PARAMETER_TYPE type, uint64_t value)
+	{
+		r.args[i] = { type, value };
 	}
 
 	void STDMETHODCALLTYPE HookSetTable(ID3D12GraphicsCommandList* list, UINT i, D3D12_GPU_DESCRIPTOR_HANDLE handle)
 	{
 		if (auto r = On(list))
-			r->args[i] = { D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, handle.ptr };
-		setTable(list, i, handle);
+			ArgSeen(*r, i, D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, handle.ptr);
+		return setTable(list, i, handle);
+	}
+
+	__declspec(noinline) void ConstantsSeen(Recording& r, UINT i, UINT count, const void* values, UINT offset)
+	{
+		auto& a = r.args[i];
+		a.type = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+		if (a.constants.size() < offset + count)
+			a.constants.resize(offset + count);
+		memcpy(a.constants.data() + offset, values, count * 4);
+	}
+
+	__declspec(noinline) void ConstantSeen(Recording& r, UINT i, UINT value, UINT offset)
+	{
+		auto& a = r.args[i];
+		a.type = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+		if (a.constants.size() <= offset)
+			a.constants.resize(offset + 1);
+		a.constants[offset] = value;
 	}
 
 	void STDMETHODCALLTYPE HookSetConstant(ID3D12GraphicsCommandList* list, UINT i, UINT value, UINT offset)
 	{
 		if (auto r = On(list))
-		{
-			auto& a = r->args[i];
-			a.type = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-			if (a.constants.size() <= offset)
-				a.constants.resize(offset + 1);
-			a.constants[offset] = value;
-		}
-		setConstant(list, i, value, offset);
+			ConstantSeen(*r, i, value, offset);
+		return setConstant(list, i, value, offset);
 	}
 
 	void STDMETHODCALLTYPE HookSetConstants(ID3D12GraphicsCommandList* list, UINT i, UINT count, const void* values,
 		UINT offset)
 	{
 		if (auto r = On(list))
-		{
-			auto& a = r->args[i];
-			a.type = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-			if (a.constants.size() < offset + count)
-				a.constants.resize(offset + count);
-			memcpy(a.constants.data() + offset, values, count * 4);
-		}
-		setConstants(list, i, count, values, offset);
+			ConstantsSeen(*r, i, count, values, offset);
+		return setConstants(list, i, count, values, offset);
 	}
 
 	void STDMETHODCALLTYPE HookSetCbv(ID3D12GraphicsCommandList* list, UINT i, D3D12_GPU_VIRTUAL_ADDRESS address)
 	{
 		if (auto r = On(list))
-			r->args[i] = { D3D12_ROOT_PARAMETER_TYPE_CBV, address };
-		setCbv(list, i, address);
+			ArgSeen(*r, i, D3D12_ROOT_PARAMETER_TYPE_CBV, address);
+		return setCbv(list, i, address);
 	}
 
 	void STDMETHODCALLTYPE HookSetSrv(ID3D12GraphicsCommandList* list, UINT i, D3D12_GPU_VIRTUAL_ADDRESS address)
 	{
 		if (auto r = On(list))
-			r->args[i] = { D3D12_ROOT_PARAMETER_TYPE_SRV, address };
-		setSrv(list, i, address);
+			ArgSeen(*r, i, D3D12_ROOT_PARAMETER_TYPE_SRV, address);
+		return setSrv(list, i, address);
 	}
 
 	void STDMETHODCALLTYPE HookSetUav(ID3D12GraphicsCommandList* list, UINT i, D3D12_GPU_VIRTUAL_ADDRESS address)
 	{
 		if (auto r = On(list))
-			r->args[i] = { D3D12_ROOT_PARAMETER_TYPE_UAV, address };
-		setUav(list, i, address);
+			ArgSeen(*r, i, D3D12_ROOT_PARAMETER_TYPE_UAV, address);
+		return setUav(list, i, address);
 	}
 
-	void STDMETHODCALLTYPE HookDispatch(ID3D12GraphicsCommandList* list, UINT x, UINT y, UINT z)
+	__declspec(noinline) void DispatchSeen(ID3D12GraphicsCommandList* list, Recording* r, UINT x, UINT y, UINT z)
 	{
-		auto r = On(list);
-		if (r && Shared(*r, x, y, z))
+		if (Shared(*r, x, y, z))
 			return;
-		if (r)
-			Retime(*r);
+		Retime(*r);
 
-		if (!r || r->path == Path::None)
+		if (r->path == Path::None)
 			return dispatch(list, x, y, z);
 
 		// A dispatch that isn't of the part being captured: the part is incomplete and must run before it
@@ -1697,6 +1723,13 @@ namespace
 		Apply(list, r->rootSignature, r->pso, r->args);
 	}
 
+	void STDMETHODCALLTYPE HookDispatch(ID3D12GraphicsCommandList* list, UINT x, UINT y, UINT z)
+	{
+		if (auto r = On(list))
+			return DispatchSeen(list, r, x, y, z);
+		return dispatch(list, x, y, z);
+	}
+
 	void Hook(ID3D12GraphicsCommandList* list)
 	{
 		// ponytail: patches the shared vtable of each command list class XeFG records into for good, other lists pass
@@ -1734,6 +1767,7 @@ namespace
 		}
 		// The originals are in place before any hook of this class can run
 		classCount = count + 1;
+		PinThisModule();
 		for (size_t m = 0; m < Methods; m++)
 		{
 			if (!hooks[m].second)

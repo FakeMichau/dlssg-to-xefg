@@ -1,6 +1,7 @@
 #include "WaveMatrix.h"
 #include "Log.h"
 #include "NetworkPort.h"
+#include "Util.h"
 #include "XeFG.h"
 #include "shaders/XeFGConvLinAlg.h"
 #include "shaders/WaveMatrixSelfTest.h"
@@ -17,6 +18,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <mutex>
 
 using Microsoft::WRL::ComPtr;
 
@@ -169,18 +171,33 @@ namespace
 		return path == Path::LinAlg ? "LinAlg" : path == Path::CooperativeMatrix ? "cooperative matrices" : "AMD intrinsics";
 	}
 
-	bool FromXeFG(void* returnAddress)
+	__declspec(noinline) bool FromXeFG(void* returnAddress)
 	{
-		HMODULE caller = nullptr;
-		return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-			static_cast<LPCWSTR>(returnAddress), &caller) && caller == xefgModule;
+		bool layered = false;
+		if (!CalledFrom(xefgModule, returnAddress, &layered))
+			return false;
+
+		static std::once_flag logged;
+		if (layered)
+		{
+			std::call_once(logged, [returnAddress]
+				{
+					HMODULE hook = nullptr;
+					GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+						GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCWSTR>(returnAddress), &hook);
+					Log::Info("Wave matrices: XeFG's pipelines reach the dll through {}'s hook",
+						hook ? ModulePath(hook).filename().string() : "another");
+				});
+		}
+
+		return true;
 	}
 
-	// Ours when libxess_fg creates one of the replaced shaders' root signature or pipeline
-	const Replacement* Find(const void* blob, size_t size, void* returnAddress)
+	// Ours when it is one of the replaced shaders' root signature or pipeline. Only libxess_fg's are replaced
+	const Replacement* Find(const void* blob, size_t size)
 	{
 		const Path path = usedPath;
-		if (path == Path::None || !blob || size < 20 || memcmp(blob, "DXBC", 4) != 0 || !FromXeFG(returnAddress))
+		if (path == Path::None || !blob || size < 20 || memcmp(blob, "DXBC", 4) != 0)
 			return nullptr;
 
 		for (const auto& r : Replacements)
@@ -195,39 +212,43 @@ namespace
 
 	// The AMD intrinsics shaders embed XeFG's root signature plus the root UAV the intrinsics need, appended so XeFG's
 	// own parameter indices stay the same. The LinAlg ones use XeFG's root signature as it is
+	__declspec(noinline) HRESULT CreateXeFGRootSignature(ID3D12Device* self, UINT nodeMask, const Replacement& r,
+		const void* blob, SIZE_T size, REFIID riid, void** rootSignature)
+	{
+		HRESULT hr = originalCreateRootSignature(self, nodeMask, r.shader, r.size, riid, rootSignature);
+
+		if (SUCCEEDED(hr))
+			return hr;
+
+		Log::Warn("Wave matrices: root signature creation failed ({:X}), using XeFG's", (uint32_t)hr);
+		return originalCreateRootSignature(self, nodeMask, blob, size, riid, rootSignature);
+	}
+
+	// The device hooks only tail call the original for everyone else's calls, so hooks behind them see their caller's
+	// return address and no frame of the dll's. XeFG's are handled in functions of their own, which keep the hooks free
+	// of anything needing a frame
 	HRESULT STDMETHODCALLTYPE CreateRootSignature(ID3D12Device* self, UINT nodeMask, const void* blob, SIZE_T size,
 		REFIID riid, void** rootSignature)
 	{
-		if (auto r = Find(blob, size, _ReturnAddress()); r && r->path == Path::AmdIntrinsics)
-		{
-			HRESULT hr = originalCreateRootSignature(self, nodeMask, r->shader, r->size, riid, rootSignature);
-
-			if (SUCCEEDED(hr))
-				return hr;
-
-			Log::Warn("Wave matrices: root signature creation failed ({:X}), using XeFG's", (uint32_t)hr);
-		}
+		if (auto r = Find(blob, size); r && r->path == Path::AmdIntrinsics && FromXeFG(_ReturnAddress()))
+			return CreateXeFGRootSignature(self, nodeMask, *r, blob, size, riid, rootSignature);
 
 		return originalCreateRootSignature(self, nodeMask, blob, size, riid, rootSignature);
 	}
 
 	// The network port learns XeFG's pipelines by their own bytecode
-	HRESULT Created(HRESULT hr, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID riid, void** pipelineState,
-		void* returnAddress)
+	HRESULT Created(HRESULT hr, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID riid, void** pipelineState)
 	{
-		if (SUCCEEDED(hr) && desc && pipelineState && *pipelineState && riid == __uuidof(ID3D12PipelineState) &&
-			FromXeFG(returnAddress))
+		if (SUCCEEDED(hr) && pipelineState && *pipelineState && riid == __uuidof(ID3D12PipelineState))
 			NetworkPort::OnPipeline(static_cast<ID3D12PipelineState*>(*pipelineState), desc->CS.pShaderBytecode,
 				desc->CS.BytecodeLength);
 		return hr;
 	}
 
-	HRESULT STDMETHODCALLTYPE CreateComputePipelineState(ID3D12Device* self,
-		const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID riid, void** pipelineState)
+	__declspec(noinline) HRESULT CreateXeFGPipeline(ID3D12Device* self, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc,
+		REFIID riid, void** pipelineState)
 	{
-		void* const returnAddress = _ReturnAddress();
-		const auto always = desc && FromXeFG(returnAddress) ?
-			NetworkPort::Replacement(desc->CS.pShaderBytecode, desc->CS.BytecodeLength) : std::span<const uint8_t>{};
+		const auto always = NetworkPort::Replacement(desc->CS.pShaderBytecode, desc->CS.BytecodeLength);
 
 		if (!always.empty())
 		{
@@ -237,12 +258,12 @@ namespace
 			HRESULT hr = originalCreateComputePipelineState(self, &replaced, riid, pipelineState);
 
 			if (SUCCEEDED(hr))
-				return Created(hr, desc, riid, pipelineState, returnAddress);
+				return Created(hr, desc, riid, pipelineState);
 
 			Log::Warn("Flow upsample: pipeline creation failed ({:X}), using XeFG's shader", (uint32_t)hr);
 			NetworkPort::ReplacementFailed();
 		}
-		else if (auto r = desc ? Find(desc->CS.pShaderBytecode, desc->CS.BytecodeLength, returnAddress) : nullptr)
+		else if (auto r = Find(desc->CS.pShaderBytecode, desc->CS.BytecodeLength))
 		{
 			auto replaced = *desc;
 			replaced.CS = { r->shader, r->size };
@@ -253,7 +274,7 @@ namespace
 			{
 				Log::Info("Wave matrices ({}): replaced XeFG shader {} ({} so far)", Name(r->path),
 					(const void*)desc->CS.pShaderBytecode, ++replacedPipelines);
-				return Created(hr, desc, riid, pipelineState, returnAddress);
+				return Created(hr, desc, riid, pipelineState);
 			}
 
 			// The root signature is XeFG's or a superset of it, its own shader still fits
@@ -261,8 +282,16 @@ namespace
 				(uint32_t)hr);
 		}
 
-		return Created(originalCreateComputePipelineState(self, desc, riid, pipelineState), desc, riid, pipelineState,
-			returnAddress);
+		return Created(originalCreateComputePipelineState(self, desc, riid, pipelineState), desc, riid, pipelineState);
+	}
+
+	HRESULT STDMETHODCALLTYPE CreateComputePipelineState(ID3D12Device* self,
+		const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID riid, void** pipelineState)
+	{
+		if (desc && FromXeFG(_ReturnAddress()))
+			return CreateXeFGPipeline(self, desc, riid, pipelineState);
+
+		return originalCreateComputePipelineState(self, desc, riid, pipelineState);
 	}
 
 	// AMD's driver extension factory of device, null on any other GPU or driver
@@ -614,6 +643,7 @@ WaveMatrix::Support WaveMatrix::Prepare(ID3D12Device* device)
 			// Without wave matrices too: the network port learns XeFG's pipelines here and the flow upsample is replaced
 			// ponytail: patches the shared vtable of the game's device class for good, everyone else passes through
 			auto vtable = *reinterpret_cast<void***>(device);
+			PinThisModule();
 			Patch(vtable, SlotCreateRootSignature, reinterpret_cast<void*>(&CreateRootSignature),
 				originalCreateRootSignature);
 			Patch(vtable, SlotCreateComputePipelineState, reinterpret_cast<void*>(&CreateComputePipelineState),

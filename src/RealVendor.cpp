@@ -1,6 +1,7 @@
 #include "RealVendor.h"
 #include "D3D12OnVk.h"
 #include "Log.h"
+#include "Util.h"
 #include "WaveMatrix.h"
 #include "XeFG.h"
 
@@ -54,27 +55,37 @@ namespace
 
 	// libxess_fg asks on the thread that creates its context, as observed. The game's and OptiScaler's calls, on that
 	// thread or others, and XeFG contexts on other devices pass through
-	bool ForXeFG(void* returnAddress)
+	__declspec(noinline) bool ForXeFG(void* returnAddress)
 	{
 		if (scopeDepth == 0)
 			return false;
 
-		HMODULE caller = nullptr;
-		return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-			static_cast<LPCWSTR>(returnAddress), &caller) && caller == GetModuleHandleW(XeFG::Library().path.c_str());
+		return CalledFrom(GetModuleHandleW(XeFG::Library().path.c_str()), returnAddress);
 	}
 
-	template <class Desc, class Adapter, size_t SlotIndex>
-	HRESULT STDMETHODCALLTYPE Describe(Adapter* self, Desc* desc)
+	template <class Desc, class Adapter>
+	__declspec(noinline) HRESULT DescribeForXeFG(HRESULT(STDMETHODCALLTYPE* original)(Adapter*, Desc*), Adapter* self,
+		Desc* desc)
 	{
-		void* const returnAddress = _ReturnAddress();
-		auto original = reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(Adapter*, Desc*)>(OriginalOf(self, SlotIndex));
 		HRESULT hr = original(self, desc);
 
-		if (SUCCEEDED(hr) && desc && ForXeFG(returnAddress))
+		if (SUCCEEDED(hr))
 			desc->VendorId = AmdVendorId;
 
 		return hr;
+	}
+
+	// Only tail calls the original for everyone else's calls, so hooks behind it see their caller's return address and
+	// no frame of the dll's
+	template <class Desc, class Adapter, size_t SlotIndex>
+	HRESULT STDMETHODCALLTYPE Describe(Adapter* self, Desc* desc)
+	{
+		auto original = reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(Adapter*, Desc*)>(OriginalOf(self, SlotIndex));
+
+		if (desc && ForXeFG(_ReturnAddress()))
+			return DescribeForXeFG(original, self, desc);
+
+		return original(self, desc);
 	}
 
 	// Hooks the method behind interface pointer object, once per vtable
@@ -93,6 +104,7 @@ namespace
 		if (vtable[SlotIndex] == hook)
 			return;
 
+		PinThisModule();
 		originals[originalCount] = { vtable, SlotIndex, vtable[SlotIndex] };
 		originalCount++;
 
