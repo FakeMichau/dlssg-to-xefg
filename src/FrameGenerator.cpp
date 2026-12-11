@@ -62,11 +62,18 @@ static ComPtr<ID3D12Resource> CreateTexture(ID3D12Device* device, D3D12_RESOURCE
 	ComPtr<ID3D12Resource> texture;
 	D3D12_HEAP_PROPERTIES heap{ D3D12_HEAP_TYPE_DEFAULT };
 
+	// desc tends to come from a texture of the game's, whose alignment and layout describe how that one was placed:
+	// a committed texture can be refused them
+	desc.Alignment = 0;
+	desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+
 	if (HRESULT hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr,
 		IID_PPV_ARGS(&texture));
 		FAILED(hr))
 	{
-		Log::Error("CreateCommittedResource error: {:X}", (uint32_t)hr);
+		Log::Error("CreateCommittedResource error: {:X} ({}x{}, format: {}, flags: {:X}, mips: {}, array: {}, samples: {})",
+			(uint32_t)hr, desc.Width, desc.Height, (uint32_t)desc.Format, (uint32_t)desc.Flags, desc.MipLevels,
+			desc.DepthOrArraySize, desc.SampleDesc.Count);
 		return nullptr;
 	}
 
@@ -91,6 +98,11 @@ static void MakeReadableDepth(D3D12_RESOURCE_DESC& desc)
 	}
 }
 
+// The flags a copy keeps from its source. The rest say how the game made and shares its texture (tight alignment,
+// cross adapter, video...), and can make a committed texture invalid
+constexpr D3D12_RESOURCE_FLAGS CopyFlags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+	D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
 // A texture of desc in XeFGInputState: texture when it is one, else a fresh one
 static bool Ensure(ID3D12Device* device, ComPtr<ID3D12Resource>& texture, const D3D12_RESOURCE_DESC& desc)
 {
@@ -100,7 +112,7 @@ static bool Ensure(ID3D12Device* device, ComPtr<ID3D12Resource>& texture, const 
 
 		// The old one can still be in use by the GPU
 		if (current.Width != desc.Width || current.Height != desc.Height || current.Format != desc.Format ||
-			current.Flags != desc.Flags)
+			(current.Flags & CopyFlags) != desc.Flags)
 		{
 			DeferredDestroy::Add(std::make_shared<ComPtr<ID3D12Resource>>(std::move(texture)));
 		}
@@ -140,7 +152,7 @@ static bool Capture(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList, ID
 	}
 
 	auto desc = source->GetDesc();
-	desc.Flags &= ~D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+	desc.Flags &= CopyFlags;
 
 	if (isDepth)
 		MakeReadableDepth(desc);
