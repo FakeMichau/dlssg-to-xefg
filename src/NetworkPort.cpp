@@ -8,6 +8,8 @@
 #include "shaders/PortCoopRdna3.h"
 #include "shaders/PortConvAgs.h"
 #include "shaders/PortConvLinAlg.h"
+#include "shaders/PortConvLinAlgK32.h"
+#include "shaders/PortConvLinAlgK32Rtx50.h"
 #include "shaders/PortConvRdna3.h"
 #include "shaders/PortDot.h"
 #include "shaders/PortDotDxil.h"
@@ -17,8 +19,15 @@
 #include "shaders/PortRefineRdna3.h"
 #include "shaders/PortUNetAgs.h"
 #include "shaders/PortUNetLinAlg.h"
+#include "shaders/PortUNetLinAlgK32.h"
+#include "shaders/PortUNetLinAlgK32Rtx50.h"
 #include "shaders/PortUNetRdna3.h"
 #ifdef WMMA_EMULATION
+#include "shaders/PortConvLinAlgK32Emu.h"
+#include "shaders/PortConvLinAlgK32EmuRtx50.h"
+#include "shaders/PortUNetLinAlgK32EmuRtx50.h"
+#include "shaders/PortLinAlgK32Emu.h"
+#include "shaders/PortUNetLinAlgK32Emu.h"
 #include "shaders/PortCoopRdna3Emu.h"
 #include "shaders/PortConvRdna3Emu.h"
 #include "shaders/PortRefineRdna3Emu.h"
@@ -326,6 +335,7 @@ namespace
 		ComPtr<ID3D12Resource> weights[UNetLayers], params[UNetLayers];
 		Tensor tensors[UNetLayers], ups[UNetLayers];
 		bool repacked = false, logged = false;
+		bool k32 = false; // the 3x3 convs' weights are repacked for 16x32x8 matrices (K32)
 	};
 
 	// The 3x3 convs (PortConv*.h)
@@ -622,6 +632,13 @@ namespace
 		return (port.dxilDots ? PortDotDxilConvs : PortDotConvs)[port.dotTable][int(kind)][sizeClass];
 	}
 
+	// Whether path's kernels are LinAlg's for 16x32x8 matrices, which take the 3x3 convs' weights in 16x32 tiles
+	// (shaders/PortLinAlg.hlsli)
+	bool K32(Path path)
+	{
+		return path == Path::LinAlg && WaveMatrix::LinAlg() != WaveMatrix::LinAlgShape::M16K16N16;
+	}
+
 	// As build.py compiles them
 	ConvConfig Config(Path path, ConvKind kind, int sizeClass)
 	{
@@ -634,6 +651,19 @@ namespace
 		{
 			const auto& conv = DotConv(kind, sizeClass);
 			return { 0, 0, conv.WAVES, conv.KSPLIT, conv.OC, conv.PX, conv.LANES };
+		}
+
+		if (K32(path))
+		{
+			// [tuning][In224, Stride2In112, In64, Stride2In32][size class], build.py's k32_convs
+			constexpr ConvConfig k32[2][4][3] = { {
+				{ { 2, 2, 6, 3 }, { 1, 2, 8, 1 }, { 4, 2, 2, 1 } }, { { 2, 2, 6, 3 }, { 1, 2, 4, 1 }, { 4, 2, 2, 1 } },
+				{ { 4, 2, 2, 1 }, { 2, 2, 4, 1 }, { 2, 4, 1, 1 } }, { { 2, 2, 1, 1 }, { 2, 2, 1, 1 }, { 2, 2, 1, 1 } }
+				}, {
+				{ { 2, 2, 3, 3 }, { 2, 2, 6, 3 }, { 2, 2, 3, 3 } }, { { 2, 2, 3, 3 }, { 1, 2, 6, 3 }, { 2, 2, 3, 3 } },
+				{ { 2, 1, 8, 1 }, { 2, 2, 1, 1 }, { 4, 2, 1, 1 } }, { { 1, 2, 4, 1 }, { 1, 2, 1, 1 }, { 2, 4, 1, 1 } }
+				} };
+			return k32[int(WaveMatrix::Tuning())][int(kind)][sizeClass];
 		}
 
 		const bool linAlg = path == Path::LinAlg;
@@ -658,16 +688,38 @@ namespace
 			PORT_CONV(PortConvAgs, In64), PORT_CONV(PortConvAgs, Stride2In32) };
 		static constexpr Blob linAlg[4][3] = { PORT_CONV(PortConvLinAlg, In224), PORT_CONV(PortConvLinAlg, Stride2In112),
 			PORT_CONV(PortConvLinAlg, In64), PORT_CONV(PortConvLinAlg, Stride2In32) };
+		static constexpr Blob linAlgK32[2][4][3] = { { PORT_CONV(PortConvLinAlgK32, In224),
+			PORT_CONV(PortConvLinAlgK32, Stride2In112), PORT_CONV(PortConvLinAlgK32, In64),
+			PORT_CONV(PortConvLinAlgK32, Stride2In32) }, { PORT_CONV(PortConvLinAlgK32Rtx50, In224),
+			PORT_CONV(PortConvLinAlgK32Rtx50, Stride2In112), PORT_CONV(PortConvLinAlgK32Rtx50, In64),
+			PORT_CONV(PortConvLinAlgK32Rtx50, Stride2In32) } };
 		static constexpr Blob rdna3[4][3] = { PORT_CONV(PortConvRdna3, In224), PORT_CONV(PortConvRdna3, Stride2In112),
 			PORT_CONV(PortConvRdna3, In64), PORT_CONV(PortConvRdna3, Stride2In32) };
 #ifdef WMMA_EMULATION
 		static constexpr Blob rdna3Emu[4][3] = { PORT_CONV(PortConvRdna3Emu, In224),
 			PORT_CONV(PortConvRdna3Emu, Stride2In112), PORT_CONV(PortConvRdna3Emu, In64),
 			PORT_CONV(PortConvRdna3Emu, Stride2In32) };
+		static constexpr Blob linAlgK32Emu[2][4][3] = { { PORT_CONV(PortConvLinAlgK32Emu, In224),
+			PORT_CONV(PortConvLinAlgK32Emu, Stride2In112), PORT_CONV(PortConvLinAlgK32Emu, In64),
+			PORT_CONV(PortConvLinAlgK32Emu, Stride2In32) }, { PORT_CONV(PortConvLinAlgK32EmuRtx50, In224),
+			PORT_CONV(PortConvLinAlgK32EmuRtx50, Stride2In112), PORT_CONV(PortConvLinAlgK32EmuRtx50, In64),
+			PORT_CONV(PortConvLinAlgK32EmuRtx50, Stride2In32) } };
 #endif
 #undef PORT_CONV
 		if (path == Path::LinAlg)
-			return linAlg[int(kind)][sizeClass];
+		{
+			switch (WaveMatrix::LinAlg())
+			{
+			case WaveMatrix::LinAlgShape::M16K32N8:
+				return linAlgK32[int(WaveMatrix::Tuning())][int(kind)][sizeClass];
+#ifdef WMMA_EMULATION
+			case WaveMatrix::LinAlgShape::M16K32N8Emulated:
+				return linAlgK32Emu[int(WaveMatrix::Tuning())][int(kind)][sizeClass];
+#endif
+			default:
+				return linAlg[int(kind)][sizeClass];
+			}
+		}
 		if (path == Path::CooperativeMatrix)
 			return { CoopConv(kind, sizeClass).blob, CoopConv(kind, sizeClass).size };
 		if (path == Path::DotProduct)
@@ -682,6 +734,22 @@ namespace
 #endif
 		default:
 			return ags[int(kind)][sizeClass];
+		}
+	}
+
+	// LinAlg's refinement input kernel for the matrices found
+	Blob LinAlgRefineIn()
+	{
+		switch (WaveMatrix::LinAlg())
+		{
+		case WaveMatrix::LinAlgShape::M16K32N8:
+			return B(PortRefineInLinAlgK32);
+#ifdef WMMA_EMULATION
+		case WaveMatrix::LinAlgShape::M16K32N8Emulated:
+			return B(PortRefineInLinAlgK32Emu);
+#endif
+		default:
+			return B(PortRefineInLinAlg);
 		}
 	}
 
@@ -705,7 +773,21 @@ namespace
 	const PortUNetVariant (*UNetVariants(Path path))[12]
 	{
 		if (path == Path::LinAlg)
-			return PortUNetLinAlgLayers;
+		{
+			switch (WaveMatrix::LinAlg())
+			{
+			case WaveMatrix::LinAlgShape::M16K32N8:
+				return WaveMatrix::Tuning() == WaveMatrix::LinAlgTuning::Rtx50 ? PortUNetLinAlgK32Rtx50Layers :
+					PortUNetLinAlgK32Layers;
+#ifdef WMMA_EMULATION
+			case WaveMatrix::LinAlgShape::M16K32N8Emulated:
+				return WaveMatrix::Tuning() == WaveMatrix::LinAlgTuning::Rtx50 ? PortUNetLinAlgK32EmuRtx50Layers :
+					PortUNetLinAlgK32EmuLayers;
+#endif
+			default:
+				return PortUNetLinAlgLayers;
+			}
+		}
 		if (path == Path::CooperativeMatrix)
 		{
 			switch (port.matrixLayout)
@@ -915,17 +997,29 @@ namespace
 		dispatch(list, (count + 63) / 64, 1, 1);
 	}
 
+	// A layer's buffers; the ones it had (another weight layout's) may still be in flight
 	bool CreateLayer(Part& part, uint32_t i, uint64_t weightBytes, uint64_t paramBytes)
 	{
+		if (part.weights[i])
+			port.retired.push_back(std::move(part.weights[i]));
+		if (part.params[i])
+			port.retired.push_back(std::move(part.params[i]));
 		part.weights[i] = CreateBuffer(weightBytes);
 		part.params[i] = CreateBuffer(paramBytes);
 		return part.weights[i] && part.params[i];
 	}
 
+	// Whether part's weights are repacked for path's kernels: the LinAlg 16x32x8 ones take other tiles than the rest
+	bool Repacked(const Part& part, Path path)
+	{
+		return part.repacked && part.k32 == K32(path);
+	}
+
 	// The repacked buffers are read-only from here on: after each ExecuteCommandLists they decay to common and get
 	// promoted on reads
-	void ToRead(ID3D12GraphicsCommandList* list, Part& part)
+	void ToRead(ID3D12GraphicsCommandList* list, Part& part, bool k32)
 	{
+		part.k32 = k32;
 		std::vector<D3D12_RESOURCE_BARRIER> barriers;
 		for (uint32_t i = 0; i < UNetLayers; i++)
 			for (ID3D12Resource* r : { part.weights[i].Get(), part.params[i].Get() })
@@ -972,7 +1066,7 @@ namespace
 	}
 
 	// XeFG's weights of the coarse net -> the port's layouts, on the GPU, once, in the game's list ahead of the chain
-	bool RepackCoarse(ID3D12GraphicsCommandList* list, const std::vector<Capture>& c)
+	bool RepackCoarse(ID3D12GraphicsCommandList* list, const std::vector<Capture>& c, bool k32)
 	{
 		auto& part = port.coarse;
 		for (uint32_t i = 0; i < Layers; i++)
@@ -985,7 +1079,9 @@ namespace
 				return false;
 
 			const uint32_t cout = i == 0 ? 128 : i == 8 ? 20 : 224, chunks = i == 1 ? 7 : 14;
-			const uint64_t weightBytes = i == 0 ? 128 * 9 * 4 : i == 8 ? 20 * 56 * 4 : uint64_t(cout) * 9 * chunks * 16;
+			// The 3x3 convs' tiles: 9 taps of 16 bytes per chunk and output channel, or (k32) 6 steps of 32
+			const uint64_t weightBytes = i == 0 ? 128 * 9 * 4 : i == 8 ? 20 * 56 * 4 :
+				uint64_t(cout) * chunks * (k32 ? 6 * 32 : 9 * 16);
 			if (!CreateLayer(part, i, weightBytes, i == 8 ? 20 * 4 : cout * 8))
 				return false;
 
@@ -995,14 +1091,15 @@ namespace
 			else if (i == 8)
 				Repack(list, K(PortRepackHead), part.weights[i].Get(), dwords, cout, 0, 0, w);
 			else
-				Repack(list, K(PortRepackConv), part.weights[i].Get(), dwords, cout, chunks, 8, w);
+				Repack(list, k32 ? K(PortRepackConvK32) : K(PortRepackConv), part.weights[i].Get(), dwords, cout, chunks,
+					8, w);
 
 			if (i == 8)
 				Repack(list, K(PortRepackHeadBias), part.params[i].Get(), 20, 20, 0, 0, bias);
 			else
 				Repack(list, K(PortRepackParams), part.params[i].Get(), cout, cout, 0, 0, bias, neg);
 		}
-		ToRead(list, part);
+		ToRead(list, part, k32);
 		return true;
 	}
 
@@ -1029,8 +1126,10 @@ namespace
 		const int sizeClass = CoarseSizeClass(w1);
 		const Blob convDown = ConvBlob(r.path, ConvKind::Stride2In112, sizeClass);
 		const Blob conv = ConvBlob(r.path, ConvKind::In224, sizeClass);
-		if (!Ready(device.Get(), { B(PortCoarseIn), B(PortCoarseHead), B(PortRepack6468), B(PortRepackConv),
-			B(PortRepackParams), B(PortRepackHead), B(PortRepackHeadBias), convDown, conv }))
+		const bool k32 = K32(r.path);
+		if (!Ready(device.Get(), { B(PortCoarseIn), B(PortCoarseHead), B(PortRepack6468),
+			k32 ? B(PortRepackConvK32) : B(PortRepackConv), B(PortRepackParams), B(PortRepackHead),
+			B(PortRepackHeadBias), convDown, conv }))
 			return Result::NotReady;
 
 		auto& part = port.coarse;
@@ -1042,7 +1141,7 @@ namespace
 				return Result::Failed;
 
 		auto list = r.list;
-		if (!part.repacked && !RepackCoarse(list, c))
+		if (!Repacked(part, r.path) && !RepackCoarse(list, c, k32))
 			return Result::Failed;
 
 		if (!part.logged)
@@ -1089,7 +1188,7 @@ namespace
 	}
 
 	// XeFG's weights of the refinement net's layers 0..7 -> the port's layouts (5860 reads XeFG's own)
-	bool RepackRefine(ID3D12GraphicsCommandList* list, const std::vector<Capture>& c)
+	bool RepackRefine(ID3D12GraphicsCommandList* list, const std::vector<Capture>& c, bool k32)
 	{
 		auto& part = port.refine;
 		for (uint32_t i = 0; i < 8; i++)
@@ -1099,17 +1198,19 @@ namespace
 				return false;
 
 			const uint32_t cout = i == 0 ? 32 : 64, chunks = i == 1 ? 2 : 4;
-			const uint64_t weightBytes = i == 0 ? cout * 10 * 8 : uint64_t(cout) * 9 * chunks * 16;
-			if (!CreateLayer(part, i, weightBytes, cout * 8))
+			const uint64_t weightBytes = i == 0 ? cout * 10 * 8 : uint64_t(cout) * chunks * (k32 ? 6 * 32 : 9 * 16);
+			// The 16x32x8 input kernel's last A row reads 16 bytes past 16432's weights
+			if (!CreateLayer(part, i, weightBytes + (i == 0 ? 16 : 0), cout * 8))
 				return false;
 
 			if (i == 0)
 				Repack(list, K(PortRepack16432), part.weights[i].Get(), uint32_t(weightBytes / 4), cout, 0, 0, w);
 			else
-				Repack(list, K(PortRepackConv), part.weights[i].Get(), uint32_t(weightBytes / 4), cout, chunks, 16, w);
+				Repack(list, k32 ? K(PortRepackConvK32) : K(PortRepackConv), part.weights[i].Get(),
+					uint32_t(weightBytes / 4), cout, chunks, 16, w);
 			Repack(list, K(PortRepackParams), part.params[i].Get(), cout, cout, 0, 0, bias, neg);
 		}
-		ToRead(list, part);
+		ToRead(list, part, k32);
 		return true;
 	}
 
@@ -1136,12 +1237,13 @@ namespace
 				return Result::Failed;
 
 		const int sizeClass = RefineSizeClass(w1);
-		const Blob in = r.path == Path::LinAlg ? B(PortRefineInLinAlg) : r.path == Path::CooperativeMatrix ? CoopRefineIn()
+		const bool k32 = K32(r.path);
+		const Blob in = r.path == Path::LinAlg ? LinAlgRefineIn() : r.path == Path::CooperativeMatrix ? CoopRefineIn()
 			: r.path == Path::DotProduct ? B(PortRefineInDot) : RefineInBlob();
 		const Blob convDown = ConvBlob(r.path, ConvKind::Stride2In32, sizeClass);
 		const Blob conv = ConvBlob(r.path, ConvKind::In64, sizeClass);
-		if (!Ready(device.Get(), { B(PortRefineHead), B(PortRepack16432), B(PortRepackConv), B(PortRepackParams), in,
-			convDown, conv }))
+		if (!Ready(device.Get(), { B(PortRefineHead), B(PortRepack16432), k32 ? B(PortRepackConvK32) : B(PortRepackConv),
+			B(PortRepackParams), in, convDown, conv }))
 			return Result::NotReady;
 
 		auto& part = port.refine;
@@ -1153,7 +1255,7 @@ namespace
 				return Result::Failed;
 
 		auto list = r.list;
-		if (!part.repacked && !RepackRefine(list, c))
+		if (!Repacked(part, r.path) && !RepackRefine(list, c, k32))
 			return Result::Failed;
 
 		if (!part.logged)
@@ -1228,7 +1330,7 @@ namespace
 	};
 
 	// XeFG's U-Net weights -> the port's tiles, its scales and biases -> one buffer per layer (scale, then bias)
-	bool RepackUNet(ID3D12GraphicsCommandList* list, const std::vector<Capture>& c)
+	bool RepackUNet(ID3D12GraphicsCommandList* list, const std::vector<Capture>& c, bool k32)
 	{
 		auto& part = port.unet;
 		for (uint32_t i = 0; i < UNetLayers; i++)
@@ -1238,14 +1340,15 @@ namespace
 				return false;
 
 			const auto& d = UNetDefs[i];
-			const uint32_t dwords = d.cout * 9 * d.cin / 4;
+			const uint32_t dwords = d.cout * d.cin * (k32 ? 6 * 2 : 9) / 4;
 			if (!CreateLayer(part, i, uint64_t(dwords) * 4, d.cout * 8))
 				return false;
 
-			Repack(list, K(PortRepackUNet), part.weights[i].Get(), dwords, d.cout, d.cin, 0, w);
+			Repack(list, k32 ? K(PortRepackUNetK32) : K(PortRepackUNet), part.weights[i].Get(), dwords, d.cout, d.cin, 0,
+				w);
 			Repack(list, K(PortRepackUNetParams), part.params[i].Get(), 2 * d.cout, d.cout, 0, 0, scale, bias);
 		}
-		ToRead(list, part);
+		ToRead(list, part, k32);
 		return true;
 	}
 
@@ -1299,7 +1402,9 @@ namespace
 		const bool vulkan = r.path == Path::CooperativeMatrix || (dot && !port.dxilDots);
 		const Blob upKernel = vulkan ? B(PortUNetUpCoop) : B(PortUNetUp);
 		const Blob upTexKernel = vulkan ? B(PortUNetUpTexCoop) : B(PortUNetUpTex);
-		std::vector<Blob> wanted = { B(PortRepackUNet), B(PortRepackUNetParams), upKernel, upTexKernel };
+		const bool k32 = K32(r.path);
+		std::vector<Blob> wanted = { k32 ? B(PortRepackUNetK32) : B(PortRepackUNet), B(PortRepackUNetParams), upKernel,
+			upTexKernel };
 		for (uint32_t i = 0; i < UNetLayers; i++)
 			wanted.push_back(blobOf(i));
 		if (!Ready(device.Get(), wanted))
@@ -1315,7 +1420,7 @@ namespace
 		}
 
 		auto list = r.list;
-		if (!part.repacked && !RepackUNet(list, c))
+		if (!Repacked(part, r.path) && !RepackUNet(list, c, k32))
 			return Result::Failed;
 
 		if (!part.logged)

@@ -6,9 +6,11 @@
 #include "XeFG.h"
 #include "shaders/XeFGConvLinAlg.h"
 #include "shaders/WaveMatrixSelfTest.h"
+#include "shaders/WaveMatrixSelfTestLinAlg.h"
 #include "shaders/XeFGConvRdna3.h"
 #include "shaders/XeFGConvWmma.h"
 #ifdef WMMA_EMULATION
+#include "shaders/WaveMatrixSelfTestLinAlgK32Emu.h"
 #include "shaders/XeFGConvRdna3Emu.h"
 #endif
 
@@ -101,6 +103,8 @@ namespace
 
 	using Path = WaveMatrix::Path;
 	using AmdLayout = WaveMatrix::AmdLayout;
+	using LinAlgShape = WaveMatrix::LinAlgShape;
+	using LinAlgTuning = WaveMatrix::LinAlgTuning;
 
 	// XeFG 1.3.4's 3x3 conv shaders with 224 channels (12068 bytes) and 64 channels (20832 bytes), by size and DXIL
 	// container digest
@@ -152,7 +156,11 @@ namespace
 			LinAlg64MaxPixels },
 	};
 
+	struct Blob { const uint8_t* data; size_t size; };
+
 	std::atomic<AmdLayout> amdLayout = AmdLayout::None;
+	std::atomic<LinAlgShape> linAlgShape = LinAlgShape::None;
+	std::atomic<WaveMatrix::LinAlgTuning> linAlgTuning = WaveMatrix::LinAlgTuning::Rtx30;
 	std::atomic<uint32_t> dotWaveSize = 32;
 
 	constexpr size_t SlotCreateComputePipelineState = 11;
@@ -198,11 +206,13 @@ namespace
 		return true;
 	}
 
-	// Ours when it is one of the replaced shaders' root signature or pipeline. Only libxess_fg's are replaced
+	// Ours when it is one of the replaced shaders' root signature or pipeline. Only libxess_fg's are replaced. The
+	// LinAlg ones are written for 16x16x16 matrices
 	const Replacement* Find(const void* blob, size_t size)
 	{
 		const Path path = usedPath;
-		if (path == Path::None || !blob || size < 20 || memcmp(blob, "DXBC", 4) != 0)
+		if (path == Path::None || !blob || size < 20 || memcmp(blob, "DXBC", 4) != 0 ||
+			(path == Path::LinAlg && linAlgShape != LinAlgShape::M16K16N16))
 			return nullptr;
 
 		for (const auto& r : Replacements)
@@ -320,35 +330,12 @@ namespace
 			layout == AmdLayout::Rdna3Emulated ? "RDNA3, emulated with wave reads" : "none";
 	}
 
-	// Elements of 256 that one int8 16x16x16 multiply-accumulate of fixed pseudo-random signed data gives right on
-	// device, run with the register layout the kernels assume (shaders/WaveMatrixSelfTest.hlsl), -1 if the test
-	// couldn't run. Uses its own compute queue and small buffers, all released afterwards. forceFail checks against
-	// a wrong reference
-	int AmdLayoutMatches(ID3D12Device* device, const uint8_t* blob, size_t blobSize, bool forceFail)
+	// The first count int32 a self-test shader (blob, with its root signature: an SRV and a UAV, both root views)
+	// writes from the 1536 bytes of input that equal expected, -1 if the test couldn't run. Uses its own compute queue
+	// and small buffers, all released afterwards
+	int SelfTestMatches(ID3D12Device* device, const uint8_t* blob, size_t blobSize, const void* inputBytes,
+		const int32_t* expected, int count, const char* what)
 	{
-		int8_t a[256], b[256];
-		int32_t c[256], expected[256];
-		uint32_t state = 0x12345678;
-		auto next = [&state] { return state = state * 1664525u + 1013904223u; };
-
-		for (int i = 0; i < 256; i++)
-		{
-			a[i] = static_cast<int8_t>(next() >> 24);
-			b[i] = static_cast<int8_t>(next() >> 24);
-			c[i] = static_cast<int32_t>((next() >> 16) % 10001) - 5000;
-		}
-
-		for (int i = 0; i < 16; i++)
-		{
-			for (int j = 0; j < 16; j++)
-			{
-				int32_t sum = c[i * 16 + j] + (forceFail ? 1 : 0);
-				for (int k = 0; k < 16; k++)
-					sum += a[i * 16 + k] * b[j * 16 + k];
-				expected[i * 16 + j] = sum;
-			}
-		}
-
 		const auto buffer = [device](UINT64 size, D3D12_HEAP_TYPE heap, D3D12_RESOURCE_FLAGS flags,
 			D3D12_RESOURCE_STATES state, ComPtr<ID3D12Resource>& resource)
 			{
@@ -409,9 +396,7 @@ namespace
 
 			if (SUCCEEDED(hr))
 			{
-				memcpy(mapped, a, 256);
-				memcpy(static_cast<uint8_t*>(mapped) + 256, b, 256);
-				memcpy(static_cast<uint8_t*>(mapped) + 512, c, 1024);
+				memcpy(mapped, inputBytes, 1536);
 				input->Unmap(0, nullptr);
 
 				D3D12_RESOURCE_BARRIER barrier{ D3D12_RESOURCE_BARRIER_TYPE_TRANSITION };
@@ -446,7 +431,7 @@ namespace
 				{
 					const auto* result = static_cast<const int32_t*>(mapped);
 					matches = 0;
-					for (int i = 0; i < 256; i++)
+					for (int i = 0; i < count; i++)
 						matches += result[i] == expected[i];
 					readback->Unmap(0, nullptr);
 				}
@@ -454,8 +439,8 @@ namespace
 		}
 
 		if (matches < 0)
-			Log::Warn("Wave matrices: AMD intrinsics self-test couldn't run ({:X}{}{})", (uint32_t)hr,
-				*stage ? " at " : "", stage);
+			Log::Warn("Wave matrices: {} self-test couldn't run ({:X}{}{})", what, (uint32_t)hr, *stage ? " at " : "",
+				stage);
 
 		// The GPU may still be using them when it didn't finish: leaked on purpose
 		if (!finished && SUCCEEDED(hr))
@@ -467,6 +452,78 @@ namespace
 			CloseHandle(event);
 
 		return matches;
+	}
+
+	// Elements of 256 that one int8 16x16x16 multiply-accumulate of fixed pseudo-random signed data gives right on
+	// device, run with the register layout the kernels assume (shaders/WaveMatrixSelfTest.hlsl), -1 if the test
+	// couldn't run. forceFail checks against a wrong reference
+	int AmdLayoutMatches(ID3D12Device* device, const uint8_t* blob, size_t blobSize, bool forceFail)
+	{
+		struct { int8_t a[256], b[256]; int32_t c[256]; } in;
+		int32_t expected[256];
+		uint32_t state = 0x12345678;
+		auto next = [&state] { return state = state * 1664525u + 1013904223u; };
+
+		for (int i = 0; i < 256; i++)
+		{
+			in.a[i] = static_cast<int8_t>(next() >> 24);
+			in.b[i] = static_cast<int8_t>(next() >> 24);
+			in.c[i] = static_cast<int32_t>((next() >> 16) % 10001) - 5000;
+		}
+
+		for (int i = 0; i < 16; i++)
+		{
+			for (int j = 0; j < 16; j++)
+			{
+				int32_t sum = in.c[i * 16 + j] + (forceFail ? 1 : 0);
+				for (int k = 0; k < 16; k++)
+					sum += in.a[i * 16 + k] * in.b[j * 16 + k];
+				expected[i * 16 + j] = sum;
+			}
+		}
+
+		return SelfTestMatches(device, blob, blobSize, &in, expected, 256, "AMD intrinsics");
+	}
+
+	const char* ShapeName(LinAlgShape shape)
+	{
+		return shape == LinAlgShape::M16K16N16 ? "16x16x16" : shape == LinAlgShape::M16K32N8 ? "16x32x8" :
+			shape == LinAlgShape::M16K32N8Emulated ? "16x32x8 made of 16x16x16" : "none";
+	}
+
+	// Accumulator elements that one multiply of LinAlg matrices of shape gives right on device, loaded and stored as
+	// the kernels do it (shaders/WaveMatrixSelfTestLinAlg.hlsl), of total; -1 if the test couldn't run
+	int LinAlgMatches(ID3D12Device* device, LinAlgShape shape, int& total, bool forceFail)
+	{
+		const bool k16 = shape == LinAlgShape::M16K16N16;
+		const int k = k16 ? 16 : 32, columns = k16 ? 16 : 8;
+		int8_t in[1536];
+		int32_t expected[256];
+		uint32_t state = 0x9E3779B9;
+
+		for (auto& byte : in)
+			byte = static_cast<int8_t>((state = state * 1664525u + 1013904223u) >> 24);
+
+		// A's row r: k bytes from r * k; B's column j: k bytes from 512 + j * 16; stored at column * 16 + row
+		for (int j = 0; j < columns; j++)
+		{
+			for (int r = 0; r < 16; r++)
+			{
+				int32_t sum = forceFail ? 1 : 0;
+				for (int i = 0; i < k; i++)
+					sum += in[r * k + i] * in[512 + j * 16 + i];
+				expected[j * 16 + r] = sum;
+			}
+		}
+
+		total = columns * 16;
+		Blob blob = k16 ? Blob{ LinAlgSelfTest, sizeof(LinAlgSelfTest) } :
+			Blob{ LinAlgSelfTestK32, sizeof(LinAlgSelfTestK32) };
+#ifdef WMMA_EMULATION
+		if (shape == LinAlgShape::M16K32N8Emulated)
+			blob = { LinAlgSelfTestK32Emu, sizeof(LinAlgSelfTestK32Emu) };
+#endif
+		return SelfTestMatches(device, blob.data, blob.size, in, expected, total, "LinAlg");
 	}
 
 	// int8 16x16x16 WMMA through AMD's driver extension, enabled on device
@@ -581,9 +638,10 @@ namespace
 		return false;
 	}
 
-	// Shader Model 6.10 with int8 16x16x16 wave32 matrices: the shaders' A, B and accumulator matrices and their
-	// multiply-add. The runtime has to be the 1.621 Agility SDK or newer, older ones fail the queries
-	bool CheckLinAlg(ID3D12Device* device)
+	// Shader Model 6.10 with int8 wave32 matrices of a shape the kernels have: their A, B and accumulator matrices and
+	// the multiply-add, which have to give the right product on the device. The runtime has to be the 1.621 Agility
+	// SDK or newer, older ones fail the queries
+	LinAlgShape CheckLinAlg(ID3D12Device* device)
 	{
 		D3D12_FEATURE_DATA_SHADER_MODEL shaderModel{ ShaderModel6_10 };
 		if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &shaderModel, sizeof(shaderModel))) ||
@@ -591,7 +649,7 @@ namespace
 		{
 			Log::Info("Wave matrices: no Shader Model 6.10 for LinAlg (highest {:X}, needs the 1.621 Agility SDK)",
 				(uint32_t)shaderModel.HighestShaderModel);
-			return false;
+			return LinAlgShape::None;
 		}
 
 		UINT tier = 0;
@@ -603,27 +661,73 @@ namespace
 		{
 			Log::Info("Wave matrices: no LinAlg (tier {:X}) or no wave32 ({}-{})", tier, options1.WaveLaneCountMin,
 				options1.WaveLaneCountMax);
-			return false;
+			return LinAlgShape::None;
 		}
 
-		LinearAlgebraMatrixOperationSupport multiply{ OperationWaveMatrixMultiply };
-		multiply.waveMultiply = { 32, TypeSInt8, TypeSInt8, TypeSInt32, 16, 16, 16, 0 };
-		bool supported = SUCCEEDED(device->CheckFeatureSupport(FeatureLinearAlgebraMatrixOperationSupport, &multiply,
-			sizeof(multiply))) && (multiply.waveMultiply.supportFlags & MultiplicationSupported);
+		// A (m x k) x B (k x n) -> accumulator (m x n)
+		const auto has = [device](UINT m, UINT k, UINT n)
+			{
+				LinearAlgebraMatrixOperationSupport multiply{ OperationWaveMatrixMultiply };
+				multiply.waveMultiply = { 32, TypeSInt8, TypeSInt8, TypeSInt32, m, k, n, 0 };
+				bool supported = SUCCEEDED(device->CheckFeatureSupport(FeatureLinearAlgebraMatrixOperationSupport,
+					&multiply, sizeof(multiply))) && (multiply.waveMultiply.supportFlags & MultiplicationSupported);
 
-		const UINT matrices[][2] = { { TypeSInt8, UseA }, { TypeSInt8, UseB }, { TypeSInt32, UseAccumulator } };
-		for (const auto& [type, use] : matrices)
+				const UINT matrices[][4] = { { TypeSInt8, UseA, m, k }, { TypeSInt8, UseB, k, n },
+					{ TypeSInt32, UseAccumulator, m, n } };
+				for (const auto& [type, use, rows, columns] : matrices)
+				{
+					LinearAlgebraMatrixOperationSupport construction{ OperationMatrixConstruction };
+					construction.construction = { type, use, ScopeWave, 32, 0, rows, columns, FALSE };
+					supported = supported && SUCCEEDED(device->CheckFeatureSupport(
+						FeatureLinearAlgebraMatrixOperationSupport, &construction, sizeof(construction))) &&
+						construction.construction.supported;
+				}
+
+				return supported;
+			};
+
+		LinAlgShape shape = has(16, 16, 16) ? LinAlgShape::M16K16N16 : has(16, 32, 8) ? LinAlgShape::M16K32N8 :
+			LinAlgShape::None;
+
+		if (shape == LinAlgShape::None)
 		{
-			LinearAlgebraMatrixOperationSupport construction{ OperationMatrixConstruction };
-			construction.construction = { type, use, ScopeWave, 32, 0, 16, 16, FALSE };
-			supported = supported && SUCCEEDED(device->CheckFeatureSupport(FeatureLinearAlgebraMatrixOperationSupport,
-				&construction, sizeof(construction))) && construction.construction.supported;
+			Log::Info("Wave matrices: LinAlg has no int8 16x16x16 or 16x32x8 wave32 matrices");
+			return shape;
 		}
 
-		if (!supported)
-			Log::Info("Wave matrices: LinAlg has no int8 16x16x16 wave32 matrices");
+		char setting[16]{};
+		if (GetEnvironmentVariableA("DLSSG_TO_XEFG_LINALG_SHAPE", setting, sizeof(setting)))
+		{
+#ifdef WMMA_EMULATION
+			if (strcmp(setting, "k32emu") == 0 && shape == LinAlgShape::M16K16N16)
+				shape = LinAlgShape::M16K32N8Emulated;
+			else
+#endif
+				Log::Warn("Wave matrices: DLSSG_TO_XEFG_LINALG_SHAPE={} isn't available here", setting);
+		}
 
-		return supported;
+		// The 16x32x8 kernels can only run with their matrices made of 16x16x16 ones where they are developed, so they
+		// stay off without the product checked on the device. The 16x16x16 ones only when the check ran and failed
+		char selfTest[8]{};
+		const bool skip = GetEnvironmentVariableA("DLSSG_TO_XEFG_WMMA_SELFTEST", selfTest, sizeof(selfTest)) &&
+			selfTest[0] == '0';
+		int total = 0;
+		const int matches = skip ? -1 : LinAlgMatches(device, shape, total, strcmp(selfTest, "fail") == 0);
+
+		if (skip)
+			Log::Info("Wave matrices: LinAlg self-test off (DLSSG_TO_XEFG_WMMA_SELFTEST=0), {} matrices trusted",
+				ShapeName(shape));
+		else if (matches == total)
+			Log::Info("Wave matrices: LinAlg {} matrices give the right product", ShapeName(shape));
+		else if (matches >= 0 || shape != LinAlgShape::M16K16N16)
+		{
+			Log::Warn("Wave matrices: LinAlg {} matrices {}, not used", ShapeName(shape), matches < 0 ?
+				"can't be verified on this GPU" : std::format("give another product than the kernels expect ({} of {} "
+					"elements right)", matches, total));
+			return LinAlgShape::None;
+		}
+
+		return shape;
 	}
 
 	// gdi32's D3DKMT functions and their structures for an adapter's PCI ids (d3dkmthk.h)
@@ -748,13 +852,28 @@ WaveMatrix::Support WaveMatrix::Prepare(ID3D12Device* device)
 				return Support{ false, false, dots };
 			}
 
-			const Support found{ EnableAmdIntrinsics(device), CheckLinAlg(device), dots };
+			const bool amdIntrinsics = EnableAmdIntrinsics(device);
+			linAlgShape = CheckLinAlg(device);
+			const Support found{ amdIntrinsics, linAlgShape != LinAlgShape::None, dots };
+
+			if (linAlgShape == LinAlgShape::M16K32N8 || linAlgShape == LinAlgShape::M16K32N8Emulated)
+			{
+				const uint32_t ids = KernelPciIds(device->GetAdapterLuid());
+				bool rtx50 = ids >> 16 == 0x10DE && (ids & 0xFF80) == 0x2B80;
+				char tuning[8]{};
+				if (GetEnvironmentVariableA("DLSSG_TO_XEFG_LINALG_TUNING", tuning, sizeof(tuning)))
+					rtx50 = strcmp(tuning, "rtx50") == 0;
+				linAlgTuning = rtx50 ? LinAlgTuning::Rtx50 : LinAlgTuning::Rtx30;
+				Log::Info("Wave matrices: LinAlg 16x32x8 kernels in the tile configurations of the {} (PCI {:04X}:{:04X}"
+					"{})", rtx50 ? "RTX 5090 D" : "RTX 3080 Ti", ids >> 16, ids & 0xFFFF,
+					tuning[0] ? ", DLSSG_TO_XEFG_LINALG_TUNING" : "");
+			}
 
 			if (!found.amdIntrinsics && !found.linAlg)
 				return found;
 
-			Log::Info("Wave matrices: AMD intrinsics {}, LinAlg {}, XeFG's 3x3 224- and 64-channel convolutions can "
-				"run on int8 wave matrices", found.amdIntrinsics, found.linAlg);
+			Log::Info("Wave matrices: AMD intrinsics {}, LinAlg {} ({}), XeFG's convolutions can run on int8 wave "
+				"matrices", found.amdIntrinsics, found.linAlg, ShapeName(linAlgShape));
 			return found;
 		}();
 
@@ -764,6 +883,16 @@ WaveMatrix::Support WaveMatrix::Prepare(ID3D12Device* device)
 WaveMatrix::AmdLayout WaveMatrix::Layout()
 {
 	return amdLayout;
+}
+
+WaveMatrix::LinAlgShape WaveMatrix::LinAlg()
+{
+	return linAlgShape;
+}
+
+WaveMatrix::LinAlgTuning WaveMatrix::Tuning()
+{
+	return linAlgTuning;
 }
 
 uint32_t WaveMatrix::DotWaveSize()

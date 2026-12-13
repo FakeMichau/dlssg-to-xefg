@@ -19,6 +19,8 @@
 //   lanes l and l ^ 16 swap their 8-channel halves (WaveReadLaneAt) and both write the texel, no LDS round trip.
 // C (16 oc x 16 px) += A (weights 16 oc x 16 ic) x B (activations 16 ic x 16 px); accumulator lane l: pixel l % 16,
 // channels (l / 16) * 8 .. + 7.
+// LINALG 2: 16x32x8 matrices as in PortConv.hlsl (K steps of two taps, weight tiles of 512 bytes, two B matrices per
+// 16-pixel tile); the staged rows have one more column for the pixel after a row's third tap.
 
 #ifndef MT
 #define MT 2
@@ -51,7 +53,11 @@
 #define CB (CIN / 16)
 #define NB (COUT / 16)
 #define TAPS 9
+#if LINALG == 2
+#define KSTEPS (6 * CB)
+#else
 #define KSTEPS (TAPS * CB)
+#endif
 #define KPART (KSTEPS / KSPLIT)
 #if KPART % BATCH
 #error BATCH must divide the K steps of a part
@@ -125,11 +131,9 @@ uint OutOffset(uint cb, uint x, uint y) { return ((cb * outHB + y + 1) * WP + x 
 uint InOffset(uint cb, uint bx, uint by) { return ((cb * inHB + by) * inWP + bx) * 16; }
 
 #if LINALG
-#include <dx/linalg.h>
-using namespace dx::linalg;
-typedef Matrix<ComponentType::I8, 16, 16, MatrixUse::A, MatrixScope::Wave> MatA;
-typedef Matrix<ComponentType::I8, 16, 16, MatrixUse::B, MatrixScope::Wave> MatB;
-typedef Matrix<ComponentType::I32, 16, 16, MatrixUse::Accumulator, MatrixScope::Wave> MatC;
+#include "PortLinAlg.hlsli"
+// B matrices of a unit: 16 / XSPLIT pixels each
+#define XT (MT * XSPLIT)
 #elif RDNA3
 #include "AmdRdna3.hlsli"
 #else
@@ -173,9 +177,17 @@ groupshared uint LDS[WAVES * MT * NT * 256];
 #if STAGE
 // Per wave: the unit's input pixels [CB][MT + 2 rows][18 columns] x 16 bytes
 #define SROWS (MT + 2)
+#if LINALG == 2
+#define SCOLS 19
+#else
 #define SCOLS 18
+#endif
 #define SWORDS (CB * SROWS * SCOLS * 4)
+#if LINALG
+groupshared uint Stage[WAVES * SWORDS + LA_PAD];
+#else
 groupshared uint Stage[WAVES * SWORDS];
+#endif
 
 int4 Bytes(uint v) { return int4(int(v << 24) >> 24, int(v << 16) >> 24, int(v << 8) >> 24, int(v) >> 24); }
 uint4 LowAt(uint cb, int x, int y) { return In.Load4(((cb * inHB + uint(y + 1)) * inWP + uint(x + 1)) * 16); }
@@ -216,26 +228,38 @@ uint4 Input(uint cb, int x, int y)
 #define TILE_Y(m) (row)
 #endif
 
+#if LINALG == 2
+// K step s_: channel block s_ % CB at the taps (dy, dx) and (dy, dx + 1)
+#define K_DX(s_) ((((s_) / CB) % 2) * 2)
+#define K_DY(s_) (((s_) / CB) / 2)
+#define W_OFF(s_, n) ((((ng * NT + (n)) * 6 + (s_) / CB) * CB + (s_) % CB) * 512)
+#else
+#define K_DX(s_) (((s_) / CB) % KS)
+#define K_DY(s_) (((s_) / CB) / KS)
 #define W_OFF(s_, n) ((((ng * NT + (n)) * TAPS + (s_) / CB) * CB + (s_) % CB) * 256)
+#endif
 // Input byte offset of K step s_ for tile m (the pixel tile's first pixel, tap shift applied; the halo makes
 // conv position x read buffer column x + dx)
-#define A_OFF(s_, m) InOffset((s_) % CB, TILE_X(m) + ((s_) / CB) % KS, TILE_Y(m) + ((s_) / CB) / KS)
+#define A_OFF(s_, m) InOffset((s_) % CB, TILE_X(m) + K_DX(s_), TILE_Y(m) + K_DY(s_))
 // The same from the staged pixels: word offset of the tile's first pixel
-#define S_OFF(s_, m) (wave * SWORDS + ((((s_) % CB) * SROWS + (m) + ((s_) / CB) / KS) * SCOLS + ((s_) / CB) % KS) * 4)
+#define S_OFF(s_, m) (wave * SWORDS + ((((s_) % CB) * SROWS + (m) + K_DY(s_)) * SCOLS + K_DX(s_)) * 4)
+// The LinAlg kernels' B matrix x of a unit: 16 / XSPLIT pixels of pixel tile x / XSPLIT
+#define XA_OFF(s_, x) (A_OFF(s_, (x) / XSPLIT) + ((x) % XSPLIT) * 128)
+#define XS_OFF(s_, x) (S_OFF(s_, (x) / XSPLIT) + ((x) % XSPLIT) * 32)
 
 #define STEP(s_, u_) min((s_) + (u_), k1 - 1)
 #if LINALG
 #if STAGE
-#define LOADX(s_, m_) MatB::Load(Stage, S_OFF(s_, m_) * 4, 16, MatrixLayout::ColMajor)
+#define LOADX(s_, m_) LA_LOAD_B(Stage, XS_OFF(s_, m_) * 4, 16)
 #else
-#define LOADX(s_, m_) MatB::Load(In, A_OFF(s_, m_), 16, MatrixLayout::ColMajor)
+#define LOADX(s_, m_) LA_LOAD_B(In, XA_OFF(s_, m_), 16)
 #endif
 #define LOAD(dst, s_) [unroll] for (uint u_ = 0; u_ < BATCH; u_++) { \
-	[unroll] for (uint n_ = 0; n_ < NT; n_++) dst##W[u_][n_] = MatA::Load(Wt, W_OFF(STEP(s_, u_), n_), 16, MatrixLayout::RowMajor); \
-	[unroll] for (uint m_ = 0; m_ < MT; m_++) dst##X[u_][m_] = LOADX(STEP(s_, u_), m_); }
-#define MMA(src) [unroll] for (uint u_ = 0; u_ < BATCH; u_++) [unroll] for (uint m_ = 0; m_ < MT; m_++) \
-	[unroll] for (uint n_ = 0; n_ < NT; n_++) c[m_][n_].MultiplyAccumulate(src##W[u_][n_], src##X[u_][m_]);
-#define DECL(name) MatA name##W[BATCH][NT]; MatB name##X[BATCH][MT];
+	[unroll] for (uint n_ = 0; n_ < NT; n_++) dst##W[u_][n_] = LA_LOAD_A(Wt, W_OFF(STEP(s_, u_), n_), KBYTES); \
+	[unroll] for (uint m_ = 0; m_ < XT; m_++) dst##X[u_][m_] = LOADX(STEP(s_, u_), m_); }
+#define MMA(src) [unroll] for (uint u_ = 0; u_ < BATCH; u_++) [unroll] for (uint m_ = 0; m_ < XT; m_++) \
+	[unroll] for (uint n_ = 0; n_ < NT; n_++) LA_MMA(c[m_][n_], src##W[u_][n_], src##X[u_][m_]);
+#define DECL(name) MatA name##W[BATCH][NT]; MatB name##X[BATCH][XT];
 #else
 #if RDNA3
 #if STAGE
@@ -302,8 +326,8 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 #endif
 
 #if LINALG
-	MatC c[MT][NT];
-	[unroll] for (uint m = 0; m < MT; m++) [unroll] for (uint n = 0; n < NT; n++) c[m][n] = MatC::Splat(0);
+	MatC c[XT][NT];
+	[unroll] for (uint m = 0; m < XT; m++) [unroll] for (uint n = 0; n < NT; n++) c[m][n] = LA_ZERO();
 #else
 	Acc c[MT][NT];
 	[unroll] for (uint m = 0; m < MT; m++) [unroll] for (uint n = 0; n < NT; n++) [unroll] for (uint r = 0; r < 8; r++)
@@ -328,21 +352,23 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 
 #if USE_LDS
 	// All tiles to LDS, column major (word pixel * 16 + channel)
+#if LINALG
+	[unroll] for (uint m = 0; m < XT; m++)
+		[unroll] for (uint n = 0; n < NT; n++)
+			LA_STORE(c[m][n], LDS, (wave * MT * NT + (m / XSPLIT) * NT + n) * 256 + (m % XSPLIT) * 128);
+#else
 	[unroll] for (uint m = 0; m < MT; m++)
 		[unroll] for (uint n = 0; n < NT; n++)
 		{
 			const uint base = (wave * MT * NT + m * NT + n) * 256;
-#if LINALG
-			c[m][n].Store(LDS, base, 16, MatrixLayout::ColMajor);
-#else
 			[unroll] for (uint r = 0; r < 8; r++)
 #if RDNA3
 				LDS[base + (lane % 16) * 16 + TileChannel(r)] = c[m][n].v[r];
 #else
 				LDS[base + (lane % 16) * 16 + (lane / 16) * 8 + r] = c[m][n].v[r];
 #endif
-#endif
 		}
+#endif
 	GroupMemoryBarrierWithGroupSync();
 #define SUM(m, n, px, oc, dst) { dst = 0; [unroll] for (uint p_ = 0; p_ < KSPLIT; p_++) \
 	dst += int(LDS[((slot * KSPLIT + p_) * MT * NT + (m) * NT + (n)) * 256 + (px) * 16 + (oc)]); }

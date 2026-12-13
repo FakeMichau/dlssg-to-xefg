@@ -3,7 +3,7 @@
 // port's buffers through root views.
 // KIND 0: XeFG's 6468, stride-2 3x3 conv of the R8G8 features plus the t byte -> 128 channels, free layout out.
 // KIND 3: XeFG's 6972, 1x1 head on (A + B) -> 20 channels, written to XeFG's 2x pixel-shuffle buffer.
-// KIND 10..17: XeFG's weights, biases and scales -> the port's layouts (once per context), also those of the
+// KIND 10..19: XeFG's weights, biases and scales -> the port's layouts (once per context), also those of the
 // refinement flow net (PortRefine.hlsl, 15) and the fusion U-Net (PortUNetConv.hlsl, 16, 17).
 
 #if KIND == 0
@@ -150,6 +150,19 @@ void main(uint3 id : SV_DispatchThreadID)
 #elif KIND == 17
 	// U-Net scale then bias, one float per oc each
 	Out.Store(i * 4, i < cout ? Src[i / 4][i % 4] : Src2[(i - cout) / 4][(i - cout) % 4]);
+#elif KIND == 18
+	// 3x3 convs for 16x32x8 matrices: 512-byte tiles [oc / 16][dy * 2 + pair][ic / 16][16 oc][32 bytes] of KIND 11's
+	// weights, the 32 bytes being the 16 input channels at taps (dy, 0), (dy, 1) for pair 0, at (dy, 2) and zeros for
+	// pair 1
+	const uint dw = i % 8, ocLow = (i / 8) % 16, chunk = (i / 128) % chunks, step = (i / (128 * chunks)) % 6;
+	const uint oc = (i / (128 * chunks * 6)) * 16 + ocLow, tap = (step / 2) * 3 + (step % 2) * 2 + dw / 4;
+	Out.Store(i * 4, step % 2 && dw >= 4 ? 0 :
+		Src[((oc / group) * chunks + chunk) * group * 9 + ((oc % group) / 4) * 36 + tap * 4 + dw % 4][oc % 4]);
+#elif KIND == 19
+	// U-Net 3x3 convs for 16x32x8 matrices: KIND 16's weights in KIND 18's tiles
+	const uint isl = chunks / 16, dw = i % 8, ocl = (i / 8) % 16, is = (i / 128) % isl, step = (i / (128 * isl)) % 6;
+	const uint os = i / (128 * isl * 6), tap = (step / 2) * 3 + (step % 2) * 2 + dw / 4;
+	Out.Store(i * 4, step % 2 && dw >= 4 ? 0 : Src[((os * isl + is) * 9 + tap) * 16 + (dw % 4) * 4 + ocl / 4][ocl % 4]);
 #endif
 }
 

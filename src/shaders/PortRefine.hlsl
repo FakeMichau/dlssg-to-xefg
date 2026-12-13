@@ -85,17 +85,17 @@ void main(uint3 id : SV_DispatchThreadID)
 
 // A wave makes 16 pixels of a row x 32 channels (two 16x16 tiles), K = 5 steps of taps (2k, 2k + 1) x 8 bytes, tap 9
 // zero. Lane l builds B column l % 16 (its pixel), K half l / 16 = tap 2k + l / 16 from the inputs itself; A rows are
-// the weights, 80 bytes per output channel
+// the weights, 80 bytes per output channel.
+// LINALG 2 (PortLinAlg.hlsli, 16x32x8 matrices): K = 3 steps of taps 4k .. 4k + 3, the lanes of a pixel store its
+// taps 0 .. 11 (9 and up zero) as 96 contiguous bytes; an A row's last step runs 16 bytes into the next output
+// channel's weights (after the last one: the buffer's padding), which meet the zero taps 10 and 11
 #define WAVES 4
 #if LINALG
-#include <dx/linalg.h>
-using namespace dx::linalg;
-typedef Matrix<ComponentType::I8, 16, 16, MatrixUse::A, MatrixScope::Wave> MatA;
-typedef Matrix<ComponentType::I8, 16, 16, MatrixUse::B, MatrixScope::Wave> MatB;
-typedef Matrix<ComponentType::I32, 16, 16, MatrixUse::Accumulator, MatrixScope::Wave> MatC;
+#include "PortLinAlg.hlsli"
 #define RS1 RS
-// Per wave: the 5 B tiles (320 words), then the two accumulator tiles (512 words)
-groupshared uint LDS[WAVES * 512];
+// Per wave: the B tiles (LINALG 1: 5 of 64 words, 2: 16 pixels x 24 words), then over them the two accumulator tiles
+// (512 words)
+groupshared uint LDS[WAVES * 512 + LA_PAD];
 #else
 #define RS1 RS ", UAV(u0, space=2147420894)"
 #if RDNA3
@@ -163,20 +163,40 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 
 #if LINALG
 	const uint base = wave * 512;
+#if LINALG == 2
+	[unroll] for (uint k = 0; k < 6; k++)
+	{
+		const uint at = base + (lane % 16) * 24 + (2 * k + half) * 2;
+		LDS[at] = k < 5 ? b[min(k, 4)].x : 0, LDS[at + 1] = k < 5 ? b[min(k, 4)].y : 0;
+	}
+	GroupMemoryBarrierWithGroupSync();
+	MatC c[2][2];
+	[unroll] for (uint n = 0; n < 2; n++)
+		[unroll] for (uint p = 0; p < 2; p++)
+		{
+			c[n][p] = LA_ZERO();
+			[unroll] for (uint k = 0; k < 3; k++)
+				LA_MMA(c[n][p], LA_LOAD_A(Wt, (n * 160 + 4 * k) * 8, 80), LA_LOAD_B(LDS, (base + p * 192 + k * 8) * 4, 96));
+		}
+	GroupMemoryBarrierWithGroupSync();
+	[unroll] for (uint n = 0; n < 2; n++)
+		[unroll] for (uint p = 0; p < 2; p++)
+			LA_STORE(c[n][p], LDS, base + n * 256 + p * 128);
+#else
 	[unroll] for (uint k = 0; k < 5; k++)
 		LDS[base + k * 64 + (lane % 16) * 4 + half * 2] = b[k].x, LDS[base + k * 64 + (lane % 16) * 4 + half * 2 + 1] = b[k].y;
 	GroupMemoryBarrierWithGroupSync();
 	MatC c[2];
 	[unroll] for (uint n = 0; n < 2; n++)
 	{
-		c[n] = MatC::Splat(0);
+		c[n] = LA_ZERO();
 		[unroll] for (uint k = 0; k < 5; k++)
-			c[n].MultiplyAccumulate(MatA::Load(Wt, (n * 160 + 2 * k) * 8, 80, MatrixLayout::RowMajor),
-				MatB::Load(LDS, (base + k * 64) * 4, 16, MatrixLayout::ColMajor));
+			LA_MMA(c[n], LA_LOAD_A(Wt, (n * 160 + 2 * k) * 8, 80), LA_LOAD_B(LDS, (base + k * 64) * 4, 16));
 	}
 	GroupMemoryBarrierWithGroupSync();
 	[unroll] for (uint n = 0; n < 2; n++)
-		c[n].Store(LDS, base + n * 256, 16, MatrixLayout::ColMajor);
+		LA_STORE(c[n], LDS, base + n * 256);
+#endif
 	GroupMemoryBarrierWithGroupSync();
 #else
 	Acc c[2];

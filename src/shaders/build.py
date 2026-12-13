@@ -38,6 +38,39 @@ refine_configs = {
 }
 
 
+# LinAlg's 16x32x8 kernels (LINALG 2, NVIDIA) per layer at 1080p, 1440p, 4K: MT/NT/WAVES/KSPLIT/BATCH, measured best
+# (dev/la_sweep), a little off it where the best needs all 32 KB of group memory. Per tuning (WaveMatrix::LinAlgTuning):
+# "" on an RTX 3080 Ti, "Rtx50" on an RTX 5090 D, which splits K over waves where the older card doesn't.
+# NetworkPort.cpp's Config has the same
+k32_layers = {"Stride2In112": "-DCIN=112 -DCOUT=224 -DSTRIDE=2", "In224": "-DCIN=224 -DCOUT=224 -DSTRIDE=1",
+              "Stride2In32": "-DCIN=32 -DCOUT=64 -DSTRIDE=2", "In64": "-DCIN=64 -DCOUT=64 -DSTRIDE=1"}
+k32_convs = {
+    "": {
+        "Stride2In112": ["2/2/6/3/2", "1/2/4/1/1", "4/2/2/1/2"],
+        "In224": ["2/2/6/3/1", "1/2/8/1/2", "4/2/2/1/3"],
+        "Stride2In32": ["2/2/1/1/1", "2/2/1/1/1", "2/2/1/1/1"],
+        "In64": ["4/2/2/1/1", "2/2/4/1/1", "2/4/1/1/1"],
+    },
+    "Rtx50": {
+        "Stride2In112": ["2/2/3/3/2", "1/2/6/3/2", "2/2/3/3/2"],
+        "In224": ["2/2/3/3/2", "2/2/6/3/2", "2/2/3/3/1"],
+        "Stride2In32": ["1/2/4/1/1", "1/2/1/1/1", "2/4/1/1/1"],
+        "In64": ["2/1/8/1/2", "2/2/1/1/3", "4/2/1/1/1"],
+    },
+}
+
+
+def k32_port_convs(path, tuning, extra=""):
+    variants = {}
+    for layer, configs in k32_convs[tuning].items():
+        defines = k32_layers[layer]
+        for size, config in zip(port_configs, configs):
+            mt, nt, waves, ksplit, batch = config.split("/")
+            variants[f"PortConv{path}{layer}{size}"] = (f"{defines} -DMT={mt} -DNT={nt} -DWAVES={waves} -DKSPLIT={ksplit} "
+                                                        f"-DBATCH={batch} -DLINALG=2 {extra}").rstrip()
+    return variants
+
+
 # Kernels for the RDNA3 layout of AMD's wave matrices (src/shaders/AmdRdna3.hlsli) take the AMD intrinsics' (linalg 0)
 # tile configurations; "Rdna3Emu" ones compute it with wave reads instead, to check them on any GPU
 rdna3_defines = {"Rdna3": "-DRDNA3=1", "Rdna3Emu": "-DRDNA3=1 -DEMULATE_RDNA3=1"}
@@ -130,6 +163,21 @@ unet_configs["Coop"] = [
     "2/1/2/1r 2/2/4/1r 2/4/2/1r 2/2/2/2 1/2/4/3 2/2/2/2 1/2/2/2 4/2/4/1 4/1/2/1 4/1/2/1 4/1/8/3 8/1/2/3",
     "2/1/1/3r 2/2/8/1r 2/4/4/3r 2/2/8/2 1/2/2/2 1/4/2/2 2/2/2/2 2/2/4/3 2/1/4/1 4/1/8/3 4/1/8/3 4/1/2/3",
 ]
+# LinAlg's 16x32x8 kernels', measured best on an RTX 3080 Ti and (Rtx50) an RTX 5090 D (dev/la_sweep)
+unet_configs["LinAlgK32"] = [
+    "2/1/1/2 2/2/1/3 2/2/1/1 2/4/1/1 2/1/4/3 F2/2/2/1 2/2/1/3 F4/2/2/1 4/1/1/1 F4/1/2/3 2/1/1/3 F4/1/2/3",
+    "2/1/1/3 2/2/1/2 2/4/1/1 2/4/1/1 2/2/4/3 F4/2/2/1 2/2/1/2 F4/2/2/1 4/1/4/1 F4/1/2/3 4/1/1/3 F4/1/2/3",
+    "2/1/1/2 2/2/1/3 2/4/1/1 2/4/2/1 4/2/1/3 4/2/1/1 4/2/1/1 F2/2/2/1 4/1/4/1 F4/1/2/3 4/1/2/2 F8/1/2/3",
+]
+unet_configs["LinAlgK32Rtx50"] = [
+    "2/1/1/2 2/1/1/2 2/2/4/1 2/2/4/1 1/1/1/3 F2/2/2/3 2/1/4/2 F2/2/2/1 1/1/1/1 F4/1/2/3 2/1/1/3 F4/1/2/3",
+    "2/1/1/2 2/2/1/2 2/4/1/1 2/2/1/3 2/1/4/3 F2/1/2/3 1/2/1/1 F2/2/2/3 2/1/1/1 F4/1/2/3 2/1/1/3 F4/1/2/3",
+    "2/1/1/2 2/2/1/3 2/4/2/1 2/4/2/1 2/2/4/3 F4/2/2/1 2/2/1/1 F2/2/2/1 2/1/1/1 F4/1/2/3 4/1/1/2 F4/1/2/3",
+]
+# The kernels that make those matrices of 16x16x16 ones need group memory of their own: fewer rows where it runs out
+for tuning in ("", "Rtx50"):
+    unet_configs[f"LinAlgK32Emu{tuning}"] = [row.replace("F4/2/2/1", "F2/2/2/1")
+                                             for row in unet_configs[f"LinAlgK32{tuning}"]]
 unet_configs["CoopRdna3"] = [
     "2/1/2/3 2/1/2/3 2/2/2/3 2/2/2/2 2/2/2/3 2/2/2/2 2/1/2/2 1/2/2/3 1/1/4/2 2/1/8/3 2/1/4/3 F8/1/4/1",
     "2/1/2/3 2/1/8/3 2/2/2/3 2/2/2/2 1/2/4/3 2/2/2/2 1/2/2/2 2/2/2/3 4/1/2/1 F8/1/2/1 2/1/2/1 F12/1/2/1",
@@ -181,12 +229,17 @@ headers = {
         "PortCoarseIn": "-DKIND=0", "PortCoarseHead": "-DKIND=3", "PortRepack6468": "-DKIND=10",
         "PortRepackConv": "-DKIND=11", "PortRepackParams": "-DKIND=12", "PortRepackHead": "-DKIND=13",
         "PortRepackHeadBias": "-DKIND=14", "PortRepack16432": "-DKIND=15", "PortRepackUNet": "-DKIND=16",
-        "PortRepackUNetParams": "-DKIND=17",
+        "PortRepackUNetParams": "-DKIND=17", "PortRepackConvK32": "-DKIND=18", "PortRepackUNetK32": "-DKIND=19",
     }),
     "PortRefine.h": ("PortRefine.hlsl", "cs_6_6", "dxc", {
         "PortRefineInAgs": "-DKIND=1 -DLINALG=0", "PortRefineHead": "-DKIND=3",
     }),
-    "PortRefineLinAlg.h": ("PortRefine.hlsl", "cs_6_10", sm610, {"PortRefineInLinAlg": "-DKIND=1 -DLINALG=1"}),
+    "PortRefineLinAlg.h": ("PortRefine.hlsl", "cs_6_10", sm610, {
+        "PortRefineInLinAlg": "-DKIND=1 -DLINALG=1", "PortRefineInLinAlgK32": "-DKIND=1 -DLINALG=2",
+    }),
+    "WaveMatrixSelfTestLinAlg.h": ("WaveMatrixSelfTestLinAlg.hlsl", "cs_6_10", sm610, {
+        "LinAlgSelfTest": "-DLINALG=1", "LinAlgSelfTestK32": "-DLINALG=2",
+    }),
     "PortRefineDot.h": ("PortRefine.hlsl", "cs_6_6", "dxc", {"PortRefineInDot": "-DKIND=0"}),
     "PortConvAgs.h": ("PortConv.hlsl", "cs_6_6", "dxc", port_convs("Ags", 0)),
     "PortConvLinAlg.h": ("PortConv.hlsl", "cs_6_10", sm610, port_convs("LinAlg", 1)),
@@ -197,6 +250,17 @@ headers = {
     "PortUNetAgs.h": ("PortUNetConv.hlsl", "cs_6_6", "dxc", *unet_convs("Ags", 0)),
     "PortUNetLinAlg.h": ("PortUNetConv.hlsl", "cs_6_10", sm610, *unet_convs("LinAlg", 1)),
 }
+# The LinAlg kernels for 16x32x8 matrices (PortLinAlg.hlsli); "K32Emu" ones make those of 16x16x16 matrices, to check
+# them on a GPU that only has these
+for shape, defines in {"K32": "", "K32Emu": " -DLINALG_K32_ON_16=1"}.items():
+    for tuning in ("", "Rtx50"):
+        path = f"LinAlg{shape}{tuning}"
+        headers[f"PortConv{path}.h"] = ("PortConv.hlsl", "cs_6_10", sm610, k32_port_convs(path, tuning, defines.strip()))
+        headers[f"PortUNet{path}.h"] = ("PortUNetConv.hlsl", "cs_6_10", sm610, *unet_convs(path, 2, defines, path))
+headers["PortLinAlgK32Emu.h"] = ("PortRefine.hlsl", "cs_6_10", sm610,
+                                 {"PortRefineInLinAlgK32Emu": "-DKIND=1 -DLINALG=2 -DLINALG_K32_ON_16=1"})
+headers["WaveMatrixSelfTestLinAlgK32Emu.h"] = ("WaveMatrixSelfTestLinAlg.hlsl", "cs_6_10", sm610,
+                                               {"LinAlgSelfTestK32Emu": "-DLINALG=2 -DLINALG_K32_ON_16=1"})
 for layout, defines in rdna3_defines.items():
     headers.update({
         f"PortConv{layout}.h": ("PortConv.hlsl", "cs_6_6", "dxc", port_convs(layout, 0, defines)),
