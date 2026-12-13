@@ -5,6 +5,7 @@
 
 #include <Windows.h>
 #include <d3d12.h>
+#include <wrl/client.h>
 
 MIDL_INTERFACE("39da4e09-bd1c-4198-9fae-86bbe3be41fd")
 ID3D12DXVKInteropDevice : public IUnknown
@@ -35,6 +36,21 @@ ID3D12DXVKInteropDevice1 : public ID3D12DXVKInteropDevice
 	virtual HRESULT STDMETHODCALLTYPE BeginVkCommandBufferInterop(ID3D12CommandList* list, VkCommandBuffer* commandBuffer) = 0;
 	virtual HRESULT STDMETHODCALLTYPE EndVkCommandBufferInterop(ID3D12CommandList* list) = 0;
 };
+
+// The command list behind ReShade's proxy (6.7 and later answer this IID with it), or the list itself. ReShade's device
+// hands out proxies of its command lists and passes the interop interface through to vkd3d-proton, whose interop only
+// takes the lists it made
+inline Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> WithoutReShade(ID3D12GraphicsCommandList* list)
+{
+	constexpr GUID UnwrappedObject{ 0x7f2c9a11, 0x3b4e, 0x4d6a, { 0x81, 0x2f, 0x5e, 0x9c, 0xd3, 0x7a, 0x1b, 0x42 } };
+
+	Microsoft::WRL::ComPtr<IUnknown> original;
+	Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> unwrapped;
+	if (SUCCEEDED(list->QueryInterface(UnwrappedObject, &original)) && original && SUCCEEDED(original.As(&unwrapped)))
+		return unwrapped;
+
+	return list;
+}
 
 // The Vulkan entry point vkd3d-proton's handles are from: Wine's own on Wine, which it loads in place of the loader
 inline PFN_vkGetInstanceProcAddr Vkd3dGetInstanceProcAddr()

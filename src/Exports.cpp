@@ -377,9 +377,21 @@ NGX_EXPORT NGXResult NVSDK_NGX_D3D12_EvaluateFeature(ID3D12GraphicsCommandList* 
 	if (!vulkanDevice)
 		return NGX_FAIL_INVALID_PARAMETER;
 
+	const auto vkd3dList = WithoutReShade(cmdList);
 	VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
-	if (FAILED(feature->interop->BeginVkCommandBufferInterop(cmdList, &commandBuffer)) || !commandBuffer)
-		return NGX_FAIL_PLATFORM_ERROR;
+	if (HRESULT hr = feature->interop->BeginVkCommandBufferInterop(vkd3dList.Get(), &commandBuffer);
+		FAILED(hr) || !commandBuffer)
+	{
+		// Another mod's proxy of the command list: D3D12 takes those, so the feature stays there
+		Log::Warn("vkd3d-proton: no Vulkan command buffer for the command list ({:X}), XeFG runs on its D3D12",
+			(uint32_t)hr);
+		Plugin::vkd3dVulkanAvailable = false;
+		DeferredDestroy::Add(std::move(feature->generator));
+		feature->generator = std::make_shared<FrameGenerator>(feature->device.Get());
+		feature->interop.Reset();
+		feature->onVulkan = false;
+		return feature->generator->Evaluate(cmdList, *params);
+	}
 
 	ComPtr<ID3D12GraphicsCommandList> wrapped;
 	wrapped.Attach(D3D12OnVk::WrapCommandBuffer(vulkanDevice.Get(), commandBuffer));
@@ -387,7 +399,7 @@ NGX_EXPORT NGXResult NVSDK_NGX_D3D12_EvaluateFeature(ID3D12GraphicsCommandList* 
 	Vkd3dParameters vkd3dParams(*params, vulkanDevice.Get(), feature->interop.Get());
 	const NGXResult result = feature->generator->Evaluate(wrapped.Get(), vkd3dParams);
 	D3D12OnVk::RestoreLayouts(wrapped.Get());
-	feature->interop->EndVkCommandBufferInterop(cmdList);
+	feature->interop->EndVkCommandBufferInterop(vkd3dList.Get());
 	return result;
 }
 
