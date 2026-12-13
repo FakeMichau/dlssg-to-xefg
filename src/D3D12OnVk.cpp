@@ -321,7 +321,9 @@ namespace
 		bool storageBuffers = false;
 		bool vulkanMemoryModel = false; // assumed enabled, DXIL shaders using Device scope are translated to it
 		bool cooperativeMatrices = false; // see D3D12OnVk::CooperativeMatrices
+		D3D12OnVk::DotSupport dots;       // see D3D12OnVk::IntegerDotProducts and DotSubgroupSize
 		bool fuseDots = false;          // see FuseDotAccumulate
+		bool depthColorCopies = false;  // see DeviceInfo::depthColorCopies
 
 		// The game's command buffer of the evaluation in progress. XeFG's own command lists record into it instead of
 		// being submitted, a game's queues are only safe to use from the game
@@ -335,6 +337,10 @@ namespace
 
 		// Images away from their owner's layout, see Resource::ownerLayout
 		std::vector<Resource*> borrowed;
+
+		// What the commands recorded since the last barrier wrote (VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT),
+		// which the next one makes available, see Barrier
+		std::atomic<VkAccessFlags> unflushed = 0;
 
 		// Images that still need their transition out of VK_IMAGE_LAYOUT_UNDEFINED, done by the next recorded command
 		std::vector<std::pair<VkImage, VkImageAspectFlags>> uninitialized;
@@ -1521,12 +1527,37 @@ namespace
 		return vtable;
 	}
 
+	// Against everything before and after it, the game's work included
 	void FullBarrier(Device* device, VkCommandBuffer cmd, std::span<const VkImageMemoryBarrier> images = {})
 	{
 		VkMemoryBarrier barrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_MEMORY_WRITE_BIT,
 			VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT };
 		device->vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
 			1, &barrier, 0, nullptr, (uint32_t)images.size(), images.data());
+		device->unflushed = 0;
+	}
+
+	// Between the layer's own commands, all compute dispatches and transfers after a FullBarrier: makes what was written
+	// since the last barrier available, and visible to all of them. Writing nothing in between, the order is all it
+	// needs. A FullBarrier every time flushes the color and depth caches too, which RADV waits for with an end of pipe
+	// event (on GFX10.3 the command processor stalls on its write), where vkd3d-proton's barriers for the same D3D12
+	// calls only wait for the shaders
+	void Barrier(Device* device, VkCommandBuffer cmd, std::span<VkImageMemoryBarrier> images = {})
+	{
+		constexpr VkPipelineStageFlags Stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+		constexpr VkAccessFlags Accesses = VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT |
+			VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+		const VkAccessFlags written = device->unflushed.exchange(0);
+
+		for (auto& image : images)
+		{
+			image.srcAccessMask = written;
+			image.dstAccessMask = Accesses;
+		}
+
+		VkMemoryBarrier barrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, written, written ? Accesses : 0 };
+		device->vk.vkCmdPipelineBarrier(cmd, Stages, Stages, 0, 1, &barrier, 0, nullptr, (uint32_t)images.size(),
+			images.data());
 	}
 
 	VkImageMemoryBarrier ImageBarrier(VkImage image, VkImageAspectFlags aspect, VkImageLayout from, VkImageLayout to)
@@ -1739,7 +1770,7 @@ namespace
 					images.push_back(ImageBarrier(resource->image, Aspect(resource->format->vk), from, to));
 			}
 
-			FullBarrier(self->device, cmd, images);
+			Barrier(self->device, cmd, images);
 		}
 
 		static void STDMETHODCALLTYPE CopyBufferRegion(CommandList* self, ID3D12Resource* destination, UINT64 destinationOffset,
@@ -1750,6 +1781,7 @@ namespace
 			VkBufferCopy region{ sourceOffset, destinationOffset, bytes };
 			self->device->vk.vkCmdCopyBuffer(self->Record(), As<Resource>(source)->buffer, As<Resource>(destination)->buffer,
 				1, &region);
+			self->device->unflushed |= VK_ACCESS_TRANSFER_WRITE_BIT;
 		}
 
 		static void STDMETHODCALLTYPE CopyTextureRegion(CommandList* self, const D3D12_TEXTURE_COPY_LOCATION* destination,
@@ -1764,6 +1796,7 @@ namespace
 			auto cmd = self->Record();
 			auto r = As<Resource>(resource);
 			const Descriptor& descriptor = DescriptorAt(cpuHandle.ptr);
+			self->device->unflushed |= VK_ACCESS_TRANSFER_WRITE_BIT;
 
 			if (rectCount)
 				Log::Warn("D3D12OnVk: ClearUnorderedAccessViewUint rects are ignored");
@@ -1778,9 +1811,11 @@ namespace
 				return;
 			}
 
-			// ponytail: fills with the first value only, enough for the zero clears seen so far
-			VkDeviceSize offset = descriptor.kind == Descriptor::Buffer ? descriptor.buffer.offset : 0;
-			VkDeviceSize size = descriptor.kind == Descriptor::Buffer ? descriptor.buffer.range & ~3ull : VK_WHOLE_SIZE;
+			// The view's range, typed views have it too. ponytail: fills with the first value only, enough for the zero
+			// clears seen so far
+			const bool view = descriptor.kind == Descriptor::Buffer || descriptor.kind == Descriptor::TexelBuffer;
+			VkDeviceSize offset = view ? descriptor.buffer.offset : 0;
+			VkDeviceSize size = view ? descriptor.buffer.range & ~3ull : VK_WHOLE_SIZE;
 			self->device->vk.vkCmdFillBuffer(cmd, r->buffer, offset, size, values[0]);
 		}
 
@@ -1804,6 +1839,7 @@ namespace
 
 			self->device->vk.vkCmdCopyQueryPoolResults(self->Record(), As<QueryHeap>(heap)->pool, first, count,
 				As<Resource>(destination)->buffer, offset, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+			self->device->unflushed |= VK_ACCESS_TRANSFER_WRITE_BIT;
 		}
 	};
 
@@ -1925,6 +1961,7 @@ namespace
 		}
 
 		vk.vkCmdDispatch(cmd, x, y, z);
+		self->device->unflushed |= VK_ACCESS_SHADER_WRITE_BIT;
 	}
 
 	void CommandList::CopyTextureRegion(CommandList* self, const D3D12_TEXTURE_COPY_LOCATION* destination, UINT x, UINT y,
@@ -1936,6 +1973,7 @@ namespace
 		auto src = As<Resource>(source->pResource);
 		self->Hold(dst);
 		self->Hold(src);
+		self->device->unflushed |= VK_ACCESS_TRANSFER_WRITE_BIT;
 
 		VkOffset3D srcOffset = box ? VkOffset3D{ (int32_t)box->left, (int32_t)box->top, (int32_t)box->front } : VkOffset3D{};
 		VkOffset3D dstOffset{ (int32_t)x, (int32_t)y, (int32_t)z };
@@ -2001,6 +2039,7 @@ namespace
 		auto src = As<Resource>(source);
 		self->Hold(dst);
 		self->Hold(src);
+		self->device->unflushed |= VK_ACCESS_TRANSFER_WRITE_BIT;
 
 		if (src->buffer)
 		{
@@ -2009,10 +2048,20 @@ namespace
 			return;
 		}
 
-		// Depth can't be copied to color directly, it goes through a buffer
+		// Depth to color: directly where the device has VK_KHR_maintenance8's copies, else through a buffer
 		if (Aspect(src->format->vk) != Aspect(dst->format->vk))
 		{
 			auto device = self->device;
+			if (device->depthColorCopies)
+			{
+				VkImageCopy region{};
+				region.srcSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 };
+				region.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+				region.extent = { (uint32_t)dst->desc.Width, dst->desc.Height, 1 };
+				vk.vkCmdCopyImage(cmd, src->image, Layout(src), dst->image, Layout(dst), 1, &region);
+				return;
+			}
+
 			VkDeviceSize size = dst->desc.Width * dst->desc.Height * dst->format->bytes;
 
 			if (!dst->bounce)
@@ -2033,7 +2082,8 @@ namespace
 			region.imageSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 };
 			region.imageExtent = { (uint32_t)dst->desc.Width, dst->desc.Height, 1 };
 			vk.vkCmdCopyImageToBuffer(cmd, src->image, Layout(src), dst->bounce, 1, &region);
-			FullBarrier(device, cmd);
+			Barrier(device, cmd);
+			device->unflushed |= VK_ACCESS_TRANSFER_WRITE_BIT;
 			region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 			vk.vkCmdCopyBufferToImage(cmd, dst->bounce, dst->image, Layout(dst), 1, &region);
 			return;
@@ -2380,9 +2430,11 @@ namespace
 			VkShaderModule module = VK_NULL_HANDLE;
 			vk.vkCreateShaderModule(self->handle, &moduleInfo, nullptr, &module);
 
-			// The dll's kernels are written for the 32 invocations a 16x16x16 matrix is spread over
+			// The dll's kernels are written for a subgroup size: the 32 invocations a 16x16x16 matrix is spread over, the
+			// dot product kernels' own
 			VkPipelineShaderStageRequiredSubgroupSizeCreateInfo subgroupSize{
-				VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, nullptr, MatrixSubgroupSize };
+				VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, nullptr,
+				own ? NetworkPort::SubgroupSize(desc->CS.pShaderBytecode) : 0 };
 
 			VkComputePipelineCreateInfo pipelineInfo{ VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
 			pipelineInfo.stage = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, own ? &subgroupSize : nullptr,
@@ -2789,6 +2841,21 @@ namespace
 		VkBool32 cooperativeMatrixGetCoordinate = VK_FALSE;
 	};
 
+	// The GPU lists the device extension
+	bool HasExtension(const Vk& vk, VkPhysicalDevice physicalDevice, const char* name)
+	{
+		if (!vk.vkEnumerateDeviceExtensionProperties)
+			return false;
+
+		uint32_t count = 0;
+		vk.vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &count, nullptr);
+		std::vector<VkExtensionProperties> extensions(count);
+		vk.vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &count, extensions.data());
+		extensions.resize(count);
+		return std::ranges::any_of(extensions, [name](const VkExtensionProperties& e)
+			{ return strcmp(e.extensionName, name) == 0; });
+	}
+
 	// What the network port's kernels need of the GPU: VK_KHR_cooperative_matrix with 16x16x16 matrices of signed bytes
 	// summed into 32-bit integers, VK_EXT_cooperative_matrix_maintenance1's element coordinates and compute shaders of
 	// full 32-invocation subgroups.
@@ -2802,16 +2869,8 @@ namespace
 		if (GetEnvironmentVariableA("DLSSG_TO_XEFG_COOPERATIVE_MATRIX", setting, sizeof(setting)) && setting[0] == '0')
 			return false;
 
-		if (!vk.vkEnumerateDeviceExtensionProperties || !vk.vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)
-			return false;
-
-		uint32_t count = 0;
-		vk.vkEnumerateDeviceExtensionProperties(device->physicalDevice, nullptr, &count, nullptr);
-		std::vector<VkExtensionProperties> extensions(count);
-		vk.vkEnumerateDeviceExtensionProperties(device->physicalDevice, nullptr, &count, extensions.data());
-		extensions.resize(count);
-		if (std::ranges::none_of(extensions, [](const VkExtensionProperties& e)
-			{ return strcmp(e.extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) == 0; }))
+		if (!vk.vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR ||
+			!HasExtension(vk, device->physicalDevice, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME))
 			return false;
 
 		CooperativeMatrixMaintenance1Features maintenance;
@@ -2835,7 +2894,7 @@ namespace
 			properties.properties.limits.maxComputeSharedMemorySize < 32768) // the kernels' sums and staged inputs
 			return false;
 
-		count = 0;
+		uint32_t count = 0;
 		vk.vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(device->physicalDevice, &count, nullptr);
 		std::vector<VkCooperativeMatrixPropertiesKHR> shapes(count,
 			{ VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR });
@@ -2848,7 +2907,57 @@ namespace
 					s.ResultType == VK_COMPONENT_TYPE_SINT32_KHR && s.scope == VK_SCOPE_SUBGROUP_KHR;
 			});
 	}
+
 } // namespace
+
+// AMD's GPUs are told apart by what their ISA has, not by name: GFX11 on (RDNA3, RDNA4) accelerates mixed-signedness
+// dot products, the older ones don't; of those, RADV has ray tracing from GFX10.3 (RDNA2) on, and the one other GPU
+// with its instructions (GFX1013) has no dot products
+D3D12OnVk::DotSupport D3D12OnVk::GpuDotProducts(PFN_vkGetInstanceProcAddr getInstanceProcAddr, VkInstance instance,
+	VkPhysicalDevice physicalDevice)
+{
+	Vk vk;
+	vk.LoadInstance(getInstanceProcAddr, instance);
+	if (!vk.vkGetPhysicalDeviceFeatures2 || !vk.vkGetPhysicalDeviceProperties2)
+		return {};
+
+	VkPhysicalDeviceVulkan13Features features13{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
+	VkPhysicalDeviceFeatures2 features{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &features13 };
+	vk.vkGetPhysicalDeviceFeatures2(physicalDevice, &features);
+
+	VkPhysicalDeviceVulkan11Properties properties11{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES };
+	VkPhysicalDeviceVulkan13Properties properties13{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES,
+		&properties11 };
+	VkPhysicalDeviceDriverProperties driver{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES, &properties13 };
+	VkPhysicalDeviceProperties2 properties{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &driver };
+	vk.vkGetPhysicalDeviceProperties2(physicalDevice, &properties);
+
+	const bool amd = properties.properties.vendorID == 0x1002;
+	const bool gfx11 = amd && properties13.integerDotProduct4x8BitPackedMixedSignednessAccelerated;
+	const bool rdna2 = amd && !gfx11 && driver.driverID == VK_DRIVER_ID_MESA_RADV &&
+		HasExtension(vk, physicalDevice, VK_KHR_RAY_QUERY_EXTENSION_NAME);
+	const bool usable = properties13.integerDotProduct4x8BitPackedSignedAccelerated && features13.subgroupSizeControl &&
+		features13.computeFullSubgroups && (properties13.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
+		(properties11.subgroupSupportedOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT);
+	return DotSettings(usable, rdna2, gfx11 ? 64 : 32, properties13.minSubgroupSize, properties13.maxSubgroupSize);
+}
+
+D3D12OnVk::DotSupport D3D12OnVk::DotSettings(bool usable, bool rdna2, uint32_t size, uint32_t minSize, uint32_t maxSize)
+{
+	char setting[8]{};
+	const bool set = GetEnvironmentVariableA("DLSSG_TO_XEFG_DOT", setting, sizeof(setting)) != 0;
+	char wave[8]{};
+	if (GetEnvironmentVariableA("DLSSG_TO_XEFG_DOT_WAVE", wave, sizeof(wave)) && (!strcmp(wave, "32") ||
+		!strcmp(wave, "64")))
+		size = wave[0] == '6' ? 64 : 32;
+	size = std::clamp(size, minSize, (std::max)(minSize, maxSize));
+
+	if (!usable || (set && setting[0] == '0') || (size != 32 && size != 64))
+		return {};
+
+	const bool preferred = (set && setting[0] == '1') || rdna2;
+	return { preferred ? DotProducts::Preferred : DotProducts::Usable, size };
+}
 
 ID3D12Device* D3D12OnVk::CreateDevice(const DeviceInfo& info)
 {
@@ -2873,6 +2982,7 @@ ID3D12Device* D3D12OnVk::CreateDevice(const DeviceInfo& info)
 	device->properties = properties.properties;
 	device->storageBuffers = device->properties.limits.minStorageBufferOffsetAlignment <= 4;
 	device->fuseDots = device->properties.vendorID == 0x1002;
+	device->depthColorCopies = info.depthColorCopies;
 	if (id.deviceLUIDValid)
 		memcpy(&device->luid, id.deviceLUID, sizeof(LUID));
 
@@ -2893,9 +3003,16 @@ ID3D12Device* D3D12OnVk::CreateDevice(const DeviceInfo& info)
 	vk.vkCreatePipelineCache(info.device, &cacheInfo, nullptr, &device->pipelineCache);
 
 	device->cooperativeMatrices = HasCooperativeMatrices(device);
+	// ponytail: like integer dot products, assumes the device enabled the subgroup size control the GPU has
+	if (device->integerDotProduct)
+		device->dots = GpuDotProducts(info.getInstanceProcAddr, info.instance, info.physicalDevice);
 
-	Log::Info("D3D12OnVk: device on {}, integer dot product: {}, int8 cooperative matrices: {}",
-		device->properties.deviceName, device->integerDotProduct, device->cooperativeMatrices);
+	using enum D3D12OnVk::DotProducts;
+	const auto dots = device->dots.dots;
+	Log::Info("D3D12OnVk: device on {}, integer dot product: {}, int8 cooperative matrices: {}, the network port's int8 "
+		"dot products: {}", device->properties.deviceName, device->integerDotProduct, device->cooperativeMatrices,
+		dots == None ? "no" : std::format("{}, subgroups of {}", dots == Preferred ? "preferred" : "usable",
+			device->dots.subgroupSize));
 	return reinterpret_cast<ID3D12Device*>(device);
 }
 
@@ -2910,7 +3027,16 @@ ID3D12GraphicsCommandList* D3D12OnVk::WrapCommandBuffer(ID3D12Device* device, Vk
 
 bool D3D12OnVk::IsDevice(ID3D12Device* device) { return *reinterpret_cast<void***>(device) == Device::VTable(); }
 
+uint32_t D3D12OnVk::VendorId(ID3D12Device* device) { return IsDevice(device) ? As<Device>(device)->properties.vendorID : 0; }
+
 bool D3D12OnVk::CooperativeMatrices(ID3D12Device* device) { return IsDevice(device) && As<Device>(device)->cooperativeMatrices; }
+
+D3D12OnVk::DotProducts D3D12OnVk::IntegerDotProducts(ID3D12Device* device)
+{
+	return IsDevice(device) ? As<Device>(device)->dots.dots : DotProducts::None;
+}
+
+uint32_t D3D12OnVk::DotSubgroupSize(ID3D12Device* device) { return IsDevice(device) ? As<Device>(device)->dots.subgroupSize : 32; }
 
 void D3D12OnVk::ReleaseHeld(ID3D12Device* device)
 {

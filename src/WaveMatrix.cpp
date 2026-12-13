@@ -2,6 +2,7 @@
 #include "Log.h"
 #include "NetworkPort.h"
 #include "Util.h"
+#include "Vkd3d.h"
 #include "XeFG.h"
 #include "shaders/XeFGConvLinAlg.h"
 #include "shaders/WaveMatrixSelfTest.h"
@@ -18,7 +19,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <format>
 #include <mutex>
+#include <string>
 
 using Microsoft::WRL::ComPtr;
 
@@ -150,6 +153,7 @@ namespace
 	};
 
 	std::atomic<AmdLayout> amdLayout = AmdLayout::None;
+	std::atomic<uint32_t> dotWaveSize = 32;
 
 	constexpr size_t SlotCreateComputePipelineState = 11;
 	constexpr size_t SlotCreateRootSignature = 16;
@@ -168,7 +172,8 @@ namespace
 
 	const char* Name(Path path)
 	{
-		return path == Path::LinAlg ? "LinAlg" : path == Path::CooperativeMatrix ? "cooperative matrices" : "AMD intrinsics";
+		return path == Path::LinAlg ? "LinAlg" : path == Path::CooperativeMatrix ? "cooperative matrices"
+			: path == Path::DotProduct ? "int8 dot products" : "AMD intrinsics";
 	}
 
 	__declspec(noinline) bool FromXeFG(void* returnAddress)
@@ -621,6 +626,90 @@ namespace
 		return supported;
 	}
 
+	// gdi32's D3DKMT functions and their structures for an adapter's PCI ids (d3dkmthk.h)
+	struct KmtOpenAdapterFromLuid { LUID luid; UINT adapter; };
+	struct KmtQueryAdapterInfo { UINT adapter; UINT type; void* data; UINT size; };
+	struct KmtQueryDeviceIds { UINT physicalAdapterIndex, vendorId, deviceId, subVendorId, subSystemId, revisionId, busType; };
+	struct KmtCloseAdapter { UINT adapter; };
+	constexpr UINT KmtPhysicalAdapterDeviceIds = 31; // KMTQAITYPE_PHYSICALADAPTERDEVICEIDS
+
+	// The PCI vendor << 16 | device of the adapter as its kernel-mode driver reports them, 0 where it doesn't: below
+	// DXGI, whose adapter descriptions spoofers change
+	uint32_t KernelPciIds(LUID luid)
+	{
+		HMODULE gdi = LoadLibraryW(L"gdi32.dll");
+		auto open = gdi ? reinterpret_cast<LONG(APIENTRY*)(KmtOpenAdapterFromLuid*)>(
+			GetProcAddress(gdi, "D3DKMTOpenAdapterFromLuid")) : nullptr;
+		auto query = gdi ? reinterpret_cast<LONG(APIENTRY*)(const KmtQueryAdapterInfo*)>(
+			GetProcAddress(gdi, "D3DKMTQueryAdapterInfo")) : nullptr;
+		auto close = gdi ? reinterpret_cast<LONG(APIENTRY*)(const KmtCloseAdapter*)>(
+			GetProcAddress(gdi, "D3DKMTCloseAdapter")) : nullptr;
+		KmtOpenAdapterFromLuid adapter{ luid };
+
+		if (!open || !query || !close || open(&adapter) < 0)
+			return 0;
+
+		KmtQueryDeviceIds ids{};
+		const KmtQueryAdapterInfo info{ adapter.adapter, KmtPhysicalAdapterDeviceIds, &ids, sizeof(ids) };
+		const bool found = query(&info) >= 0;
+		const KmtCloseAdapter closed{ adapter.adapter };
+		close(&closed);
+		return found ? ids.vendorId << 16 | (ids.deviceId & 0xFFFF) : 0;
+	}
+
+	// AMD's RDNA2 (GFX10.3) GPUs by PCI device id (pci.ids, libdrm's amdgpu.ids): Navi 21, 22 and 23 (the 0x73F0
+	// among them is Navi 33, RDNA3), Navi 24, and the APUs Van Gogh and Sephiroth (Steam Deck), Rembrandt, Raphael,
+	// Granite Ridge and Mendocino
+	bool Rdna2(uint32_t device)
+	{
+		return (device >= 0x73A0 && device <= 0x73EF) || device == 0x73FF || (device >= 0x7420 && device <= 0x743F) ||
+			device == 0x163F || device == 0x1435 || device == 0x1681 || device == 0x164E || device == 0x13C0 ||
+			device == 0x1506;
+	}
+
+	// See Support::dots
+	D3D12OnVk::DotSupport CheckDotProducts(ID3D12Device* device)
+	{
+		D3D12_FEATURE_DATA_SHADER_MODEL shaderModel{ D3D_SHADER_MODEL_6_6 };
+		D3D12_FEATURE_DATA_D3D12_OPTIONS1 options1{};
+		const bool sm66 = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &shaderModel,
+			sizeof(shaderModel))) && shaderModel.HighestShaderModel >= D3D_SHADER_MODEL_6_6 &&
+			SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &options1, sizeof(options1))) &&
+			options1.WaveOps;
+
+		D3D12OnVk::DotSupport found;
+		std::string gpu;
+		ComPtr<ID3D12DXVKInteropDevice> interop;
+
+		if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&interop))))
+		{
+			// ponytail: assumes vkd3d-proton enabled the dot products the GPU has, as it does
+			VkInstance instance = VK_NULL_HANDLE;
+			VkPhysicalDevice physicalDevice = VK_NULL_HANDLE;
+			VkDevice vulkanDevice = VK_NULL_HANDLE;
+			const auto getInstanceProcAddr = Vkd3dGetInstanceProcAddr();
+			if (getInstanceProcAddr && SUCCEEDED(interop->GetVulkanHandles(&instance, &physicalDevice, &vulkanDevice)))
+				found = D3D12OnVk::GpuDotProducts(getInstanceProcAddr, instance, physicalDevice);
+			gpu = "vkd3d-proton's Vulkan device";
+		}
+		else
+		{
+			const uint32_t ids = KernelPciIds(device->GetAdapterLuid());
+			found = D3D12OnVk::DotSettings(true, ids >> 16 == 0x1002 && Rdna2(ids & 0xFFFF), 32, options1.WaveLaneCountMin,
+				options1.WaveLaneCountMax);
+			gpu = ids ? std::format("PCI {:04X}:{:04X}", ids >> 16, ids & 0xFFFF) : "no PCI ids";
+		}
+
+		if (!sm66 || found.subgroupSize < options1.WaveLaneCountMin || found.subgroupSize > options1.WaveLaneCountMax)
+			found = {};
+
+		using enum D3D12OnVk::DotProducts;
+		Log::Info("Network port: int8 dot products (DXIL): {} ({}, Shader Model 6.6 {}, waves of {}-{})",
+			found.dots == None ? "no" : std::format("{}, waves of {}", found.dots == Preferred ? "preferred" : "usable",
+				found.subgroupSize), gpu, sm66, options1.WaveLaneCountMin, options1.WaveLaneCountMax);
+		return found;
+	}
+
 	template <class T> void Patch(void** vtable, size_t slot, void* hook, T& original)
 	{
 		DWORD protection;
@@ -649,14 +738,17 @@ WaveMatrix::Support WaveMatrix::Prepare(ID3D12Device* device)
 			Patch(vtable, SlotCreateComputePipelineState, reinterpret_cast<void*>(&CreateComputePipelineState),
 				originalCreateComputePipelineState);
 
+			const auto dots = CheckDotProducts(device);
+			dotWaveSize = dots.subgroupSize;
+
 			char setting[8]{};
 			if (GetEnvironmentVariableA("DLSSG_TO_XEFG_WMMA", setting, sizeof(setting)) && setting[0] == '0')
 			{
 				Log::Info("Wave matrices: off (DLSSG_TO_XEFG_WMMA=0)");
-				return Support{};
+				return Support{ false, false, dots };
 			}
 
-			const Support found{ EnableAmdIntrinsics(device), CheckLinAlg(device) };
+			const Support found{ EnableAmdIntrinsics(device), CheckLinAlg(device), dots };
 
 			if (!found.amdIntrinsics && !found.linAlg)
 				return found;
@@ -672,6 +764,11 @@ WaveMatrix::Support WaveMatrix::Prepare(ID3D12Device* device)
 WaveMatrix::AmdLayout WaveMatrix::Layout()
 {
 	return amdLayout;
+}
+
+uint32_t WaveMatrix::DotWaveSize()
+{
+	return dotWaveSize;
 }
 
 bool WaveMatrix::HasAmdExtension(ID3D12Device* device)

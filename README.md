@@ -11,8 +11,10 @@ on AMD, Intel and older Nvidia cards. Inspired by Nukem9's [dlssg-to-fsr3](https
   (read about them below).
 - RDNA3 and RDNA4 get the biggest boost thanks to reimplementing some shaders on INT8 matrices (WMMA or LinAlg on DX12,
   cooperative matrices on Vulkan) and optimizing the kernels to take advantage of that. LinAlg can be considered WIP.
+- RDNA2 runs those kernels on INT8 dot products instead, on DX12 and on Vulkan with RADV.
 - vkd3d-proton doesn't expose INT8 WMMA, so on RADV XeFG runs on vkd3d-proton's Vulkan device through its
-  interop instead. That needs ``VK_EXT_cooperative_matrix_maintenance1``.
+  interop instead. On RDNA3 and RDNA4 that needs ``VK_EXT_cooperative_matrix_maintenance1``, RDNA2 runs the dot
+  products there too, or on vkd3d-proton's D3D12 with the switch below off.
 - Its own tab in the OptiScaler menu with a few settings.
 
 ## Installing
@@ -46,16 +48,15 @@ After that you'll find a **dlssg-to-xefg** tab under Plugins in the OptiScaler m
 
 The tab shows whether XeFG is running and how much GPU time it takes. Settings are saved in `OptiScaler.ini`.
 
-- **Wave matrices**: the INT8 matrix speedup, WMMA or LinAlg on DX12 and cooperative matrices on Vulkan. Leave it on
-  Auto.
+- **Wave matrices**: the INT8 matrix speedup, WMMA or LinAlg on DX12, cooperative matrices on Vulkan, INT8 dot
+  products on both. Leave it on Auto.
 - **Share flow nets between fake frames** (on): faster at 3x and 4x, but objects that left the screen between the two
   real frames may show artifacts. Always on at 5x, 6x and in constant fps mode.
 - **Half-res MVs and depth** (off): for games running without an upscaler, or for native AA. Around 10% faster, but edges of moving
   things are a little less accurate.
 - **UI interpolation** (on): turn it off if UI glitching is distracting to you. Only available in games that give a
   HUD-less image.
-- **Run on vkd3d-proton's Vulkan device** (on): Linux only, and only shows up when there's a choice to make. Leave it
-  on.
+- **Run on vkd3d-proton's Vulkan device** (on): Linux only, shows up where XeFG can run there. Leave it on.
 
 ## Something's wrong?
 

@@ -12,10 +12,12 @@ namespace Plugin
 	enum class WaveMatrices : int32_t
 	{
 		Off,
-		Auto, // AMD intrinsics where there, else LinAlg; on Vulkan cooperative matrices
+		Auto, // int8 dot products where the device prefers them (D3D12OnVk::IntegerDotProducts, WaveMatrix::Support::dots),
+		      // else AMD intrinsics where there, else LinAlg; on Vulkan cooperative matrices
 		AmdIntrinsics,
 		LinAlg,
 		CooperativeMatrix, // Vulkan
+		DotProduct,        // int8 dot products, both APIs
 	};
 
 	// One setting for both APIs: a pick that is the other API's counts as Auto
@@ -30,7 +32,8 @@ namespace Plugin
 	{
 		// Only matters where XeFG would pick the XMX network itself
 		std::atomic_bool xmxNetwork = true;
-		// Which int8 wave matrices run the default network's heaviest layers, where the GPU has them
+		// Which int8 wave matrices, or on Vulkan dot products, run the default network's heaviest layers, where the GPU
+		// has them
 		std::atomic<WaveMatrices> waveMatrices = WaveMatrices::Auto;
 		// The dll's own kernels for whole parts of the default network (NetworkPort), on those wave matrices
 		std::atomic_bool networkPort = true;
@@ -43,9 +46,10 @@ namespace Plugin
 		// Depth and motion vectors that come at the back buffer's size go to XeFG at half of it per axis
 		// (FrameGenerator::CaptureHalf)
 		std::atomic_bool halfInputs = false;
-		// On vkd3d-proton, where its D3D12 has int8 wave matrices and its Vulkan device the network port's cooperative
-		// matrices: XeFG runs on a D3D12OnVk device over the Vulkan device (Exports.cpp). Off: on vkd3d-proton's D3D12.
-		// Where only one of the two has them XeFG runs there
+		// On vkd3d-proton, where its D3D12 has int8 wave matrices or the port's dot products and its Vulkan device the
+		// network port's cooperative matrices, or where the Vulkan device runs the port's int8 dot products: XeFG runs
+		// on a D3D12OnVk device over the Vulkan device (Exports.cpp). Off: on vkd3d-proton's D3D12. Otherwise XeFG runs
+		// where the matrices are
 		std::atomic_bool vkd3dVulkan = true;
 		// Not saved
 		std::atomic_bool debugLines = false;
@@ -65,8 +69,9 @@ namespace Plugin
 	// The same for the two ways to int8 wave matrices (WaveMatrix)
 	inline std::atomic<Xmx> amdIntrinsics = Xmx::Unknown;
 	inline std::atomic<Xmx> linAlg = Xmx::Unknown;
-	// and for Vulkan's int8 cooperative matrices, which the network port's kernels use there
+	// and for Vulkan's int8 cooperative matrices and either API's dot products, which the network port's kernels use
 	inline std::atomic<Xmx> cooperativeMatrices = Xmx::Unknown;
+	inline std::atomic<Xmx> dotProducts = Xmx::Unknown;
 	// Depth and motion vectors of the last real frame are ones Options::halfInputs applies to
 	inline std::atomic_bool halfInputsUsable = false;
 	// The game gave a HUDless color with its last real frame

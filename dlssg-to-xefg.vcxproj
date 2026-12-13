@@ -79,9 +79,11 @@
     <ClInclude Include="src\NGX.h" />
     <ClInclude Include="src\optiscaler_plugin.h" />
     <ClInclude Include="src\Plugin.h" />
+    <ClInclude Include="src\shaders\ShaderPack.h" />
     <ClInclude Include="src\Timing.h" />
     <ClInclude Include="src\Util.h" />
     <ClInclude Include="src\Vk.h" />
+    <ClInclude Include="src\Vkd3d.h" />
     <ClInclude Include="src\XeFG.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

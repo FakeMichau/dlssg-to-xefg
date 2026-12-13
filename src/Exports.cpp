@@ -1,11 +1,13 @@
 // The nvngx_dlssg exports. XeFG has no Vulkan API, on Vulkan it runs on D3D12OnVk, and so it does on vkd3d-proton
-// where that gets it the network port's cooperative matrix kernels
+// where that gets it the network port's cooperative matrix or int8 dot product kernels
 #include "D3D12OnVk.h"
 #include "FrameGenerator.h"
 #include "Log.h"
 #include "NetworkPort.h"
 #include "Plugin.h"
 #include "Util.h"
+#include "Vkd3d.h"
+#include "shaders/ShaderPack.h"
 
 #include <dxgi.h>
 
@@ -14,37 +16,6 @@
 #include <vector>
 
 #define NGX_EXPORT extern "C" __declspec(dllexport)
-
-// vkd3d-proton's window to the Vulkan objects behind its D3D12 ones (vkd3d_device_vkd3d_ext.idl)
-MIDL_INTERFACE("39da4e09-bd1c-4198-9fae-86bbe3be41fd")
-ID3D12DXVKInteropDevice : public IUnknown
-{
-	virtual HRESULT STDMETHODCALLTYPE GetDXGIAdapter(REFIID iid, void** object) = 0;
-	virtual HRESULT STDMETHODCALLTYPE GetInstanceExtensions(UINT* count, const char** extensions) = 0;
-	virtual HRESULT STDMETHODCALLTYPE GetDeviceExtensions(UINT* count, const char** extensions) = 0;
-	virtual HRESULT STDMETHODCALLTYPE GetDeviceFeatures(const VkPhysicalDeviceFeatures2** features) = 0;
-	virtual HRESULT STDMETHODCALLTYPE GetVulkanHandles(VkInstance* instance, VkPhysicalDevice* physicalDevice,
-		VkDevice* device) = 0;
-	virtual HRESULT STDMETHODCALLTYPE GetVulkanQueueInfo(ID3D12CommandQueue* queue, VkQueue* vkQueue, UINT32* family) = 0;
-	virtual void STDMETHODCALLTYPE GetVulkanImageLayout(ID3D12Resource* resource, D3D12_RESOURCE_STATES state,
-		VkImageLayout* layout) = 0;
-	virtual HRESULT STDMETHODCALLTYPE GetVulkanResourceInfo(ID3D12Resource* resource, UINT64* handle, UINT64* offset) = 0;
-	virtual HRESULT STDMETHODCALLTYPE LockCommandQueue(ID3D12CommandQueue* queue) = 0;
-	virtual HRESULT STDMETHODCALLTYPE UnlockCommandQueue(ID3D12CommandQueue* queue) = 0;
-};
-
-MIDL_INTERFACE("902d8115-59eb-4406-9518-fe00f991ee65")
-ID3D12DXVKInteropDevice1 : public ID3D12DXVKInteropDevice
-{
-	virtual HRESULT STDMETHODCALLTYPE GetVulkanResourceInfo1(ID3D12Resource* resource, UINT64* handle, UINT64* offset,
-		VkFormat* format) = 0;
-	virtual HRESULT STDMETHODCALLTYPE CreateInteropCommandQueue(const D3D12_COMMAND_QUEUE_DESC* desc, UINT32 family,
-		ID3D12CommandQueue** queue) = 0;
-	virtual HRESULT STDMETHODCALLTYPE CreateInteropCommandAllocator(D3D12_COMMAND_LIST_TYPE type, UINT32 family,
-		ID3D12CommandAllocator** allocator) = 0;
-	virtual HRESULT STDMETHODCALLTYPE BeginVkCommandBufferInterop(ID3D12CommandList* list, VkCommandBuffer* commandBuffer) = 0;
-	virtual HRESULT STDMETHODCALLTYPE EndVkCommandBufferInterop(ID3D12CommandList* list) = 0;
-};
 
 // The handle given out is ours, the caller hands it back untouched
 struct FeatureHandle : NGXHandle
@@ -62,6 +33,15 @@ struct FeatureHandle : NGXHandle
 // first CreateFeature, over the game's Vulkan device or vkd3d-proton's
 static D3D12OnVk::DeviceInfo vulkanInfo;
 static ComPtr<ID3D12Device> vulkanDevice;
+// vkd3d-proton's Vulkan device enabled what the port's dot product kernels need
+static bool vkd3dDots = false;
+
+// The D3D12OnVk device over vkd3d-proton's Vulkan device runs the port's dot products
+static bool Vkd3dDotProducts()
+{
+	return vulkanDevice && vkd3dDots &&
+		D3D12OnVk::IntegerDotProducts(vulkanDevice.Get()) == D3D12OnVk::DotProducts::Preferred;
+}
 
 static void ReleaseVulkanDevice()
 {
@@ -149,8 +129,10 @@ private:
 };
 
 // The D3D12OnVk device over vkd3d-proton's Vulkan device, for a D3D12 device that is vkd3d-proton's and whose Vulkan
-// device runs the network port's cooperative matrix kernels: XeFG's shaders are as fast through vkd3d-proton itself,
-// but its D3D12 has no int8 wave matrices. Null for every other device. DLSSG_TO_XEFG_VKD3D_INTEROP=0 turns it off
+// device runs the network port's cooperative matrix kernels, or its int8 dot product ones where the device prefers
+// those (RDNA2): XeFG's shaders are as fast through vkd3d-proton itself, but its D3D12 has no int8 wave matrices, only
+// the port's DXIL dot product kernels (WaveMatrix::Support::dots). Null for every other device.
+// DLSSG_TO_XEFG_VKD3D_INTEROP=0 turns it off
 static ID3D12Device* Vkd3dVulkanDevice(ID3D12Device* device, ComPtr<ID3D12DXVKInteropDevice1>& interop)
 {
 	char setting[8]{};
@@ -164,18 +146,12 @@ static ID3D12Device* Vkd3dVulkanDevice(ID3D12Device* device, ComPtr<ID3D12DXVKIn
 	}
 
 	D3D12OnVk::DeviceInfo info;
-	// The Vulkan entry points vkd3d-proton's handles are from: Wine's own on Wine, which it loads in place of the loader
-	auto vulkan = GetModuleHandleW(L"winevulkan.dll");
-	if (!vulkan)
-		vulkan = LoadLibraryW(L"vulkan-1.dll");
-
-	info.getInstanceProcAddr = vulkan ? reinterpret_cast<PFN_vkGetInstanceProcAddr>(
-		GetProcAddress(vulkan, "vkGetInstanceProcAddr")) : nullptr;
+	info.getInstanceProcAddr = Vkd3dGetInstanceProcAddr();
 
 	if (!info.getInstanceProcAddr || FAILED(interop->GetVulkanHandles(&info.instance, &info.physicalDevice, &info.device)) ||
 		!info.device)
 	{
-		Log::Warn("vkd3d-proton: no Vulkan handles (vulkan-1.dll {})", (const void*)vulkan);
+		Log::Warn("vkd3d-proton: no Vulkan handles (vkGetInstanceProcAddr {})", (const void*)info.getInstanceProcAddr);
 		interop.Reset();
 		return nullptr;
 	}
@@ -188,7 +164,7 @@ static ID3D12Device* Vkd3dVulkanDevice(ID3D12Device* device, ComPtr<ID3D12DXVKIn
 	{
 		// The device has to have enabled what the kernels use, which the GPU having it doesn't say
 		const VkPhysicalDeviceFeatures2* features = nullptr;
-		bool matrices = false, coordinates = false, subgroups = false;
+		bool matrices = false, coordinates = false, subgroups = false, dots = false;
 		interop->GetDeviceFeatures(&features);
 
 		for (auto next = static_cast<const VkBaseInStructure*>(features ? features->pNext : nullptr); next; next = next->pNext)
@@ -199,6 +175,11 @@ static ID3D12Device* Vkd3dVulkanDevice(ID3D12Device* device, ComPtr<ID3D12DXVKIn
 			{
 				auto f = reinterpret_cast<const VkPhysicalDeviceVulkan13Features*>(next);
 				subgroups = f->subgroupSizeControl && f->computeFullSubgroups;
+				dots = f->shaderIntegerDotProduct;
+			}
+			else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_8_FEATURES_KHR)
+			{
+				info.depthColorCopies = reinterpret_cast<const VkPhysicalDeviceMaintenance8FeaturesKHR*>(next)->maintenance8;
 			}
 			else if (next->sType == static_cast<VkStructureType>(1000659000))
 			{
@@ -226,19 +207,26 @@ static ID3D12Device* Vkd3dVulkanDevice(ID3D12Device* device, ComPtr<ID3D12DXVKIn
 
 		if (!enabled)
 			Log::Info("vkd3d-proton: cooperative matrix features not enabled on its device (matrices: {}, coordinates: {}, "
-				"subgroup size: {}), RADV takes them anyway", matrices, coordinates, subgroups);
+				"subgroup size: {}), RADV takes them anyway where the GPU has them; int8 dot products: {}", matrices,
+				coordinates, subgroups, dots);
+
+		// The dot product kernels (RADV): vkd3d-proton enables both wherever the GPU has them
+		vkd3dDots = dots && subgroups;
 
 		vulkanInfo = info;
 		vulkanDevice.Attach(D3D12OnVk::CreateDevice(vulkanInfo));
 	}
 
-	if (!vulkanDevice || !D3D12OnVk::CooperativeMatrices(vulkanDevice.Get()))
+	const bool cooperative = vulkanDevice && D3D12OnVk::CooperativeMatrices(vulkanDevice.Get());
+	const bool dotProducts = Vkd3dDotProducts();
+	if (!cooperative && !dotProducts)
 	{
 		interop.Reset();
 		return nullptr;
 	}
 
-	static const bool logged = (Log::Info("vkd3d-proton: XeFG can run on its Vulkan device, for cooperative matrices"), true);
+	static const bool logged = (Log::Info("vkd3d-proton: XeFG can run on its Vulkan device, for {}",
+		dotProducts ? "int8 dot products" : "cooperative matrices"), true);
 	return vulkanDevice.Get();
 }
 
@@ -254,21 +242,27 @@ static NGXResult Init()
 	return XeFG::Load() ? NGX_SUCCESS : NGX_FAIL_FEATURE_NOT_SUPPORTED;
 }
 
-// Where a feature on vkd3d-proton runs, by which side has int8 matrices to run XeFG's network on: only its Vulkan
-// device (cooperative matrices) there, only its D3D12 (AMD's intrinsics or LinAlg) or neither there, and with both the
-// tab's switch decides, which is only shown then
+// Where a feature on vkd3d-proton runs: on its Vulkan device where that runs the network port's cooperative matrix or
+// dot product kernels, unless the tab's switch, shown then, says its D3D12. That side runs XeFG's own shaders, or
+// AMD's intrinsics, LinAlg or the port's dot products (its DXIL kernels) where it has them
 static bool OnVkd3dVulkan(const FeatureHandle& feature)
 {
-	const bool vulkan = feature.interop && vulkanDevice && !NetworkPort::MatricesFailed();
-	const auto d3d12 = vulkan ? WaveMatrix::Prepare(feature.device.Get()) : WaveMatrix::Support{};
-	const bool both = d3d12.amdIntrinsics || d3d12.linAlg;
+	const bool dots = feature.interop && Vkd3dDotProducts();
+	const bool vulkan = feature.interop && vulkanDevice && (dots || !NetworkPort::MatricesFailed());
 
-	Plugin::vkd3dVulkanAvailable = both;
-	return vulkan && (!both || Plugin::options.vkd3dVulkan);
+	Plugin::vkd3dVulkanAvailable = vulkan;
+	return vulkan && Plugin::options.vkd3dVulkan;
 }
 
 static NGXResult CreateFrameGenerator(ID3D12Device* device, NGXHandle** handle)
 {
+	// The dll's own shaders, before anything creates a pipeline of them
+	if (!ShaderPack::Unpack())
+	{
+		Log::Error("The dll's shaders didn't unpack");
+		return NGX_FAIL_FEATURE_NOT_SUPPORTED;
+	}
+
 	static std::atomic_uint32_t nextId = 1;
 
 	// The XeFG context is created on the first evaluation, once the resources are known

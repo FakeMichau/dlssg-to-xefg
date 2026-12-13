@@ -615,36 +615,54 @@ static int32_t PickModel(ID3D12Device* device)
 }
 
 // int8 wave matrices only run the default network: on native D3D12 AMD's intrinsics or LinAlg, on Vulkan the network
-// port's cooperative matrix kernels
+// port's cooperative matrix kernels; or on both the port's int8 dot product kernels, ahead of those where the device
+// prefers them
 static WaveMatrix::Path PickWaveMatrix(ID3D12Device* device, int32_t model)
 {
 	using Plugin::Xmx;
 	using enum WaveMatrix::Path;
 
 	const bool cooperative = model == XeFGModel && D3D12OnVk::CooperativeMatrices(device);
+	const auto dot = model == XeFGModel ? D3D12OnVk::IntegerDotProducts(device) : D3D12OnVk::DotProducts::None;
 	const auto picked = Plugin::ForApi(Plugin::options.waveMatrices, D3D12OnVk::IsDevice(device));
 	Plugin::vulkan = D3D12OnVk::IsDevice(device);
 	Plugin::cooperativeMatrices = cooperative ? Xmx::Supported : Xmx::Unsupported;
+	Plugin::dotProducts = dot != D3D12OnVk::DotProducts::None ? Xmx::Supported : Xmx::Unsupported;
 
 	if (model != XeFGModel || D3D12OnVk::IsDevice(device))
 	{
 		Plugin::amdIntrinsics = Xmx::Unsupported;
 		Plugin::linAlg = Xmx::Unsupported;
-		return cooperative && picked != Plugin::WaveMatrices::Off ? CooperativeMatrix : None;
+		switch (picked)
+		{
+		case Plugin::WaveMatrices::Auto:
+			return dot == D3D12OnVk::DotProducts::Preferred ? DotProduct : cooperative ? CooperativeMatrix : None;
+		case Plugin::WaveMatrices::CooperativeMatrix:
+			return cooperative ? CooperativeMatrix : None;
+		case Plugin::WaveMatrices::DotProduct:
+			return dot != D3D12OnVk::DotProducts::None ? DotProduct : None;
+		default:
+			return None;
+		}
 	}
 
 	const auto support = WaveMatrix::Prepare(device);
+	const auto dots = support.dots.dots;
 	Plugin::amdIntrinsics = support.amdIntrinsics ? Xmx::Supported : Xmx::Unsupported;
 	Plugin::linAlg = support.linAlg ? Xmx::Supported : Xmx::Unsupported;
+	Plugin::dotProducts = dots != D3D12OnVk::DotProducts::None ? Xmx::Supported : Xmx::Unsupported;
 
 	switch (picked)
 	{
 	case Plugin::WaveMatrices::Auto:
-		return support.amdIntrinsics ? AmdIntrinsics : support.linAlg ? LinAlg : None;
+		return dots == D3D12OnVk::DotProducts::Preferred ? DotProduct : support.amdIntrinsics ? AmdIntrinsics
+			: support.linAlg ? LinAlg : None;
 	case Plugin::WaveMatrices::AmdIntrinsics:
 		return support.amdIntrinsics ? AmdIntrinsics : None;
 	case Plugin::WaveMatrices::LinAlg:
 		return support.linAlg ? LinAlg : None;
+	case Plugin::WaveMatrices::DotProduct:
+		return dots != D3D12OnVk::DotProducts::None ? DotProduct : None;
 	default:
 		return None;
 	}

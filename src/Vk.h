@@ -73,12 +73,18 @@ struct Vk
 	VK_DEVICE_FUNCTIONS(VK_MEMBER)
 #undef VK_MEMBER
 
-	void Load(PFN_vkGetInstanceProcAddr getInstanceProcAddr, VkInstance instance, VkDevice device,
-		PFN_vkGetDeviceProcAddr getDeviceProcAddr = nullptr)
+	// The instance functions only, for a physical device
+	void LoadInstance(PFN_vkGetInstanceProcAddr getInstanceProcAddr, VkInstance instance)
 	{
 #define VK_LOAD_INSTANCE(name) name = reinterpret_cast<PFN_##name>(getInstanceProcAddr(instance, #name));
 		VK_INSTANCE_FUNCTIONS(VK_LOAD_INSTANCE)
 #undef VK_LOAD_INSTANCE
+	}
+
+	void Load(PFN_vkGetInstanceProcAddr getInstanceProcAddr, VkInstance instance, VkDevice device,
+		PFN_vkGetDeviceProcAddr getDeviceProcAddr = nullptr)
+	{
+		LoadInstance(getInstanceProcAddr, instance);
 
 		if (!getDeviceProcAddr)
 			getDeviceProcAddr = reinterpret_cast<PFN_vkGetDeviceProcAddr>(getInstanceProcAddr(instance, "vkGetDeviceProcAddr"));

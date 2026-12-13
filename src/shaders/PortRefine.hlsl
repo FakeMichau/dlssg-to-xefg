@@ -2,13 +2,13 @@
 // PortCoarse.hlsl). XeFG's own resources are read and written through its descriptors, the port's buffers through root
 // views. Constants: words 0-11 are XeFG's root constants of the dispatch the kernel stands in for (c0, c1, c2), the
 // rest the port's.
-// KIND 1: XeFG's 16432, stride-2 3x3 conv of (warped features, 1/4 flow as int8, t) -> 32 channels, free layout out, on
-//         wave matrices (LINALG 0: AMD intrinsics, 1: SM 6.10).
+// KIND 0 / 1: XeFG's 16432, stride-2 3x3 conv of (warped features, 1/4 flow as int8, t) -> 32 channels, free layout
+//         out, on dot4 (0) or wave matrices (1, LINALG 0: AMD intrinsics, 1: SM 6.10).
 // KIND 3: XeFG's 5860, 1x1 head on (A + B) -> 16 channels, written as XeFG's 4-byte 2x pixel-shuffle cells.
 
 cbuffer Constants : register(b0) { uint4 c0, c1, c2; uint k0, k1, k2, k3; };
 
-#if KIND == 1
+#if KIND == 0 || KIND == 1
 
 ByteAddressBuffer Flow : register(t0);     // XeFG's 1/4 flow, halfs
 ByteAddressBuffer Features : register(t1); // XeFG's warped features
@@ -29,7 +29,8 @@ int RequantPosNeg(int v, int negScale, int clampV, uint posScale, uint shifts)
 }
 
 // XeFG: c0.x flow / feature row stride in pixels, c0.zw input size, c1.xy output size, c1.zw input offset, c2.x halfs
-// per flow pixel, c2.y / c2.z requantization, c2.w t. Ours: k0 output buffer width WP, k1 pixel tiles per row
+// per flow pixel, c2.y / c2.z requantization, c2.w t. Ours: k0 output buffer width WP, k1 (KIND 1) pixel tiles per
+// row
 uint Int8OfHalf(uint h) { return uint(clamp(int(f16tof32(h)), -128, 127)) & 0xFF; }
 
 // The 8 input bytes of output pixel (x, y) at tap (dy * 3 + dx): warped features, 5 flow halfs as int8, t. Zero
@@ -48,6 +49,39 @@ uint2 Input16432(uint x, uint y, uint tap)
 	}
 	return v;
 }
+
+#if KIND == 0
+
+// One thread per output pixel and block of 16 channels: dispatch (ceil(OW * OH / 64), 2, 1)
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+	const uint OW = c1.x, OH = c1.y;
+	if (id.x >= OW * OH)
+		return;
+	const uint x = id.x % OW, y = id.x / OW, cb = id.y;
+	uint2 v[9];
+	[unroll] for (uint tap = 0; tap < 9; tap++)
+		v[tap] = Input16432(x, y, tap);
+	uint4 o = 0;
+	[unroll] for (uint k = 0; k < 16; k++)
+	{
+		const uint oc = cb * 16 + k;
+		const int2 p = asint(Params.Load2(oc * 8));
+		int s = p.x;
+		[unroll] for (uint tap = 0; tap < 9; tap++)
+		{
+			const uint2 w = Wt.Load2((oc * 10 + tap) * 8);
+			s = dot4add_i8packed(v[tap].x, w.x, s);
+			s = dot4add_i8packed(v[tap].y, w.y, s);
+		}
+		o[k / 4] |= (uint(RequantPosNeg(s, p.y, 131072, c2.y, c2.z)) & 0xFF) << (8 * (k % 4));
+	}
+	Out.Store4(((cb * (OH + 2) + y + 1) * k0 + x + 1) * 16, o);
+}
+
+#else
 
 // A wave makes 16 pixels of a row x 32 channels (two 16x16 tiles), K = 5 steps of taps (2k, 2k + 1) x 8 bytes, tap 9
 // zero. Lane l builds B column l % 16 (its pixel), K half l / 16 = tap 2k + l / 16 from the inputs itself; A rows are
@@ -186,6 +220,8 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 			uint2(o[0], o[1]));
 	}
 }
+
+#endif
 
 #elif KIND == 3
 

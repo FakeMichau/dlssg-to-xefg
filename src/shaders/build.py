@@ -1,8 +1,12 @@
 """Compiles the dll's own shaders into headers: python src/shaders/build.py. The cs_6_6 shaders need dxc on PATH (e.g.
 the Vulkan SDK's), the Shader Model 6.10 LinAlg ones DXC 1.10.2611 or newer in DXC_SM610 (path to its dxc.exe), the
-Vulkan cooperative matrix ones (PortCoop.h) glslang and spirv-opt on PATH. The headers are committed, so building the dll doesn't
-need any of them."""
+Vulkan ones (PortCoop*.h, PortDot.h) glslang and spirv-opt on PATH. The headers are committed, so building the dll doesn't
+need any of them.
+
+The headers hold their SPIR-V packed, see ShaderPack.h: build.py --repack rewrites the headers with SPIR-V from the
+blobs they have (after a change to the packing), build.py --extract <header> <folder> writes a header's blobs as files."""
 import os, re, subprocess, sys, tempfile
+from concurrent.futures import ThreadPoolExecutor
 
 here = os.path.dirname(os.path.abspath(__file__))
 sm610 = os.environ.get("DXC_SM610")
@@ -75,6 +79,32 @@ coop_convs = {
     "Stride2In32": ["-DMT=1 -DNT=2 -DWAVES=2 -DKSPLIT=1", "-DMT=1 -DNT=4 -DWAVES=2 -DKSPLIT=1", "-DMT=1 -DNT=4 -DWAVES=2 -DKSPLIT=1"],
     "In64": ["-DMT=2 -DNT=2 -DWAVES=2 -DKSPLIT=1", "-DMT=2 -DNT=2 -DWAVES=2 -DKSPLIT=1", "-DMT=1 -DNT=4 -DWAVES=2 -DKSPLIT=1"],
 }
+# The 3x3 convs on int8 dot products (PortConvDot.comp) per layer, subgroup size (32, 64) and 1080p, 1440p, 4K,
+# measured best on an RX 9070 XT (dev/vk/dot_final.txt): OC / PX / WAVES / KSPLIT
+dot_layers = {"In224": (224, 224, 1), "Stride2In112": (112, 224, 2), "In64": (64, 64, 1), "Stride2In32": (32, 64, 2)}
+dot_convs = {
+    "In224": (["8/1/9/9", "8/1/9/9", "8/1/6/3"], ["8/1/9/9", "8/1/9/9", "8/1/6/3"]),
+    "Stride2In112": (["8/1/9/9", "8/1/9/9", "16/1/9/9"], ["8/1/9/9", "16/1/6/3", "16/1/6/3"]),
+    "In64": (["16/1/6/3", "16/1/3/3", "16/1/2/1"], ["16/1/3/3", "16/1/3/3", "16/1/2/1"]),
+    "Stride2In32": (["8/1/2/1", "8/1/2/1", "8/1/2/1"], ["8/1/1/1", "16/1/2/1", "16/1/2/1"]),
+}
+# The U-Net's convs on int8 dot products (PortUNetConvDot.comp) per subgroup size (32, 64) and 1080p, 1440p, 4K,
+# measured best on an RX 9070 XT (dev/vk/unet_dot_final.txt): oN OC, pN PX (1 if absent), wN WAVES, BN BSPLIT,
+# ON OSPLIT, tN TW, P PATCH, F the up layer's input computed in the conv (UP; else PortUNetUp.comp's pass first);
+# KSPLIT and UNROLL 1
+unet_dot_configs = {
+    32: ["o16w4P o16w4O2P o16w2P o8w4O2P o8p2w8B8P o8p2w4O2P o8p2w8B2O4P o8p4w4P o8p4w2P Fo16w4t16P o16p4w4P Fo16p2w4t16P",
+         "o16w4P o8w2P o16w4O2P o8w4O2P o8w8B8 o8p2w2P o8w2P o8p2w2P o8w4P Fo16w4t16P o16p2w2 o16p4w2P",
+         "o16w2P o16w4P o16w2P o8w4P o16p2w8B8P o16p4w4P o8p4w2P o16p4w4P o16p4w4P o16p4w4P o16p2w2P Fo16p4w4t16P"],
+    64: ["o16w2P o8w4O2P o16w4O2P o8w4P o8p2w8B8P o8p2w8B2O4P o8w4O2P Fo16w4O2t16P o8p2w2P Fo16p2w4t32 o16p2w4 Fo16p2w4t16",
+         "o16w2P o8w4O2P o8w4P o8w4O2P o8p2w8B8P o16w4O2P o8w4O2P Fo16w4O2t16P o16w4P Fo16p2w4t16 o16p2w2P Fo16p2w4t32",
+         "o16w4P o16w2P o16w4O2P o16w4O2P o8p4w8B2O4P o16p4w4O2P o16p4w4O2P Fo32w4t16P o16p2w2P Fo16p2w4t16 o16p2w4P "
+         "Fo16p2w4t32"],
+}
+# The DXIL kernels' (PortUNetConvDot.hlsl) picks where they differ, measured through vkd3d-proton on an RX 9070 XT
+# (dev/d3d12dot/unet_d3d12.py time): (subgroup size, size class, layer): config. 4K's layer 4 on wave32 takes 16.7 us
+# instead of the SPIR-V pick's 19.2
+unet_dot_dxil_configs = {(32, 2, 4): "o8p4w8B2O4P"}
 unet_configs["Coop"] = [
     "2/1/2/3 2/1/2/3 2/2/2/3 2/2/2/2 2/2/2/3 2/2/2/2 2/1/2/2 1/2/2/3 1/1/4/2 2/1/8/3 2/1/4/3 F8/1/4/1",
     "2/1/2/3 2/1/8/3 2/2/2/3 2/2/2/2 1/2/4/3 2/2/2/2 1/2/2/2 2/2/2/3 4/1/2/1 F8/1/2/1 2/1/2/1 F12/1/2/1",
@@ -131,6 +161,7 @@ headers = {
         "PortRefineInAgs": "-DKIND=1 -DLINALG=0", "PortRefineHead": "-DKIND=3",
     }),
     "PortRefineLinAlg.h": ("PortRefine.hlsl", "cs_6_10", sm610, {"PortRefineInLinAlg": "-DKIND=1 -DLINALG=1"}),
+    "PortRefineDot.h": ("PortRefine.hlsl", "cs_6_6", "dxc", {"PortRefineInDot": "-DKIND=0"}),
     "PortConvAgs.h": ("PortConv.hlsl", "cs_6_6", "dxc", port_convs("Ags", 0)),
     "PortConvLinAlg.h": ("PortConv.hlsl", "cs_6_10", sm610, port_convs("LinAlg", 1)),
     "PortUNetUp.h": ("PortUNetUp.hlsl", "cs_6_6", "dxc", {"PortUNetUp": "-DSKIP_TEX=0", "PortUNetUpTex": "-DSKIP_TEX=1"}),
@@ -155,16 +186,182 @@ for layout, defines in rdna3_defines.items():
 
 
 
+plain_array = re.compile(r"(alignas\(4\) )?inline constexpr uint8_t (\w+)\[\] = \{\n(.*?)\n\};", re.S)
+packed_array = re.compile(r"inline uint8_t (\w+)\[(\d+)\];")
+spirv_magic = bytes.fromhex("03022307")
+
+
+def hex_bytes(text):
+    return bytes(int(b, 16) for b in re.findall(r"0x([0-9A-F]{2})", text))
+
+
+def hex_lines(data):
+    return ["\t" + ", ".join(f"0x{b:02X}" for b in data[i:i + 24]) + "," for i in range(0, len(data), 24)]
+
+
+def lz_pack(raw):
+    """The stream ShaderPack::LzDecode reads: runs of [literal count][literals][match length][distance], the numbers as
+    7 bits per byte lowest first, a match length of 0 ending it. Bytes stay whole, there is no entropy coding. Matches
+    are the longest of the last 32 places a position's 4 bytes were at, unless the next position has a longer one"""
+    out, seen, at, literals, end = bytearray(), {}, 0, 0, len(raw)
+
+    def count(value):
+        while value >= 128:
+            out.append(value & 127 | 128)
+            value >>= 7
+        out.append(value)
+
+    def longest(at):
+        best, where = 0, 0
+        for old in reversed(seen.get(raw[at:at + 4], ())):
+            if raw[old + best:old + best + 1] == raw[at + best:at + best + 1]:
+                low, high = 0, end - at  # the common length, by halving
+                while low < high:
+                    mid = (low + high + 1) // 2
+                    low, high = (mid, high) if raw[old:old + mid] == raw[at:at + mid] else (low, mid - 1)
+                if low > best:
+                    best, where = low, old
+        return best, where
+
+    def remember(at):
+        places = seen.setdefault(raw[at:at + 4], [])
+        places.append(at)
+        if len(places) > 32:
+            del places[0]
+
+    def worth(length, distance):
+        # Bytes saved over literals: the match's numbers take 2 to 5
+        return length - 2 - (distance >= 128) - (distance >= 1 << 14) - (distance >= 1 << 21)
+
+    while at < end:
+        length, where = longest(at)
+        if worth(length, at - where) > 0:
+            remember(at)
+            ahead, there = longest(at + 1) if at + 1 < end else (0, 0)
+            if worth(ahead, at + 1 - there) > worth(length, at - where) + 1:
+                at, literals = at + 1, literals + 1
+                continue
+            count(literals)
+            out += raw[at - literals:at]
+            count(length)
+            count(at - where)
+            for inside in range(at + 1, at + length):
+                remember(inside)
+            at, literals = at + length, 0
+        else:
+            remember(at)
+            at, literals = at + 1, literals + 1
+    count(literals)
+    out += raw[end - literals:end]
+    count(0)
+    return bytes(out)
+
+
+def lz_unpack(stream):
+    out, at = bytearray(), 0
+
+    def count():
+        nonlocal at
+        value, shift = 0, 0
+        while True:
+            byte = stream[at]
+            at += 1
+            value |= (byte & 127) << shift
+            shift += 7
+            if byte < 128:
+                return value
+
+    while True:
+        literals = count()
+        out += stream[at:at + literals]
+        at += literals
+        length = count()
+        if not length:
+            assert at == len(stream)
+            return bytes(out)
+        distance = count()
+        for _ in range(length):
+            out.append(out[-distance])
+
+
+def packed(header, text):
+    """A header's text with its SPIR-V arrays as zero-filled ones and their bytes in one pack at its end, see
+    ShaderPack.h. DXIL stays as it is: its bitcode has little to find for a packing that leaves bytes whole"""
+    blobs = []
+
+    def declare(match):
+        data = hex_bytes(match[3])
+        if data[:4] != spirv_magic:
+            return match[0]
+        blobs.append((match[2], data))
+        return f"{match[1] or ''}inline uint8_t {match[2]}[{len(data)}];"
+
+    text = plain_array.sub(declare, text)
+    if not blobs:
+        return text
+    stem = os.path.splitext(header)[0]
+    raw = b"".join(data for _, data in blobs)
+    stream = lz_pack(raw)
+    assert lz_unpack(stream) == raw
+    text = text.replace("#pragma once\n", '#pragma once\n#include "ShaderPack.h"\n', 1)
+    lines = [f"// The zero-filled arrays above, one after another: {len(raw)} bytes", f"inline constexpr uint8_t {stem}Packed[] = {{"]
+    lines += hex_lines(stream) + ["};", f"inline constexpr ShaderPack::Entry {stem}Entries[] = {{"]
+    lines += [f"\t{{ {name}, sizeof({name}) }}," for name, _ in blobs]
+    lines += ["};", f"inline const ShaderPack::Pack {stem}Pack{{ {stem}Packed, sizeof({stem}Packed), {stem}Entries, {len(blobs)} }};", ""]
+    return text.rstrip("\n") + "\n\n" + "\n".join(lines)
+
+
+def unpacked(header, text):
+    """The header's text with plain arrays only"""
+    stem = os.path.splitext(header)[0]
+    stream = re.search(rf"uint8_t {stem}Packed\[\] = \{{(.*?)\}};", text, re.S)
+    if not stream:
+        return text
+    raw, at = lz_unpack(hex_bytes(stream[1])), 0
+    text = re.sub(r'#include "ShaderPack.h"\n|\n// The zero-filled arrays above, one after another.*', "", text, flags=re.S)
+
+    def restore(match):
+        nonlocal at
+        at += int(match[2])
+        return "\n".join(array(match[1], raw[at - int(match[2]):at])[:-1])
+
+    text = packed_array.sub(restore, text)
+    assert at == len(raw)
+    return text.rstrip("\n") + "\n"
+
+
+def read_blobs(header):
+    """The blobs of a written header by array name, in its order"""
+    text = unpacked(header, open(os.path.join(here, header)).read())
+    return {name: hex_bytes(body) for _, name, body in plain_array.findall(text)}
+
+
+def write_header(header, lines):
+    open(os.path.join(here, header), "w", newline="\n").write(packed(header, "\n".join(lines)))
+    print("wrote", os.path.join(here, header))
+
+
 def array(name, data, comment=None, aligned=False):
     lines = [f"// {comment}"] if comment else []
     lines.append(f"{'alignas(4) ' if aligned else ''}inline constexpr uint8_t {name}[] = {{")
-    lines += ["\t" + ", ".join(f"0x{b:02X}" for b in data[i:i + 24]) + "," for i in range(0, len(data), 24)]
-    return lines + ["};", ""]
+    return lines + hex_lines(data) + ["};", ""]
 
 
 # The cooperative matrix kernels for AMD's other layout (RDNA3, see PortMatrix.glsl) take the first one's tile
 # configurations; "Rdna3Emu" ones get that layout's elements by shuffles, to check them on a GPU with the first
 coop_layouts = {"": "", "Rdna3": "-DRDNA3=1", "Rdna3Emu": "-DRDNA3=1 -DEMULATE_RDNA3=1"}
+
+
+def unet_rs(d):
+    """The root signature of a U-Net conv kernel for Vulkan with defines d (strings)"""
+    rs = "RootConstants(num32BitConstants=12, b0), UAV(u1), SRV(t1), SRV(t2), SRV(t3), UAV(u0)"
+    if d["IN_TEX"] == "1" or d["SKIP_TEX"] == "1":
+        rs += ", DescriptorTable(SRV(t4))"
+    elif d["UP"] == "1":
+        rs += ", UAV(u2)"
+    if d["OUT_TEX"] == "1":
+        rs += ", DescriptorTable(UAV(u3))"
+    return rs
 
 
 def coop_header(layout=""):
@@ -181,14 +378,7 @@ def coop_header(layout=""):
                                       "DescriptorTable(SRV(t0)), DescriptorTable(SRV(t1)), SRV(t2), SRV(t3), UAV(u0)")
     unet, table = unet_convs(path, 0, configs_of="Coop")
     for name, defines in unet.items():
-        d = dict(x[2:].split("=") for x in defines.split())
-        rs = "RootConstants(num32BitConstants=12, b0), UAV(u1), SRV(t1), SRV(t2), SRV(t3), UAV(u0)"
-        if d["IN_TEX"] == "1" or d["SKIP_TEX"] == "1":
-            rs += ", DescriptorTable(SRV(t4))"
-        elif d["UP"] == "1":
-            rs += ", UAV(u2)"
-        if d["OUT_TEX"] == "1":
-            rs += ", DescriptorTable(UAV(u3))"
+        rs = unet_rs(dict(x[2:].split("=") for x in defines.split()))
         defines = " ".join(x for x in defines.split() if "LINALG" not in x and "KSPLIT" not in x)
         kernels[name] = ("PortUNetConv.comp", f"{defines} {extra}".rstrip(), rs)
     # The same for every layout
@@ -210,8 +400,8 @@ def coop_header(layout=""):
     # a layout's that don't read their own elements, which PortCoop.h has
     seen = {}
     if layout:
-        for known, body in re.findall(r"uint8_t (\w+)\[\] = \{(.*?)\};", open(os.path.join(here, "PortCoop.h")).read(), re.S):
-            seen.setdefault(bytes(int(b, 16) for b in re.findall(r"0x([0-9A-F]{2})", body)), known)
+        for known, data in read_blobs("PortCoop.h").items():
+            seen.setdefault(data, known)
     with tempfile.TemporaryDirectory() as tmp:
         for rs, signature in signatures.items() if not layout else ():
             src, blob = os.path.join(tmp, "rs.hlsl"), os.path.join(tmp, "rs.bin")
@@ -247,14 +437,180 @@ def coop_header(layout=""):
             row.append(f"{{ {name}, sizeof({name}), {d['MT']}, {d['NT']}, {d['WAVES']}, {d['KSPLIT']} }}")
         out.append("\t{ " + ", ".join(row) + " },")
     out += ["};", ""] + table
-    open(os.path.join(here, f"PortCoop{layout}.h"), "w", newline="\n").write("\n".join(out))
-    print("wrote", os.path.join(here, f"PortCoop{layout}.h"))
+    write_header(f"PortCoop{layout}.h", out)
 
+
+def unet_dot_pick(i, config, lanes):
+    """U-Net layer i's config of unet_dot_configs -> its kernel's defines and the rest of its PortUNetDotVariant"""
+    c = {k: int(v) for k, v in re.findall(r"([opwBOt])(\d+)", config)}
+    fused, patch = config.startswith("F"), "P" in config
+    oc, px, waves, bsplit, osplit = (c.get(k, 1) for k in "opwBO")
+    tw = c.get("t", 0)
+    cin, cout, kind, lo = unet_layers[i]
+    d = {"CIN": cin, "COUT": cout, "POOL": int(kind == "pool"), "IN_TEX": int(i == 0), "OUT_TEX": int(i == 11),
+         "UP": int(fused), "SKIP_TEX": int(fused and i == 11), "LO": lo, "LANES": lanes, "OC": oc, "PX": px,
+         "WAVES": waves, "BSPLIT": bsplit, "OSPLIT": osplit, "PATCH": int(patch), "TW": tw}
+    return d, f"{oc}, {px}, {lanes}, {waves}, {osplit}, {bsplit}, {tw}, {str(patch).lower()}, {str(fused).lower()}"
+
+
+def dot_header():
+    """PortDot.h: the port's 3x3 convs and U-Net convs on int8 dot products for D3D12OnVk as SPIR-V, written against
+    the cooperative matrix kernels' root signatures (PortCoop.h's), and the tables NetworkPort.cpp dispatches them by:
+    per kernel the defines its group count depends on, LANES being the subgroup size its pipeline needs"""
+    coop = open(os.path.join(here, "PortCoop.h")).read()
+    signature = lambda rs: re.search(rf"// {re.escape(rs)}\ninline constexpr uint8_t (\w+)\[\]", coop).group(1)
+    out = ["// Generated by build.py from PortConvDot.comp and PortUNetConvDot.comp, don't edit", "#pragma once",
+           "#include <cstddef>", "#include <cstdint>", '#include "PortCoop.h"', ""]
+    seen, compiled, kernels = {}, {}, []
+
+    def kernel(comp, defines, lanes, name, rs, optimize=True):
+        """The kernel's array name. Kernels with the same code and subgroup size are one array: the subgroup size of a
+        pipeline is the one of its array's table entries"""
+        nonlocal out
+        if (comp, defines) in compiled:
+            return compiled[comp, defines]
+        spv = os.path.join(tmp, "cs.spv")
+        subprocess.run(["glslang", "-V", "--quiet", "--target-env", "vulkan1.3", "-g0", "-I" + here] + defines.split()
+                       + ["-o", spv, os.path.join(here, comp)], check=True)
+        if optimize:
+            subprocess.run(["spirv-opt", "-O", spv, "-o", spv], check=True)
+        data = (lanes, open(spv, "rb").read())
+        if data in seen:
+            out += [f"// {comp} {defines}", f"inline constexpr auto& {name} = {seen[data]};", ""]
+        else:
+            seen[data] = name
+            kernels.append((name, signature(rs)))
+            out += array(name, data[1], f"{comp} {defines}", True)
+        compiled[comp, defines] = name
+        return name
+
+    convs, unet = [], []
+    with tempfile.TemporaryDirectory() as tmp:
+        for lanes, wave in ((32, 0), (64, 1)):
+            rows = []
+            for layer, (cin, cout, stride) in dot_layers.items():
+                row = []
+                for size, config in zip(port_configs, dot_convs[layer][wave]):
+                    oc, px, waves, ksplit = map(int, config.split("/"))
+                    defines = (f"-DCIN={cin} -DCOUT={cout} -DSTRIDE={stride} -DLANES={lanes} -DOC={oc} -DPX={px} "
+                               f"-DWAVES={waves} -DKSPLIT={ksplit}")
+                    name = kernel("PortConvDot.comp", defines, lanes, f"PortConvDot{lanes}{layer}{size}",
+                                  "RootConstants(num32BitConstants=12, b0), UAV(u1), SRV(t1), SRV(t2), UAV(u0)")
+                    row.append(f"{{ {name}, sizeof({name}), {oc}, {px}, {lanes}, {waves}, {ksplit} }}")
+                rows.append("\t\t{ " + ", ".join(row) + " },")
+            convs += ["\t{"] + rows + ["\t},"]
+
+            rows = []
+            for configs in unet_dot_configs[lanes]:
+                row = []
+                for i, config in enumerate(configs.split()):
+                    d, entry = unet_dot_pick(i, config, lanes)
+                    defines = " ".join(f"-D{k}={v}" for k, v in d.items())
+                    # Without spirv-opt: it runs out of memory (over 8 GB) on the PATCH variants, and the driver
+                    # unrolls the loops itself, so the others' code is no better with it
+                    unet_names = [n for (comp, _), n in compiled.items() if comp == "PortUNetConvDot.comp"]
+                    name = kernel("PortUNetConvDot.comp", defines, lanes, f"PortUNetDot{lanes}_{len(unet_names)}",
+                                  unet_rs({k: str(v) for k, v in d.items()}), optimize=False)
+                    row.append(f"{{ {name}, sizeof({name}), {entry} }}")
+                rows.append("\t\t{ " + ", ".join(row) + " },")
+            unet += ["\t{"] + rows + ["\t},"]
+    out += ["// A kernel's root signature", "inline constexpr PortCoopKernel PortDotKernels[] = {"]
+    out += [f"\t{{ {name}, {rs}, sizeof({rs}) }}," for name, rs in kernels]
+    out += ["};", "", "// A 3x3 conv kernel on dot products and the defines its dispatch depends on, LANES its subgroup size",
+            "struct PortDotConv { const uint8_t* blob; size_t size; uint32_t OC, PX, LANES, WAVES, KSPLIT; };", "",
+            "// [subgroups of 32, of 64][In224, Stride2In112, In64, Stride2In32][1080p, 1440p, 4K]",
+            "inline constexpr PortDotConv PortDotConvs[2][4][3] = {"] + convs + ["};", ""]
+    out += ["// A U-Net conv kernel on dot products and the defines its dispatch depends on (PortUNetConvDot.comp), LANES",
+            "// its subgroup size; fused: the up layer's input computed in the conv",
+            "struct PortUNetDotVariant { const uint8_t* blob; size_t size; uint32_t OC, PX, LANES, WAVES, OSPLIT, BSPLIT, TW; "
+            "bool patch, fused; };", "",
+            "// [subgroups of 32, of 64][1080p, 1440p, 4K][layer]",
+            "inline constexpr PortUNetDotVariant PortUNetDotLayers[2][3][12] = {"] + unet + ["};", ""]
+    write_header("PortDot.h", out)
+
+
+def dxil(dxc, target, hlsl, defines):
+    """hlsl compiled with defines, the DXIL container's bytes"""
+    with tempfile.TemporaryDirectory() as tmp:
+        blob = os.path.join(tmp, "cs.dxil")
+        subprocess.run([dxc, "-nologo", "-T", target, "-E", "main", "-O3", "-HV", "2021", "-Qstrip_debug",
+                        "-Qstrip_reflect"] + defines.split() + ["-Fo", blob, os.path.join(here, hlsl)], check=True)
+        return open(blob, "rb").read()
+
+
+def dot_dxil_header():
+    """PortDotDxil.h: PortDot.h's kernels as DXIL for D3D12 (PortConvDot.hlsl and PortUNetConvDot.hlsl, Shader Model 6.6
+    with the wave size and root signature in the blob) and their tables, in PortDot.h's structs. The same picks but
+    unet_dot_dxil_configs'. Kernels with the same code are one array. dxc takes up to a minute for one, so they're
+    compiled 8 at a time"""
+    jobs = {}  # (hlsl, defines): array name, in the order of the tables
+    convs, unet = [], []
+    for lanes, wave in ((32, 0), (64, 1)):
+        rows = []
+        for layer, (cin, cout, stride) in dot_layers.items():
+            row = []
+            for size, config in zip(port_configs, dot_convs[layer][wave]):
+                oc, px, waves, ksplit = map(int, config.split("/"))
+                defines = (f"-DCIN={cin} -DCOUT={cout} -DSTRIDE={stride} -DLANES={lanes} -DOC={oc} -DPX={px} "
+                           f"-DWAVES={waves} -DKSPLIT={ksplit}")
+                name = jobs.setdefault(("PortConvDot.hlsl", defines), f"PortConvDotDxil{lanes}{layer}{size}")
+                row.append(f"{{ {name}, sizeof({name}), {oc}, {px}, {lanes}, {waves}, {ksplit} }}")
+            rows.append("\t\t{ " + ", ".join(row) + " },")
+        convs += ["\t{"] + rows + ["\t},"]
+
+        rows = []
+        for size, configs in enumerate(unet_dot_configs[lanes]):
+            row = []
+            for i, config in enumerate(configs.split()):
+                d, entry = unet_dot_pick(i, unet_dot_dxil_configs.get((lanes, size, i), config), lanes)
+                defines = " ".join(f"-D{k}={v}" for k, v in d.items())
+                count = sum(hlsl == "PortUNetConvDot.hlsl" for hlsl, _ in jobs)
+                name = jobs.setdefault(("PortUNetConvDot.hlsl", defines), f"PortUNetDotDxil{lanes}_{count}")
+                row.append(f"{{ {name}, sizeof({name}), {entry} }}")
+            rows.append("\t\t{ " + ", ".join(row) + " },")
+        unet += ["\t{"] + rows + ["\t},"]
+
+    with ThreadPoolExecutor(8) as pool:
+        blobs = list(pool.map(lambda job: dxil("dxc", "cs_6_6", *job), jobs))
+
+    out = ["// Generated by build.py from PortConvDot.hlsl and PortUNetConvDot.hlsl, don't edit", "#pragma once",
+           "#include <cstdint>", '#include "PortDot.h"', ""]
+    seen = {}
+    for ((hlsl, defines), name), data in zip(jobs.items(), blobs):
+        out.append(f"// {hlsl} {defines}")
+        if data in seen:
+            out += [f"inline constexpr auto& {name} = {seen[data]};", ""]
+            continue
+        seen[data] = name
+        out += array(name, data)
+    out += ["// [subgroups of 32, of 64][In224, Stride2In112, In64, Stride2In32][1080p, 1440p, 4K]",
+            "inline constexpr PortDotConv PortDotDxilConvs[2][4][3] = {"] + convs + ["};", ""]
+    out += ["// [subgroups of 32, of 64][1080p, 1440p, 4K][layer]",
+            "inline constexpr PortUNetDotVariant PortUNetDotDxilLayers[2][3][12] = {"] + unet + ["};", ""]
+    write_header("PortDotDxil.h", out)
+
+
+if sys.argv[1:2] == ["--repack"]:
+    for header in sorted(os.listdir(here)):
+        if header.endswith(".h") and header != "ShaderPack.h":
+            text = unpacked(header, open(os.path.join(here, header)).read())
+            if packed(header, text) != text:
+                write_header(header, [text.rstrip("\n"), ""])
+    sys.exit()
+if sys.argv[1:2] == ["--extract"]:
+    os.makedirs(sys.argv[3], exist_ok=True)
+    for name, data in read_blobs(sys.argv[2]).items():
+        open(os.path.join(sys.argv[3], name + ".bin"), "wb").write(data)
+    sys.exit()
 
 only = sys.argv[1:]
 for layout in coop_layouts:
     if not only or f"PortCoop{layout}.h" in only:
         coop_header(layout)
+if not only or "PortDot.h" in only:
+    dot_header()
+if not only or "PortDotDxil.h" in only:
+    dot_dxil_header()
 for header, (hlsl, target, dxc, variants, *extra) in headers.items():
     if only and header not in only:
         continue
@@ -262,17 +618,8 @@ for header, (hlsl, target, dxc, variants, *extra) in headers.items():
         sys.exit(f"{header} needs DXC 1.10.2611 or newer, set DXC_SM610 to its dxc.exe")
     out = [f"// Generated by build.py from {hlsl}, don't edit", "#pragma once", "#include <cstdint>", ""]
     for name, defines in variants.items():
-        with tempfile.TemporaryDirectory() as tmp:
-            blob = os.path.join(tmp, "cs.dxil")
-            subprocess.run([dxc, "-nologo", "-T", target, "-E", "main", "-O3", "-HV", "2021", "-Qstrip_debug",
-                            "-Qstrip_reflect"] + defines.split() + ["-Fo", blob, os.path.join(here, hlsl)], check=True)
-            data = open(blob, "rb").read()
+        data = dxil(dxc, target, hlsl, defines)
         out.append(f"// {defines}")
-        out.append(f"inline constexpr uint8_t {name}[] = {{")
-        for i in range(0, len(data), 24):
-            out.append("\t" + ", ".join(f"0x{b:02X}" for b in data[i:i + 24]) + ",")
-        out.append("};")
-        out.append("")
+        out += array(name, data)
     out += extra[0] if extra else []
-    open(os.path.join(here, header), "w", newline="\n").write("\n".join(out))
-    print("wrote", os.path.join(here, header))
+    write_header(header, out)

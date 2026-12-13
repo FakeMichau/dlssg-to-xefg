@@ -1,4 +1,5 @@
 #include "NetworkPort.h"
+#include "D3D12OnVk.h"
 #include "D3D12Vtables.h"
 #include "Log.h"
 #include "Util.h"
@@ -8,7 +9,10 @@
 #include "shaders/PortConvAgs.h"
 #include "shaders/PortConvLinAlg.h"
 #include "shaders/PortConvRdna3.h"
+#include "shaders/PortDot.h"
+#include "shaders/PortDotDxil.h"
 #include "shaders/PortRefine.h"
+#include "shaders/PortRefineDot.h"
 #include "shaders/PortRefineLinAlg.h"
 #include "shaders/PortRefineRdna3.h"
 #include "shaders/PortUNetAgs.h"
@@ -171,7 +175,13 @@ namespace
 	}
 	constexpr const char* PathName(Path path)
 	{
-		return path == Path::LinAlg ? "LinAlg" : path == Path::CooperativeMatrix ? "cooperative matrices" : "AMD intrinsics";
+		return path == Path::LinAlg ? "LinAlg" : path == Path::CooperativeMatrix ? "cooperative matrices"
+			: path == Path::DotProduct ? "int8 dot products" : "AMD intrinsics";
+	}
+	// The parts the port's kernels run on a path: every part on every path but None
+	constexpr bool Ports(Path path, uint32_t)
+	{
+		return path != Path::None;
 	}
 	constexpr const char* PartNames[Parts] = { "coarse flow net", "refinement flow net", "fusion U-Net" };
 	constexpr const char* LayerNames[] = { "CoarseIn", "CoarseDown", "CoarseConv", "CoarseHead", "RefineIn", "RefineDown",
@@ -355,6 +365,8 @@ namespace
 		MatrixTest matrixTest = MatrixTest::NotRun;
 		MatrixLayout matrixLayout = MatrixLayout::Rdna4;
 		uint32_t matrixTestFrames = 0;            // recordings since the test's
+		uint32_t dotTable = 0;                    // PortDotConvs' for the device's subgroup size: 0 for 32, 1 for 64
+		bool dxilDots = false;                    // the dot product kernels are DXIL (PortDotDxil.h), not SPIR-V
 		Part coarse, refine, unet;
 		std::vector<ComPtr<ID3D12Resource>> retired; // tensors of other sizes, maybe still in flight
 		bool failed = false;
@@ -425,6 +437,7 @@ namespace
 			};
 		find(PortCoopKernels);
 		find(PortCoopRdna3Kernels);
+		find(PortDotKernels);
 #ifdef WMMA_EMULATION
 		find(PortCoopRdna3EmuKernels);
 #endif
@@ -566,9 +579,11 @@ namespace
 		return pixels <= 700000 ? 0 : pixels <= 1500000 ? 1 : 2;
 	}
 
+	// The dot product kernels have no MT and NT but OC, PX and LANES (PortConvDot.comp)
 	struct ConvConfig
 	{
 		uint32_t MT, NT, WAVES, KSPLIT;
+		uint32_t OC = 0, PX = 0, LANES = 0;
 	};
 
 	// The cooperative matrix kernels of the layout the self-test found
@@ -602,6 +617,11 @@ namespace
 		}
 	}
 
+	const PortDotConv& DotConv(ConvKind kind, int sizeClass)
+	{
+		return (port.dxilDots ? PortDotDxilConvs : PortDotConvs)[port.dotTable][int(kind)][sizeClass];
+	}
+
 	// As build.py compiles them
 	ConvConfig Config(Path path, ConvKind kind, int sizeClass)
 	{
@@ -609,6 +629,11 @@ namespace
 		{
 			const auto& conv = CoopConv(kind, sizeClass);
 			return { conv.MT, conv.NT, conv.WAVES, conv.KSPLIT };
+		}
+		if (path == Path::DotProduct)
+		{
+			const auto& conv = DotConv(kind, sizeClass);
+			return { 0, 0, conv.WAVES, conv.KSPLIT, conv.OC, conv.PX, conv.LANES };
 		}
 
 		const bool linAlg = path == Path::LinAlg;
@@ -645,6 +670,8 @@ namespace
 			return linAlg[int(kind)][sizeClass];
 		if (path == Path::CooperativeMatrix)
 			return { CoopConv(kind, sizeClass).blob, CoopConv(kind, sizeClass).size };
+		if (path == Path::DotProduct)
+			return { DotConv(kind, sizeClass).blob, DotConv(kind, sizeClass).size };
 		switch (WaveMatrix::Layout())
 		{
 		case WaveMatrix::AmdLayout::Rdna3:
@@ -707,6 +734,19 @@ namespace
 		}
 	}
 
+	// PortUNetConvDot.comp's (and .hlsl's) groups along x for outW x outH output pixels (its header comment)
+	uint32_t UNetDotGroups(const PortUNetDotVariant& v, uint32_t outW, uint32_t outH)
+	{
+		const auto up = [](uint32_t a, uint32_t b) { return (a + b - 1) / b; };
+		const uint32_t threads = v.LANES * v.WAVES / (v.OSPLIT * v.BSPLIT);
+		if (v.TW)
+		{
+			const uint32_t tileW = v.patch ? v.TW * v.PX : v.TW, tileH = v.patch ? threads / v.TW : threads * v.PX / v.TW;
+			return up(outW, tileW) * up(outH, tileH);
+		}
+		return v.patch ? up(up(outW, v.PX) * outH, threads) : up(outW * outH, threads * v.PX);
+	}
+
 	// Moves the port to a device. Its kernels come from the worker as they're needed (Ready)
 	bool Prepare(ID3D12Device* device)
 	{
@@ -717,6 +757,9 @@ namespace
 		port.device = device;
 		generation++;
 		port.increment = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+		// The dot product kernels: SPIR-V on D3D12OnVk, DXIL on the others, of the device's subgroup or wave size
+		port.dxilDots = !D3D12OnVk::IsDevice(device);
+		port.dotTable = (port.dxilDots ? WaveMatrix::DotWaveSize() : D3D12OnVk::DotSubgroupSize(device)) == 64;
 		if (!(port.magic = CreateBuffer(4096)))
 		{
 			port.failed = true;
@@ -897,13 +940,14 @@ namespace
 		part.repacked = true;
 	}
 
-	// One of the port's 3x3 convs (PortConv.hlsl) from tensor src to dst, UAV barrier after it
+	// One of the port's 3x3 convs (PortConv.hlsl, PortConvDot.comp / .hlsl) from tensor src to dst, UAV barrier after it
 	void RecordConv(ID3D12GraphicsCommandList* list, Path path, const Kernel& kernel, const ConvConfig& cfg,
 		const Tensor& src, const Tensor& dst, ID3D12Resource* weights, ID3D12Resource* params, uint32_t posScale,
 		uint32_t shifts, uint32_t clamp)
 	{
 		Use(list, kernel);
-		const uint32_t unitsX = ((dst.width + 15) / 16 + cfg.MT - 1) / cfg.MT;
+		const bool dot = path == Path::DotProduct;
+		const uint32_t unitsX = dot ? 0 : ((dst.width + 15) / 16 + cfg.MT - 1) / cfg.MT;
 		const uint32_t k[12] = { dst.width, dst.height, dst.padded, posScale, shifts, unitsX, src.height, src.padded,
 			clamp, 0, 0, 0 };
 		setConstants(list, 0, 12, k, 0);
@@ -913,8 +957,17 @@ namespace
 		setUav(list, 4, dst.buffer->GetGPUVirtualAddress());
 		if (path == Path::AmdIntrinsics)
 			setUav(list, 5, port.magic->GetGPUVirtualAddress());
-		const uint32_t perGroup = cfg.WAVES / cfg.KSPLIT;
-		dispatch(list, (unitsX * dst.height + perGroup - 1) / perGroup, dst.channels / 16 / cfg.NT, 1);
+		if (dot)
+		{
+			// Pixels of the row-major image and OC output channels per group
+			const uint32_t pixels = cfg.LANES * cfg.WAVES / cfg.KSPLIT * cfg.PX;
+			dispatch(list, (dst.width * dst.height + pixels - 1) / pixels, dst.channels / cfg.OC, 1);
+		}
+		else
+		{
+			const uint32_t perGroup = cfg.WAVES / cfg.KSPLIT;
+			dispatch(list, (unitsX * dst.height + perGroup - 1) / perGroup, dst.channels / 16 / cfg.NT, 1);
+		}
 		UavBarrier(list);
 	}
 
@@ -1013,7 +1066,7 @@ namespace
 		dispatch(list, (w0 * h0 + 63) / 64, 128 / 16, 1);
 		UavBarrier(list);
 
-		// 11764 and 12068 x6: 3x3 convs on wave matrices
+		// 11764 and 12068 x6: 3x3 convs on wave matrices or dot products
 		for (uint32_t i = 1; i < 8; i++)
 			RecordConv(list, r.path, K(i == 1 ? convDown.data : conv.data),
 				Config(r.path, i == 1 ? ConvKind::Stride2In112 : ConvKind::In224, sizeClass), t[i - 1], t[i],
@@ -1083,8 +1136,8 @@ namespace
 				return Result::Failed;
 
 		const int sizeClass = RefineSizeClass(w1);
-		const Blob in = r.path == Path::LinAlg ? B(PortRefineInLinAlg)
-			: r.path == Path::CooperativeMatrix ? CoopRefineIn() : RefineInBlob();
+		const Blob in = r.path == Path::LinAlg ? B(PortRefineInLinAlg) : r.path == Path::CooperativeMatrix ? CoopRefineIn()
+			: r.path == Path::DotProduct ? B(PortRefineInDot) : RefineInBlob();
 		const Blob convDown = ConvBlob(r.path, ConvKind::Stride2In32, sizeClass);
 		const Blob conv = ConvBlob(r.path, ConvKind::In64, sizeClass);
 		if (!Ready(device.Get(), { B(PortRefineHead), B(PortRepack16432), B(PortRepackConv), B(PortRepackParams), in,
@@ -1112,7 +1165,8 @@ namespace
 
 		UavBarrier(list);
 
-		// 16432: warped features + 1/4 flow + t -> 32 channels, on wave matrices
+		// 16432: warped features + 1/4 flow + t -> 32 channels, on wave matrices or (one thread per pixel and 16
+		// channels) dot products
 		Use(list, K(in.data));
 		uint32_t c0[16] = {};
 		std::copy_n(k0.begin(), 12, c0);
@@ -1125,7 +1179,10 @@ namespace
 		setUav(list, 5, t[0].buffer->GetGPUVirtualAddress());
 		if (r.path == Path::AmdIntrinsics)
 			setUav(list, 6, port.magic->GetGPUVirtualAddress());
-		dispatch(list, (c0[13] * h0 + 3) / 4, 1, 1);
+		if (r.path == Path::DotProduct)
+			dispatch(list, (w0 * h0 + 63) / 64, 32 / 16, 1);
+		else
+			dispatch(list, (c0[13] * h0 + 3) / 4, 1, 1);
 		UavBarrier(list);
 
 		// 20336 and 20832 x6
@@ -1213,7 +1270,13 @@ namespace
 		// layer's input size for the pooling ones and the output size for the others
 		const uint32_t W = (*k[0])[0], H = (*k[0])[1];
 		const int sizeClass = UNetSizeClass(W, H);
+		const bool dot = r.path == Path::DotProduct;
 		const auto& variants = UNetVariants(r.path)[sizeClass];
+		const auto& dots = (port.dxilDots ? PortUNetDotDxilLayers : PortUNetDotLayers)[port.dotTable][sizeClass];
+		// A layer's kernel, and whether it computes the up layer's input itself
+		const auto blobOf = [&](uint32_t i)
+			{ return dot ? Blob{ dots[i].blob, dots[i].size } : Blob{ variants[i].blob, variants[i].size }; };
+		const auto fused = [&](uint32_t i) { return dot ? dots[i].fused : variants[i].fused; };
 		auto& part = port.unet;
 		auto& t = part.tensors;
 		uint32_t widths[UNetLayers], heights[UNetLayers];
@@ -1232,19 +1295,20 @@ namespace
 			widths[i] = w, heights[i] = h;
 		}
 
-		const bool coop = r.path == Path::CooperativeMatrix;
-		const Blob upKernel = coop ? B(PortUNetUpCoop) : B(PortUNetUp);
-		const Blob upTexKernel = coop ? B(PortUNetUpTexCoop) : B(PortUNetUpTex);
+		// The SPIR-V paths' up pass is PortUNetUp.comp
+		const bool vulkan = r.path == Path::CooperativeMatrix || (dot && !port.dxilDots);
+		const Blob upKernel = vulkan ? B(PortUNetUpCoop) : B(PortUNetUp);
+		const Blob upTexKernel = vulkan ? B(PortUNetUpTexCoop) : B(PortUNetUpTex);
 		std::vector<Blob> wanted = { B(PortRepackUNet), B(PortRepackUNetParams), upKernel, upTexKernel };
-		for (const auto& v : variants)
-			wanted.push_back({ v.blob, v.size });
+		for (uint32_t i = 0; i < UNetLayers; i++)
+			wanted.push_back(blobOf(i));
 		if (!Ready(device.Get(), wanted))
 			return Result::NotReady;
 
 		for (uint32_t i = 0; i < UNetLayers; i++)
 		{
 			const auto& d = UNetDefs[i];
-			if (d.kind == UNetKind::Up && !variants[i].fused && !EnsureTensor(part.ups[i], widths[i], heights[i], d.cin, 4))
+			if (d.kind == UNetKind::Up && !fused(i) && !EnsureTensor(part.ups[i], widths[i], heights[i], d.cin, 4))
 				return Result::Failed;
 			if (i < UNetLayers - 1 && !EnsureTensor(t[i], widths[i], heights[i], d.cout, 4))
 				return Result::Failed;
@@ -1270,7 +1334,7 @@ namespace
 			const Tensor* in = i > 0 ? &t[i - 1] : nullptr;
 			const Tensor* skip = d.kind == UNetKind::Up && d.skip >= 0 ? &t[d.skip] : nullptr;
 
-			if (d.kind == UNetKind::Up && !v.fused)
+			if (d.kind == UNetKind::Up && !fused(i))
 			{
 				// skip + upsampled previous output -> the conv's input
 				const Tensor& up = part.ups[i];
@@ -1288,18 +1352,19 @@ namespace
 				in = &up;
 			}
 
-			// Conv positions in units of MT x 16 pixels of a row, or (pooling, fused up) 16 pixels x MT rows
-			const bool pool = d.kind == UNetKind::Pool, vertical = pool || v.fused;
+			// Conv positions in units of MT x 16 pixels of a row, or (pooling, fused up) 16 pixels x MT rows; the dot
+			// product kernels have no units
+			const bool pool = d.kind == UNetKind::Pool, vertical = pool || fused(i);
 			const uint32_t outW = widths[i], outH = heights[i];
 			const uint32_t convW = pool ? 2 * outW : outW, convH = pool ? 2 * outH : outH;
 			const uint32_t tilesX = (convW + 15) / 16;
-			const uint32_t unitsX = vertical ? tilesX : (tilesX + v.MT - 1) / v.MT;
-			const uint32_t unitsY = pool ? outH : vertical ? (convH + v.MT - 1) / v.MT : convH;
+			const uint32_t unitsX = dot ? 0 : vertical ? tilesX : (tilesX + v.MT - 1) / v.MT;
+			const uint32_t unitsY = dot ? 0 : pool ? outH : vertical ? (convH + v.MT - 1) / v.MT : convH;
 			const Tensor* out = i < UNetLayers - 1 ? &t[i] : nullptr;
 			const uint32_t kc[12] = { convW, convH, out ? out->padded : 0, unitsX, in ? in->rows : 0, in ? in->padded : 0,
 				outW, outH, out ? out->rows : 0, unitsY, skip ? skip->padded : 0, skip ? skip->rows : 0 };
 			const auto params = part.params[i]->GetGPUVirtualAddress();
-			Use(list, K(v.blob));
+			Use(list, K(blobOf(i).data));
 			setConstants(list, 0, 12, kc, 0);
 			setUav(list, 1, (in ? in->buffer : port.magic)->GetGPUVirtualAddress());
 			setSrv(list, 2, part.weights[i]->GetGPUVirtualAddress());
@@ -1307,15 +1372,18 @@ namespace
 			setSrv(list, 4, params + d.cout * 4);
 			setUav(list, 5, (out ? out->buffer : port.magic)->GetGPUVirtualAddress());
 			UINT slot = 6;
-			if (i == 0 || (v.fused && !skip))
+			if (i == 0 || (fused(i) && !skip))
 				setTable(list, slot++, input);
-			else if (v.fused)
+			else if (fused(i))
 				setUav(list, slot++, skip->buffer->GetGPUVirtualAddress());
 			if (!out)
 				setTable(list, slot++, output);
 			if (r.path == Path::AmdIntrinsics)
 				setUav(list, slot++, port.magic->GetGPUVirtualAddress());
-			dispatch(list, (unitsX * unitsY + v.WAVES - 1) / v.WAVES, d.cout / 16 / v.NT, 1);
+			if (dot)
+				dispatch(list, UNetDotGroups(dots[i], outW, outH), d.cout / (dots[i].OC * dots[i].OSPLIT), 1);
+			else
+				dispatch(list, (unitsX * unitsY + v.WAVES - 1) / v.WAVES, d.cout / 16 / v.NT, 1);
 			UavBarrier(list);
 		}
 		return Result::Done;
@@ -1687,7 +1755,8 @@ namespace
 			(!r->shader || PartOf(r->shader->layer) != PartOf(r->captured.front().shader->layer)))
 			Fail(*r, PartOf(r->captured.front().shader->layer));
 
-		if (!r->shader || r->shader->layer == Layer::FlowUp || partOff[PartOf(r->shader->layer)])
+		if (!r->shader || r->shader->layer == Layer::FlowUp || partOff[PartOf(r->shader->layer)] ||
+			!Ports(r->path, PartOf(r->shader->layer)))
 			return dispatch(list, x, y, z);
 
 		r->captured.push_back({ r->shader, r->rootSignature, r->pso, r->args, { x, y, z } });
@@ -1886,6 +1955,21 @@ void NetworkPort::Release(ID3D12Device* device)
 	queue.idle.wait(guard, [] { return !queue.busy; });
 }
 
+uint32_t NetworkPort::SubgroupSize(const void* blob)
+{
+	for (const auto& table : PortDotConvs)
+		for (const auto& kind : table)
+			for (const auto& conv : kind)
+				if (conv.blob == blob)
+					return conv.LANES;
+	for (const auto& table : PortUNetDotLayers)
+		for (const auto& sizeClass : table)
+			for (const auto& layer : sizeClass)
+				if (layer.blob == blob)
+					return layer.LANES;
+	return 32;
+}
+
 bool NetworkPort::MatricesFailed()
 {
 	std::scoped_lock guard(lock);
@@ -1934,9 +2018,9 @@ void NetworkPort::Begin(ID3D12GraphicsCommandList* list, Path path, float time, 
 			return zero;
 		}();
 
-	if (path == Path::None)
-		for (auto& ported : partPorted)
-			ported = false;
+	for (uint32_t part = 0; part < Parts; part++)
+		if (!Ports(path, part))
+			partPorted[part] = false;
 
 	if (paddedSplat && !ownSplat && list)
 	{

@@ -155,7 +155,10 @@ namespace
 
 RealVendor::Scope::Scope(ID3D12Device* device)
 {
-	if (disabled || !device || D3D12OnVk::IsDevice(device) || !WaveMatrix::HasAmdExtension(device))
+	// A D3D12OnVk device says what its Vulkan device is, which adapter spoofers leave alone
+	const bool amd = D3D12OnVk::IsDevice(device) ? D3D12OnVk::VendorId(device) == AmdVendorId
+		: WaveMatrix::HasAmdExtension(device);
+	if (disabled || !device || !amd)
 		return;
 
 	static std::once_flag logged;

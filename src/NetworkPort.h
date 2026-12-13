@@ -9,7 +9,8 @@
 #include <span>
 
 // Runs whole parts of XeFG's default network with the dll's own kernels on int8 wave matrices (native D3D12, and
-// Vulkan's cooperative matrices through D3D12OnVk, once a self-test on the GPU found the layout the kernels need): while
+// Vulkan's cooperative matrices through D3D12OnVk, once a self-test on the GPU found the layout the kernels need), or on
+// int8 dot products (DXIL kernels on D3D12, SPIR-V ones through D3D12OnVk): while
 // XeFG records a frame into the game's command list, the dispatches of a ported part are captured instead of recorded
 // (their bindings and root constants), and at the part's last one the port records its own chain, which reads XeFG's
 // inputs and writes XeFG's output of that part through XeFG's own descriptors, same bits. XeFG's weights are repacked
@@ -29,8 +30,8 @@ namespace NetworkPort
 	// The replacement's pipeline couldn't be created, XeFG's shader runs: flows aren't scaled from now on
 	void ReplacementFailed();
 
-	// XeFG records into list between Begin and End on this thread; path: the wave matrices the port's kernels use,
-	// None records XeFG's own dispatches. time: the generated frame's interpolation time when it isn't one of those
+	// XeFG records into list between Begin and End on this thread; path: the wave matrices or dot products the port's
+	// kernels use, None records XeFG's own dispatches. time: the generated frame's interpolation time when it isn't one of those
 	// XeFG's 2X to 4X use, 0 when it is. XeFG's flow nets are only accurate at those, so for any other time they run
 	// at 0.5 and the flow upsample scales their flows to it. DLSSG_TO_XEFG_FLOW_TIME=0 gives them the frame's time
 	// instead
@@ -53,6 +54,10 @@ namespace NetworkPort
 	// Drops everything the port holds of device (kernels, buffers, XeFG's pipelines) and waits for the worker to be
 	// done with it: for a device whose owner is about to destroy what it stands on (D3D12OnVk)
 	void Release(ID3D12Device* device);
+
+	// The subgroup size one of the port's SPIR-V kernels (blob) is built for: the dot product kernels' own, 32 for the
+	// others, whose 16x16x16 cooperative matrices are spread over 32 invocations
+	uint32_t SubgroupSize(const void* blob);
 
 	// The cooperative matrix self-test found another layout than the kernels', or never answered: XeFG's shaders run
 	// on that device from now on

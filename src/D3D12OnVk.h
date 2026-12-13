@@ -24,6 +24,8 @@ namespace D3D12OnVk
 		VkInstance instance = VK_NULL_HANDLE;
 		VkPhysicalDevice physicalDevice = VK_NULL_HANDLE;
 		VkDevice device = VK_NULL_HANDLE;
+		// The device enabled VK_KHR_maintenance8, whose copies go between depth and color images
+		bool depthColorCopies = false;
 	};
 
 	// nullptr on failure, the log says why
@@ -35,11 +37,43 @@ namespace D3D12OnVk
 
 	bool IsDevice(ID3D12Device* device);
 
+	// The PCI vendor of the device's GPU, as Vulkan reports it
+	uint32_t VendorId(ID3D12Device* device);
+
 	// The device takes compute shaders as SPIR-V too, for the dll's own kernels: binding N of set 0 is root parameter N
-	// of the pipeline's root signature, push constants its root constants, subgroups are 32 invocations. Whether those
-	// can use int8 16x16x16 cooperative matrices (VK_KHR_cooperative_matrix) and their element coordinates
-	// (VK_EXT_cooperative_matrix_maintenance1). DLSSG_TO_XEFG_COOPERATIVE_MATRIX=0 says no
+	// of the pipeline's root signature, push constants its root constants, subgroups are of the kernel's
+	// NetworkPort::SubgroupSize. Whether those can use int8 16x16x16 cooperative matrices (VK_KHR_cooperative_matrix)
+	// and their element coordinates (VK_EXT_cooperative_matrix_maintenance1). DLSSG_TO_XEFG_COOPERATIVE_MATRIX=0 says no
 	bool CooperativeMatrices(ID3D12Device* device);
+
+	// Whether the network port's int8 dot product kernels run on the device: packed 4x8-bit signed dot products the GPU
+	// accelerates (VK_KHR_shader_integer_dot_product) and compute subgroups of DotSubgroupSize. Preferred: they are
+	// what the port runs unless told otherwise, on RDNA2 (GFX10.3) on RADV, where they were made for; other GPUs only
+	// run them when picked. DLSSG_TO_XEFG_DOT=1 prefers them wherever they run, over cooperative matrices too, =0 says
+	// they don't
+	enum class DotProducts { None, Usable, Preferred };
+	DotProducts IntegerDotProducts(ID3D12Device* device);
+
+	// The subgroup size of the dot product kernels the port runs on the device: 64 on AMD's GFX11 on (RDNA3, RDNA4:
+	// faster there), 32 on the others, among them the older AMD ones that run wave64 in two passes.
+	// DLSSG_TO_XEFG_DOT_WAVE=32 or 64 picks one, as far as the GPU has it
+	uint32_t DotSubgroupSize(ID3D12Device* device);
+
+	struct DotSupport
+	{
+		DotProducts dots = DotProducts::None;
+		uint32_t subgroupSize = 32;
+	};
+
+	// IntegerDotProducts and DotSubgroupSize by what the GPU of physicalDevice has, whatever a device of it enabled. Also
+	// for the DXIL dot product kernels on vkd3d-proton's D3D12, through the Vulkan device behind it
+	DotSupport GpuDotProducts(PFN_vkGetInstanceProcAddr getInstanceProcAddr, VkInstance instance,
+		VkPhysicalDevice physicalDevice);
+
+	// DLSSG_TO_XEFG_DOT and DLSSG_TO_XEFG_DOT_WAVE applied to a GPU's dot products, which run (usable) with subgroups of
+	// minSize to maxSize: Preferred on RDNA2 (rdna2) and with DOT=1, None with DOT=0; subgroups of DOT_WAVE, else size,
+	// as far as the GPU has them
+	DotSupport DotSettings(bool usable, bool rdna2, uint32_t size, uint32_t minSize, uint32_t maxSize);
 
 	// Releases what the device kept alive for command buffers the GPU may still run, once it's idle
 	void ReleaseHeld(ID3D12Device* device);
