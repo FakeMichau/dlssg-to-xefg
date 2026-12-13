@@ -5,12 +5,21 @@
 //
 // Inputs that aren't a plain tensor (IN_TEX, UP) are staged per wave in shared memory, which the activation matrices
 // load from. The sums leave the accumulators through the elements each invocation owns (PortMatrix.glsl): OUT_TEX
-// gets the other half of a texel from the invocation that has it, and only the pooled layers (2x2 max of sums of
-// other pixels) read them from shared memory.
+// gets the rest of a texel from the invocations that have it, and only the pooled layers (2x2 max of sums of other
+// pixels) of 32-lane subgroups read them from shared memory. With 64 lanes (LANES, PortMatrix.glsl) or POOL_REGS they
+// pool in registers instead: an invocation's sums of the unit's two conv rows are its own (pixel tiles 0 and 1) and
+// the next pixel's are invocation l ^ 1's. The dispatch doesn't depend on the subgroup size.
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_samplerless_texture_functions : require
 #include "PortMatrix.glsl"
+// UNROLL_K: the K loop marked for unrolling, which RADV only does by itself while it's short
+#ifndef UNROLL_K
+#define UNROLL_K 0
+#endif
+#if UNROLL_K
+#extension GL_EXT_control_flow_attributes : require
+#endif
 
 #ifndef POOL
 #define POOL 0
@@ -52,9 +61,16 @@
 #endif
 #define VERT (POOL || UP)
 #define STAGE (IN_TEX || UP)
-#define USE_LDS POOL
+// POOL_REGS: the 32-lane kernels pool in registers too
+#ifndef POOL_REGS
+#define POOL_REGS 0
+#endif
+#if POOL_REGS && RDNA3
+#error POOL_REGS needs the RDNA4 layout
+#endif
+#define USE_LDS (POOL && LANES == 32 && !POOL_REGS)
 
-layout(local_size_x = 32 * WAVES) in;
+layout(local_size_x = LANES * WAVES) in;
 
 // W x H conv positions; output buffer WP pixels wide, outHB rows per channel block, outW x outH pixels stored;
 // input buffer inWP x inHB (UP: the low-res one; skip buffer skipWP x skipHB); unitsX x unitsY units
@@ -205,6 +221,19 @@ void FinishTexel(uint m, int sums[OWNED])
 	if (unitInside && x < outW && y < outH)
 		imageStore(OutTex, ivec2(x, y), o);
 }
+#elif OUT_TEX && LANES == 64
+// The sums this invocation owns of pixel tile m -> one dword of its pixel's texel. Invocations l ^ 16, l ^ 32, l ^ 48
+// have the others (PortMatrix.glsl), the first 16 (dword 0) store the texel
+void FinishTexel(uint m, int sums[OWNED])
+{
+	uint o = 0;
+	for (uint r = 0; r < OWNED; r++)
+		o |= Requant(sums[r], chan0 + r) << (8 * r);
+	const uint p16 = subgroupShuffleXor(o, 16), p32 = subgroupShuffleXor(o, 32), p48 = subgroupShuffleXor(o, 48);
+	const uint x = TILE_X(m) + pixel, y = TILE_Y(m);
+	if (unitInside && gl_SubgroupInvocationID < 16 && x < outW && y < outH)
+		imageStore(OutTex, ivec2(x, y), uvec4(o, p32, p16, p48));
+}
 #elif OUT_TEX
 // The sums this invocation owns of pixel tile m -> its pixel's texel, with the other 8 channels from invocation ^ 16
 // (which stores the same texel)
@@ -254,6 +283,32 @@ void Finish(uint m, uint n, int sums[OWNED])
 }
 #endif
 
+#if POOL && !USE_LDS
+// The sums this invocation owns of output channel tile n in the unit's two conv rows (pixel tiles 0 and 1), 2x2 max with
+// the next pixel's (invocation l ^ 1) -> the pooled pixel's bytes, stored by the even pixels
+void FinishPool(uint n, int top[OWNED], int bottom[OWNED])
+{
+	const uint oc0 = (ng * NT + n) * 16 + chan0;
+	uint o[OWNED / 4];
+	for (uint q = 0; q < OWNED / 4; q++)
+	{
+		o[q] = 0;
+		for (uint k = 0; k < 4; k++)
+		{
+			const int v = max(top[4 * q + k], bottom[4 * q + k]);
+			o[q] |= Requant(max(v, subgroupShuffleXor(v, 1)), oc0 + 4 * q + k) << (8 * k);
+		}
+	}
+	const uint x = ux * 8 + pixel / 2;
+	if (unitInside && pixel % 2 == 0 && x < outW && row < outH)
+	{
+		const uint at = OutOffset(ng * NT + n, x, row) + chan0 / 4;
+		for (uint q = 0; q < OWNED / 4; q++)
+			Out[at + q] = o[q];
+	}
+}
+#endif
+
 void main()
 {
 	const uint wave = gl_SubgroupID, lane = gl_SubgroupInvocationID;
@@ -265,9 +320,9 @@ void main()
 
 #if STAGE
 	// Stage the unit's input pixels: rows TILE_Y(0) - 1 .., columns TILE_X(0) - 1 ..
-	for (uint j = 0; j < (CB * SROWS * SCOLS + 31) / 32; j++)
+	for (uint j = 0; j < (CB * SROWS * SCOLS + LANES - 1) / LANES; j++)
 	{
-		const uint i = min(j * 32 + lane, uint(CB * SROWS * SCOLS - 1));
+		const uint i = min(j * LANES + lane, uint(CB * SROWS * SCOLS - 1));
 		const uint p = i % (SROWS * SCOLS);
 		const int x = int(TILE_X(0)) - 1 + int(p % SCOLS), y = int(TILE_Y(0)) - 1 + int(p / SCOLS);
 		const uvec4 t = Input(i / (SROWS * SCOLS), x, y);
@@ -285,6 +340,9 @@ void main()
 	// Batches of BATCH steps, double buffered: the next batch's loads go out before this one's multiplies
 	DECL(b0) DECL(b1)
 	LOAD(b0, 0)
+#if UNROLL_K
+	[[unroll]]
+#endif
 	for (uint s = 0; s + 2 * BATCH <= KSTEPS; s += 2 * BATCH)
 	{
 		LOAD(b1, s + BATCH)
@@ -305,7 +363,7 @@ void main()
 #define SUM(m, n, px, oc) LDS[(wave * MT * NT + (m) * NT + (n)) * 256 + (px) * 16 + (oc)]
 #endif
 
-#if POOL
+#if USE_LDS
 	// Invocation: pooled pixel q = lane % 8 of the unit, channels (lane / 8) * 4 .. + 3 of every oc tile
 	const uint q = lane % 8, oc4 = (lane / 8) * 4;
 	const uint x = ux * 8 + q;
@@ -330,6 +388,9 @@ void main()
 #if OUT_TEX
 #define TEXEL_M(z, y, m) FinishTexel(m, OWNED_SUMS(c##m##0));
 	ALL_M(TEXEL_M, 0, 0)
+#elif POOL && !USE_LDS
+#define POOL_N(z, y, n) FinishPool(n, OWNED_SUMS(c0##n), OWNED_SUMS(c1##n));
+	ALL_N(POOL_N, 0, 0)
 #elif !POOL
 #define FINISH_N(z, m, n) Finish(m, n, OWNED_SUMS(c##m##n));
 #define FINISH_M(z, y, m) ALL_N(FINISH_N, 0, m)

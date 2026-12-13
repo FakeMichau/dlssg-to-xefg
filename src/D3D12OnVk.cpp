@@ -1770,6 +1770,11 @@ namespace
 					images.push_back(ImageBarrier(resource->image, Aspect(resource->format->vk), from, to));
 			}
 
+			// Nothing recorded since the last barrier, which already waits for everything before it: XeFG's UAV barriers
+			// after the dispatches the network port leaves out or replaces come one after another
+			if (images.empty() && !self->device->unflushed)
+				return;
+
 			Barrier(self->device, cmd, images);
 		}
 

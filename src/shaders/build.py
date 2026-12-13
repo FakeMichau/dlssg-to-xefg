@@ -71,14 +71,32 @@ unet_configs = {
 }
 
 
-# The Vulkan cooperative matrix kernels' configurations per layer at 1080p, 1440p, 4K, measured best on an RX 9070 XT
-# (dev/vk/sweep.py): AMD's Vulkan compiler prefers other tiles than its D3D12 one
+# The Vulkan cooperative matrix kernels' configurations per layer at 1080p, 1440p, 4K: MT/NT/WAVES/KSPLIT, u the K loop
+# marked for unrolling (UNROLL_K). For RDNA4's layout measured best on an RX 9070 XT (dev/vk/coop64/results.txt, kept
+# where they didn't lose in the frame); RDNA3's (unmeasured, AMD's Vulkan compiler prefers other tiles than its D3D12
+# one) keep the ones dev/vk/sweep.py picked on that card before
 coop_convs = {
-    "Stride2In112": ["-DMT=1 -DNT=2 -DWAVES=6 -DKSPLIT=3", "-DMT=1 -DNT=2 -DWAVES=6 -DKSPLIT=3", "-DMT=2 -DNT=2 -DWAVES=4 -DKSPLIT=1"],
-    "In224": ["-DMT=1 -DNT=2 -DWAVES=6 -DKSPLIT=3", "-DMT=1 -DNT=2 -DWAVES=6 -DKSPLIT=3", "-DMT=2 -DNT=2 -DWAVES=2 -DKSPLIT=1"],
-    "Stride2In32": ["-DMT=1 -DNT=2 -DWAVES=2 -DKSPLIT=1", "-DMT=1 -DNT=4 -DWAVES=2 -DKSPLIT=1", "-DMT=1 -DNT=4 -DWAVES=2 -DKSPLIT=1"],
-    "In64": ["-DMT=2 -DNT=2 -DWAVES=2 -DKSPLIT=1", "-DMT=2 -DNT=2 -DWAVES=2 -DKSPLIT=1", "-DMT=1 -DNT=4 -DWAVES=2 -DKSPLIT=1"],
+    "": {
+        "Stride2In112": ["1/2/2/1", "1/2/8/1u", "4/2/1/1u"],
+        "In224": ["2/1/1/1u", "1/2/8/1u", "4/2/1/1u"],
+        "Stride2In32": ["1/2/2/1", "1/4/2/1", "1/4/2/1"],
+        "In64": ["2/2/2/1", "2/2/2/1", "1/4/2/1"],
+    },
+    "Rdna3": {
+        "Stride2In112": ["1/2/6/3", "1/2/6/3", "2/2/4/1"],
+        "In224": ["1/2/6/3", "1/2/6/3", "2/2/2/1"],
+        "Stride2In32": ["1/2/2/1", "1/4/2/1", "1/4/2/1"],
+        "In64": ["2/2/2/1", "2/2/2/1", "1/4/2/1"],
+    },
 }
+
+
+def coop_conv_defines(config):
+    """MT/NT/WAVES/KSPLIT[u] -> the defines"""
+    mt, nt, waves, ksplit = config.rstrip("u").split("/")
+    return f"-DMT={mt} -DNT={nt} -DWAVES={waves} -DKSPLIT={ksplit}" + (" -DUNROLL_K=1" if config.endswith("u") else "")
+
+
 # The 3x3 convs on int8 dot products (PortConvDot.comp) per layer, subgroup size (32, 64) and 1080p, 1440p, 4K,
 # measured best on an RX 9070 XT (dev/vk/dot_final.txt): OC / PX / WAVES / KSPLIT
 dot_layers = {"In224": (224, 224, 1), "Stride2In112": (112, 224, 2), "In64": (64, 64, 1), "Stride2In32": (32, 64, 2)}
@@ -105,7 +123,14 @@ unet_dot_configs = {
 # (dev/d3d12dot/unet_d3d12.py time): (subgroup size, size class, layer): config. 4K's layer 4 on wave32 takes 16.7 us
 # instead of the SPIR-V pick's 19.2
 unet_dot_dxil_configs = {(32, 2, 4): "o8p4w8B2O4P"}
+# The cooperative matrix kernels', for RDNA4's layout and RDNA3's as coop_convs: r the pool layers' 2x2 max in registers
+# (POOL_REGS, RDNA4's layout only), u the K loop marked for unrolling (no faster in the frame on any U-Net layer)
 unet_configs["Coop"] = [
+    "2/1/2/3r 2/2/1/1r 2/4/8/1r 2/2/4/2r 1/2/1/3 2/2/2/2 2/1/2/2 1/2/2/3 1/1/4/2 2/1/8/3 2/1/4/3 8/1/8/3",
+    "2/1/2/1r 2/2/4/1r 2/4/2/1r 2/2/2/2 1/2/4/3 2/2/2/2 1/2/2/2 4/2/4/1 4/1/2/1 4/1/2/1 4/1/8/3 8/1/2/3",
+    "2/1/1/3r 2/2/8/1r 2/4/4/3r 2/2/8/2 1/2/2/2 1/4/2/2 2/2/2/2 2/2/4/3 2/1/4/1 4/1/8/3 4/1/8/3 4/1/2/3",
+]
+unet_configs["CoopRdna3"] = [
     "2/1/2/3 2/1/2/3 2/2/2/3 2/2/2/2 2/2/2/3 2/2/2/2 2/1/2/2 1/2/2/3 1/1/4/2 2/1/8/3 2/1/4/3 F8/1/4/1",
     "2/1/2/3 2/1/8/3 2/2/2/3 2/2/2/2 1/2/4/3 2/2/2/2 1/2/2/2 2/2/2/3 4/1/2/1 F8/1/2/1 2/1/2/1 F12/1/2/1",
     "2/1/2/3 2/1/4/3 2/2/2/3 2/2/8/2 2/2/2/3 1/4/2/2 2/2/2/2 F4/2/4/1 2/1/4/1 F8/1/4/1 2/1/4/3 4/1/2/3",
@@ -119,11 +144,12 @@ def unet_convs(path, linalg, extra="", configs_of=None):
         row = []
         for i, config in enumerate(configs.split()):
             fused = config.startswith("F")
-            mt, nt, waves, batch = map(int, config.lstrip("F").split("/"))
+            mt, nt, waves, batch = map(int, config.lstrip("F").rstrip("ru").split("/"))
             cin, cout, kind, lo = unet_layers[i]
             defines = (f"-DCIN={cin} -DCOUT={cout} -DPOOL={int(kind == 'pool')} -DIN_TEX={int(i == 0)} "
                        f"-DOUT_TEX={int(i == 11)} -DUP={int(fused)} -DSKIP_TEX={int(fused and i == 11)} -DLO={lo} "
                        f"-DLINALG={linalg} -DMT={mt} -DNT={nt} -DWAVES={waves} -DKSPLIT=1 -DBATCH={batch}{extra}")
+            defines += " -DPOOL_REGS=1" * ("r" in config) + " -DUNROLL_K=1" * ("u" in config)
             name = next((n for n, d in variants.items() if d == defines), f"PortUNet{path}{len(variants)}")
             variants[name] = defines
             row.append(f"{{ {name}, sizeof({name}), {mt}, {nt}, {waves}, {str(fused).lower()} }}")
@@ -370,13 +396,15 @@ def coop_header(layout=""):
     intrinsics', whose register layout the cooperative matrices of the same GPUs have. A layout's header only has the
     kernels that read an accumulator's elements, and takes the root signatures from PortCoop.h"""
     path, extra = f"Coop{layout}", coop_layouts[layout]
+    convs, unet_of = (coop_convs[""], "Coop") if not layout else (coop_convs["Rdna3"], "CoopRdna3")
     conv_rs = "RootConstants(num32BitConstants=12, b0), UAV(u1), SRV(t1), SRV(t2), UAV(u0)"
     layers = {**port_layers, **{layer: defines for layer, (defines, _) in refine_configs.items()}}
-    kernels = {f"PortConv{path}{layer}{size}": ("PortConv.comp", f"{layers[layer]} {config} {extra}".rstrip(), conv_rs)
-               for layer, configs in coop_convs.items() for size, config in zip(port_configs, configs)}
+    kernels = {f"PortConv{path}{layer}{size}": ("PortConv.comp",
+                                                 f"{layers[layer]} {coop_conv_defines(config)} {extra}".rstrip(), conv_rs)
+               for layer, configs in convs.items() for size, config in zip(port_configs, configs)}
     kernels[f"PortRefineIn{path}"] = ("PortRefineIn.comp", extra, "RootConstants(num32BitConstants=16, b0), "
                                       "DescriptorTable(SRV(t0)), DescriptorTable(SRV(t1)), SRV(t2), SRV(t3), UAV(u0)")
-    unet, table = unet_convs(path, 0, configs_of="Coop")
+    unet, table = unet_convs(path, 0, configs_of=unet_of)
     for name, defines in unet.items():
         rs = unet_rs(dict(x[2:].split("=") for x in defines.split()))
         defines = " ".join(x for x in defines.split() if "LINALG" not in x and "KSPLIT" not in x)
@@ -386,8 +414,18 @@ def coop_header(layout=""):
     shared = {"PortUNetUpCoop": ("PortUNetUp.comp", "-DSKIP_TEX=0", up_rs),
               "PortUNetUpTexCoop": ("PortUNetUp.comp", "-DSKIP_TEX=1", up_rs + ", DescriptorTable(SRV(t2))"),
               "PortMatrixSelfTest": ("PortMatrixSelfTest.comp", "", "UAV(u0)")}
-    signatures = {rs: f"PortCoopRootSignature{i}"
-                  for i, rs in enumerate(dict.fromkeys(k[2] for k in {**kernels, **shared}.values()))}
+    # PortCoop.h has every U-Net layer's root signature, its up input fused or not: the other layouts' kernels and the
+    # dot product kernels (PortDot.h) take theirs from there, whichever tiles PortCoop.h's own kernels have
+    unet_all = [unet_rs({"IN_TEX": str(int(i == 0)), "UP": str(int(up)), "SKIP_TEX": str(int(up and i == 11)),
+                         "OUT_TEX": str(int(i == 11))})
+                for i, (_, _, kind, _) in enumerate(unet_layers) for up in ((0, 1) if kind == "up" else (0,))]
+    if not layout:
+        signatures = {rs: f"PortCoopRootSignature{i}" for i, rs in
+                      enumerate(dict.fromkeys([k[2] for k in {**kernels, **shared}.values()] + unet_all))}
+    else:
+        coop = open(os.path.join(here, "PortCoop.h")).read()
+        signatures = {rs: re.search(rf"// {re.escape(rs)}\ninline constexpr uint8_t (\w+)\[\]", coop).group(1)
+                      for rs in dict.fromkeys(k[2] for k in kernels.values())}
     if not layout:
         kernels.update(shared)
 
@@ -431,8 +469,8 @@ def coop_header(layout=""):
     out += ["// [In224, Stride2In112, In64, Stride2In32][1080p, 1440p, 4K]", f"inline constexpr PortCoopConv Port{path}Convs[4][3] = {{"]
     for layer in ("In224", "Stride2In112", "In64", "Stride2In32"):
         row = []
-        for size, config in zip(port_configs, coop_convs[layer]):
-            d = dict(x[2:].split("=") for x in config.split())
+        for size, config in zip(port_configs, convs[layer]):
+            d = dict(x[2:].split("=") for x in coop_conv_defines(config).split())
             name = f"PortConv{path}{layer}{size}"
             row.append(f"{{ {name}, sizeof({name}), {d['MT']}, {d['NT']}, {d['WAVES']}, {d['KSPLIT']} }}")
         out.append("\t{ " + ", ".join(row) + " },")
@@ -607,7 +645,8 @@ only = sys.argv[1:]
 for layout in coop_layouts:
     if not only or f"PortCoop{layout}.h" in only:
         coop_header(layout)
-if not only or "PortDot.h" in only:
+# PortDot.h names PortCoop.h's root signatures, whose numbers follow PortCoop.h's kernels
+if not only or "PortDot.h" in only or "PortCoop.h" in only:
     dot_header()
 if not only or "PortDotDxil.h" in only:
     dot_dxil_header()

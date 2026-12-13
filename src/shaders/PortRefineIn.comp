@@ -6,7 +6,7 @@
 #include "PortMatrix.glsl"
 
 #define WAVES 4
-layout(local_size_x = 32 * WAVES) in;
+layout(local_size_x = LANES * WAVES) in;
 
 // XeFG: c0.x flow / feature row stride in pixels, c0.zw input size, c1.xy output size, c1.zw input offset, c2.x halfs
 // per flow pixel, c2.y / c2.z requantization, c2.w t. Ours: k0 output buffer width WP, k1 pixel tiles per row
@@ -96,8 +96,9 @@ void Finish(uint n, int sums[OWNED])
 #endif
 
 // A wave makes 16 pixels of a row x 32 channels (two 16x16 tiles), K = 5 steps of taps (2k, 2k + 1) x 8 bytes, tap 9
-// zero. Invocation l stages its pixel l % 16's bytes of tap 2k + l / 16; A rows are the weights, 80 bytes per output
-// channel. Dispatch ceil(k1 * OH / WAVES) groups
+// zero. Invocation l stages its pixel l % 16's bytes of tap 2k + l / 16 (with 64 lanes (LANES, PortMatrix.glsl) of tap
+// 2k + (l / 16) % 2 for k = l / 32 and l / 32 + 2 ..); A rows are the weights, 80 bytes per output channel. Dispatch
+// ceil(k1 * OH / WAVES) groups at either subgroup size
 void main()
 {
 	OW = c1.x, OH = c1.y;
@@ -107,12 +108,22 @@ void main()
 	tx = unit % k1, y = unit / k1;
 
 	const uint base = wave * 320;
+#if LANES == 64
+	for (uint k = lane / 32; k < 5; k += 2)
+	{
+		const uint half_ = (lane / 16) % 2;
+		const uvec2 b = Input16432(tx * 16 + lane % 16, y, 2 * k + half_);
+		Stage[base + k * 64 + (lane % 16) * 4 + half_ * 2] = b.x;
+		Stage[base + k * 64 + (lane % 16) * 4 + half_ * 2 + 1] = b.y;
+	}
+#else
 	for (uint k = 0; k < 5; k++)
 	{
 		const uvec2 b = Input16432(tx * 16 + lane % 16, y, 2 * k + lane / 16);
 		Stage[base + k * 64 + (lane % 16) * 4 + (lane / 16) * 2] = b.x;
 		Stage[base + k * 64 + (lane % 16) * 4 + (lane / 16) * 2 + 1] = b.y;
 	}
+#endif
 	barrier();
 
 	MatB x0, x1, x2, x3, x4;

@@ -1,4 +1,4 @@
-// Int8 16x16x16 cooperative matrices of a 32-invocation subgroup, for the network port's Vulkan kernels.
+// Int8 16x16x16 cooperative matrices of a 32- or 64-invocation subgroup, for the network port's Vulkan kernels.
 //
 // VK_KHR_cooperative_matrix gives every invocation some elements of a matrix (m[i], i < m.length()), and
 // VK_EXT_cooperative_matrix_maintenance1 says which: coopMatGetCoordinateEXT(m, i) is (row, column) of element i. The
@@ -7,6 +7,11 @@
 // l % 16, in rows (l / 16) * OWNED .. + OWNED - 1 (AMD's, RDNA4). So a kernel asks for the coordinates of element 0
 // alone, an invocation's elements are whole dwords of the port's tensors (16 channel bytes per pixel), and
 // invocation l ^ 16 has the other half of its pixel's channels.
+//
+// LANES (32 unless defined) is the subgroup size the kernels are built for, their pipelines require it with full
+// subgroups. With 64 (RDNA4 only) invocation l owns OWNED = 4 elements of column l % 16, rows 4 * d .. 4 * d + 3 with
+// d = 0, 2, 1, 3 for l / 16 = 0, 1, 2, 3 (RADV's GFX12 wave64 layout): one dword of its pixel's channels, and
+// invocations l ^ 16, l ^ 32, l ^ 48 have dwords d ^ 2, d ^ 1, d ^ 3.
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_basic : require
@@ -14,6 +19,9 @@
 #extension GL_EXT_shader_explicit_arithmetic_types : require
 #extension GL_EXT_cooperative_matrix_maintenance1 : require
 
+#ifndef LANES
+#define LANES 32
+#endif
 #ifndef RDNA3
 #define RDNA3 0
 #endif
@@ -25,8 +33,17 @@
 #define MatB coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
 #define MatC coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 
-// 256 elements over the 32 invocations of a subgroup
+// 256 elements over the invocations of a subgroup
+#if LANES == 64
+#if RDNA3
+#error RDNA3's wave64 layout is another one
+#endif
+#define OWNED 4
+#elif LANES == 32
 #define OWNED 8
+#else
+#error LANES is 32 or 64
+#endif
 
 // Arrays of matrices indexed in loops don't survive AMD's compiler, so the kernels' matrices are single variables and
 // these repeat a statement over them: ALL_M(F, a, b) is F(a, b, 0) .. F(a, b, MT - 1), ALL_N the same up to NT and
@@ -57,7 +74,11 @@
 #define ALL_U(F, a, b) PORT_CAT(REPU, BATCH)(F, a, b)
 
 // The OWNED elements of accumulator m this invocation owns
+#if LANES == 64
+#define OWNED_ELEMENTS(m) int[OWNED](m[0], m[1], m[2], m[3])
+#else
 #define OWNED_ELEMENTS(m) int[OWNED](m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7])
+#endif
 
 #if RDNA3
 // Kernels built with RDNA3 are for AMD's other layout (RDNA3), which the self-test tells apart: invocation l owns the

@@ -4,10 +4,19 @@
 //
 // C (16 oc x 16 px) += A (weights, 16 oc x 16 ic, row major) x B (activations, 16 ic x 16 px, column major), both loaded
 // straight from the buffers. The sums leave the accumulators through the elements each invocation owns
-// (VK_KHR_cooperative_matrix) and their coordinates (VK_EXT_cooperative_matrix_maintenance1): PortMatrix.glsl
+// (VK_KHR_cooperative_matrix) and their coordinates (VK_EXT_cooperative_matrix_maintenance1): PortMatrix.glsl.
+// A wave is a subgroup of LANES invocations (PortMatrix.glsl) and makes the same tiles at either size, so the dispatch
+// doesn't depend on it
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #include "PortMatrix.glsl"
+// UNROLL_K: the K loop marked for unrolling, which RADV only does by itself while it's short
+#ifndef UNROLL_K
+#define UNROLL_K 0
+#endif
+#if UNROLL_K
+#extension GL_EXT_control_flow_attributes : require
+#endif
 
 #ifndef KS
 #define KS 3
@@ -30,7 +39,7 @@
 #define STRIDE 1
 #endif
 
-layout(local_size_x = 32 * WAVES) in;
+layout(local_size_x = LANES * WAVES) in;
 
 // Output size W x H in a buffer WP pixels wide; the input buffer is inH + 2 rows of inWP pixels; sums are clamped to
 // [-clampV, clampV - 1] before requantizing
@@ -149,6 +158,9 @@ void main()
 	const uint k0 = part * KPART, k1 = k0 + KPART;
 	DECL(b0) DECL(b1)
 	LOAD(b0, k0)
+#if UNROLL_K
+	[[unroll]]
+#endif
 	for (uint s = k0; s + 2 * BATCH <= k1; s += 2 * BATCH)
 	{
 		LOAD(b1, s + BATCH)
