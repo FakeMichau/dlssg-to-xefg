@@ -2043,6 +2043,17 @@ void NetworkPort::OnPipeline(ID3D12PipelineState* pso, const void* blob, size_t 
 void NetworkPort::Release(ID3D12Device* device)
 {
 	{
+		// Their Vulkan objects can't outlive the device, whatever else keeps the pipelines alive. Not only when the port
+		// ran on it: the splats are kept without it too
+		std::scoped_lock guard(splatLock);
+		std::erase_if(splats, [device](const Splat& s)
+			{
+				ComPtr<ID3D12Device> owner;
+				return SUCCEEDED(s.xefg->GetDevice(IID_PPV_ARGS(&owner))) && owner.Get() == device;
+			});
+	}
+
+	{
 		std::scoped_lock guard(lock);
 		if (port.device != device)
 			return;
