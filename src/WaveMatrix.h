@@ -95,7 +95,16 @@ namespace WaveMatrix
 	// Whether AMD's driver extension answers for device, which spoofing the DXGI adapter doesn't change
 	bool HasAmdExtension(ID3D12Device* device);
 
-	// Which shaders the pipelines XeFG creates from now on get, for frames of width x height: some LinAlg layers are
-	// only faster than XeFG's up to a size
-	void Use(Path path, uint32_t width, uint32_t height);
+	// Around XeFG's init, which creates its pipelines on threads of its own and waits for them: they get path's shaders,
+	// for frames of width x height (some LinAlg layers are only faster than XeFG's up to a size), and the network port
+	// learns them. The hooks leave the pipelines of every other XeFG context alone: another copy of the dll can share
+	// libxess_fg and the device with this one, and has to see XeFG's own shaders to know them
+	class Scope
+	{
+	public:
+		Scope(Path path, uint32_t width, uint32_t height);
+		~Scope();
+		Scope(const Scope&) = delete;
+		Scope& operator=(const Scope&) = delete;
+	};
 } // namespace WaveMatrix

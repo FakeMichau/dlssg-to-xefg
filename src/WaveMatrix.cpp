@@ -177,6 +177,7 @@ namespace
 	std::atomic<uint32_t> replacedPipelines = 0;
 	std::atomic<Path> usedPath = Path::None;
 	std::atomic<uint64_t> framePixels = 0;
+	std::atomic<uint32_t> scopes = 0; // not per thread, XeFG creates its pipelines on its own threads
 
 	const char* Name(Path path)
 	{
@@ -184,10 +185,11 @@ namespace
 			: path == Path::DotProduct ? "int8 dot products" : "AMD intrinsics";
 	}
 
+	// For one of this dll's own XeFG contexts, see WaveMatrix::Scope
 	__declspec(noinline) bool FromXeFG(void* returnAddress)
 	{
 		bool layered = false;
-		if (!CalledFrom(xefgModule, returnAddress, &layered))
+		if (scopes == 0 || !CalledFrom(xefgModule, returnAddress, &layered))
 			return false;
 
 		static std::once_flag logged;
@@ -905,10 +907,17 @@ bool WaveMatrix::HasAmdExtension(ID3D12Device* device)
 	return AmdFactory(device) != nullptr;
 }
 
-void WaveMatrix::Use(Path path, uint32_t width, uint32_t height)
+WaveMatrix::Scope::Scope(Path path, uint32_t width, uint32_t height)
 {
 	framePixels = uint64_t(width) * height;
 
 	if (usedPath.exchange(path) != path)
 		Log::Info("Wave matrices: {} for XeFG's next pipelines", path == Path::None ? "off" : Name(path));
+
+	scopes++;
+}
+
+WaveMatrix::Scope::~Scope()
+{
+	scopes--;
 }

@@ -698,7 +698,7 @@ bool FrameGenerator::CreateContext()
 		settings.height, (uint32_t)settings.format, settings.initFlags, settings.uiMode, settings.model);
 
 	// Init creates the network's pipelines
-	WaveMatrix::Use(settings.waveMatrix, settings.width, settings.height);
+	const WaveMatrix::Scope waveMatrix(settings.waveMatrix, settings.width, settings.height);
 
 	if (auto result = XeFG::Init(newContext->handle, initParams); result != XEFGD_RESULT_SUCCESS)
 	{
