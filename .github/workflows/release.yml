@@ -50,7 +50,7 @@ jobs:
           New-Item -ItemType Directory -Force "$plugin\dlssg" | Out-Null
           Copy-Item bin\Release\dlssg_to_xefg_intel_is_better.dll "$plugin\dlssg"
           Copy-Item LICENSE $plugin
-          Compress-Archive -Path package\custom -DestinationPath $zip
+          Compress-Archive -Path package\custom -DestinationPath $zip -CompressionLevel NoCompression
           "ZIP=$zip" >> $env:GITHUB_ENV
 
       - name: Release

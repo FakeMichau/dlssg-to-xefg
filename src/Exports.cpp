@@ -7,7 +7,6 @@
 #include "Plugin.h"
 #include "Util.h"
 #include "Vkd3d.h"
-#include "shaders/ShaderPack.h"
 
 #include <dxgi.h>
 
@@ -262,13 +261,6 @@ static bool OnVkd3dVulkan(const FeatureHandle& feature)
 
 static NGXResult CreateFrameGenerator(ID3D12Device* device, NGXHandle** handle)
 {
-	// The dll's own shaders, before anything creates a pipeline of them
-	if (!ShaderPack::Unpack())
-	{
-		Log::Error("The dll's shaders didn't unpack");
-		return NGX_FAIL_FEATURE_NOT_SUPPORTED;
-	}
-
 	static std::atomic_uint32_t nextId = 1;
 
 	// The XeFG context is created on the first evaluation, once the resources are known

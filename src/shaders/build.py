@@ -3,8 +3,7 @@ the Vulkan SDK's), the Shader Model 6.10 LinAlg ones DXC 1.10.2611 or newer in D
 Vulkan ones (PortCoop*.h, PortDot.h) glslang and spirv-opt on PATH. The headers are committed, so building the dll doesn't
 need any of them.
 
-The headers hold their SPIR-V packed, see ShaderPack.h: build.py --repack rewrites the headers with SPIR-V from the
-blobs they have (after a change to the packing), build.py --extract <header> <folder> writes a header's blobs as files."""
+build.py --extract <header> <folder> writes a header's blobs as files."""
 import os, re, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
@@ -277,8 +276,6 @@ for layout, defines in rdna3_defines.items():
 
 
 plain_array = re.compile(r"(alignas\(4\) )?inline constexpr uint8_t (\w+)\[\] = \{\n(.*?)\n\};", re.S)
-packed_array = re.compile(r"inline uint8_t (\w+)\[(\d+)\];")
-spirv_magic = bytes.fromhex("03022307")
 
 
 def hex_bytes(text):
@@ -289,145 +286,14 @@ def hex_lines(data):
     return ["\t" + ", ".join(f"0x{b:02X}" for b in data[i:i + 24]) + "," for i in range(0, len(data), 24)]
 
 
-def lz_pack(raw):
-    """The stream ShaderPack::LzDecode reads: runs of [literal count][literals][match length][distance], the numbers as
-    7 bits per byte lowest first, a match length of 0 ending it. Bytes stay whole, there is no entropy coding. Matches
-    are the longest of the last 32 places a position's 4 bytes were at, unless the next position has a longer one"""
-    out, seen, at, literals, end = bytearray(), {}, 0, 0, len(raw)
-
-    def count(value):
-        while value >= 128:
-            out.append(value & 127 | 128)
-            value >>= 7
-        out.append(value)
-
-    def longest(at):
-        best, where = 0, 0
-        for old in reversed(seen.get(raw[at:at + 4], ())):
-            if raw[old + best:old + best + 1] == raw[at + best:at + best + 1]:
-                low, high = 0, end - at  # the common length, by halving
-                while low < high:
-                    mid = (low + high + 1) // 2
-                    low, high = (mid, high) if raw[old:old + mid] == raw[at:at + mid] else (low, mid - 1)
-                if low > best:
-                    best, where = low, old
-        return best, where
-
-    def remember(at):
-        places = seen.setdefault(raw[at:at + 4], [])
-        places.append(at)
-        if len(places) > 32:
-            del places[0]
-
-    def worth(length, distance):
-        # Bytes saved over literals: the match's numbers take 2 to 5
-        return length - 2 - (distance >= 128) - (distance >= 1 << 14) - (distance >= 1 << 21)
-
-    while at < end:
-        length, where = longest(at)
-        if worth(length, at - where) > 0:
-            remember(at)
-            ahead, there = longest(at + 1) if at + 1 < end else (0, 0)
-            if worth(ahead, at + 1 - there) > worth(length, at - where) + 1:
-                at, literals = at + 1, literals + 1
-                continue
-            count(literals)
-            out += raw[at - literals:at]
-            count(length)
-            count(at - where)
-            for inside in range(at + 1, at + length):
-                remember(inside)
-            at, literals = at + length, 0
-        else:
-            remember(at)
-            at, literals = at + 1, literals + 1
-    count(literals)
-    out += raw[end - literals:end]
-    count(0)
-    return bytes(out)
-
-
-def lz_unpack(stream):
-    out, at = bytearray(), 0
-
-    def count():
-        nonlocal at
-        value, shift = 0, 0
-        while True:
-            byte = stream[at]
-            at += 1
-            value |= (byte & 127) << shift
-            shift += 7
-            if byte < 128:
-                return value
-
-    while True:
-        literals = count()
-        out += stream[at:at + literals]
-        at += literals
-        length = count()
-        if not length:
-            assert at == len(stream)
-            return bytes(out)
-        distance = count()
-        for _ in range(length):
-            out.append(out[-distance])
-
-
-def packed(header, text):
-    """A header's text with its SPIR-V arrays as zero-filled ones and their bytes in one pack at its end, see
-    ShaderPack.h. DXIL stays as it is: its bitcode has little to find for a packing that leaves bytes whole"""
-    blobs = []
-
-    def declare(match):
-        data = hex_bytes(match[3])
-        if data[:4] != spirv_magic:
-            return match[0]
-        blobs.append((match[2], data))
-        return f"{match[1] or ''}inline uint8_t {match[2]}[{len(data)}];"
-
-    text = plain_array.sub(declare, text)
-    if not blobs:
-        return text
-    stem = os.path.splitext(header)[0]
-    raw = b"".join(data for _, data in blobs)
-    stream = lz_pack(raw)
-    assert lz_unpack(stream) == raw
-    text = text.replace("#pragma once\n", '#pragma once\n#include "ShaderPack.h"\n', 1)
-    lines = [f"// The zero-filled arrays above, one after another: {len(raw)} bytes", f"inline constexpr uint8_t {stem}Packed[] = {{"]
-    lines += hex_lines(stream) + ["};", f"inline constexpr ShaderPack::Entry {stem}Entries[] = {{"]
-    lines += [f"\t{{ {name}, sizeof({name}) }}," for name, _ in blobs]
-    lines += ["};", f"inline const ShaderPack::Pack {stem}Pack{{ {stem}Packed, sizeof({stem}Packed), {stem}Entries, {len(blobs)} }};", ""]
-    return text.rstrip("\n") + "\n\n" + "\n".join(lines)
-
-
-def unpacked(header, text):
-    """The header's text with plain arrays only"""
-    stem = os.path.splitext(header)[0]
-    stream = re.search(rf"uint8_t {stem}Packed\[\] = \{{(.*?)\}};", text, re.S)
-    if not stream:
-        return text
-    raw, at = lz_unpack(hex_bytes(stream[1])), 0
-    text = re.sub(r'#include "ShaderPack.h"\n|\n// The zero-filled arrays above, one after another.*', "", text, flags=re.S)
-
-    def restore(match):
-        nonlocal at
-        at += int(match[2])
-        return "\n".join(array(match[1], raw[at - int(match[2]):at])[:-1])
-
-    text = packed_array.sub(restore, text)
-    assert at == len(raw)
-    return text.rstrip("\n") + "\n"
-
-
 def read_blobs(header):
     """The blobs of a written header by array name, in its order"""
-    text = unpacked(header, open(os.path.join(here, header)).read())
+    text = open(os.path.join(here, header)).read()
     return {name: hex_bytes(body) for _, name, body in plain_array.findall(text)}
 
 
 def write_header(header, lines):
-    open(os.path.join(here, header), "w", newline="\n").write(packed(header, "\n".join(lines)))
+    open(os.path.join(here, header), "w", newline="\n").write("\n".join(lines))
     print("wrote", os.path.join(here, header))
 
 
@@ -692,13 +558,6 @@ def dot_dxil_header():
     write_header("PortDotDxil.h", out)
 
 
-if sys.argv[1:2] == ["--repack"]:
-    for header in sorted(os.listdir(here)):
-        if header.endswith(".h") and header != "ShaderPack.h":
-            text = unpacked(header, open(os.path.join(here, header)).read())
-            if packed(header, text) != text:
-                write_header(header, [text.rstrip("\n"), ""])
-    sys.exit()
 if sys.argv[1:2] == ["--extract"]:
     os.makedirs(sys.argv[3], exist_ok=True)
     for name, data in read_blobs(sys.argv[2]).items():
