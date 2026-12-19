@@ -710,7 +710,9 @@ bool FrameGenerator::CreateContext()
 	return true;
 }
 
-void FrameGenerator::CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const NGXParameter& params)
+// besideLastSet: cmdList is a capture list that may run on the GPU beside the last set's evaluations
+void FrameGenerator::CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const NGXParameter& params,
+	bool besideLastSet)
 {
 	static bool warnedCameraMotion = false;
 	if (params.GetOr<uint32_t>("DLSSG.CameraMotionIncluded", 1) == 0 && !std::exchange(warnedCameraMotion, true))
@@ -757,9 +759,15 @@ void FrameGenerator::CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const 
 
 	XeFG::SetDebugLines(Plugin::options.debugLines);
 
-	context->current ^= 1;
+	// The real frame goes where the last set's evaluations don't read: not the current one, and beside them not the
+	// previous one either. Otherwise the first two take turns
+	uint32_t next = 0;
+	while (next == context->current || (besideLastSet && next == context->previous))
+		next++;
+
+	context->previous = std::exchange(context->current, next);
 	auto& frame = context->frames[context->current];
-	auto& previous = context->frames[context->current ^ 1];
+	auto& previous = context->frames[context->previous];
 
 	auto& data = frame.data;
 	data = {};
@@ -848,7 +856,7 @@ FrameGenerator::InterpolateResult FrameGenerator::Interpolate(ID3D12GraphicsComm
 		};
 
 	xefgd_exec_params_t params{};
-	fill(context->frames[context->current ^ 1], params.prev);
+	fill(context->frames[context->previous], params.prev);
 	fill(context->frames[context->current], params.next);
 
 	// XeFG wants the same array for every frame of a pair
@@ -895,7 +903,8 @@ FrameGenerator::InterpolateResult FrameGenerator::Interpolate(ID3D12GraphicsComm
 	return InterpolateResult::Failed;
 }
 
-NGXResult FrameGenerator::Evaluate(ID3D12GraphicsCommandList* cmdList, const NGXParameter& params)
+NGXResult FrameGenerator::Evaluate(ID3D12GraphicsCommandList* cmdList, const NGXParameter& params,
+	ID3D12GraphicsCommandList* captureList, bool cooperative)
 {
 	auto backbuffer = params.GetOr<ID3D12Resource*>("DLSSG.Backbuffer", nullptr);
 	auto output = params.GetOr<ID3D12Resource*>("DLSSG.OutputInterpolated", nullptr);
@@ -923,14 +932,28 @@ NGXResult FrameGenerator::Evaluate(ID3D12GraphicsCommandList* cmdList, const NGX
 		time = 0.0f;
 	}
 
+	// The set's later evaluations go by what its first one decided, whichever way that ended
+	const bool first = params.GetOr<uint32_t>("DLSSG.MultiFrameIndex", 1) <= 1;
+	if (first)
+	{
+		copiesOnly = false;
+		notCaptured = "the back buffer or the output is missing";
+	}
+
 	if (!backbuffer || !output)
 	{
 		Log::Error("Missing backbuffer or output");
 		return NGX_FAIL_INVALID_PARAMETER;
 	}
 
-	if (params.GetOr<uint32_t>("DLSSG.MultiFrameIndex", 1) <= 1)
+	if (first)
 		Timing::RealFrame();
+
+	// What reads the game's resources at a set's first evaluation goes to the capture list where there is one. It runs
+	// right before cmdList with the resources in the same states, so anything recorded there could be in cmdList too.
+	// It may hold the caller's own commands already, with any state set: what's recorded there sets all it uses, like
+	// it does in cmdList
+	ID3D12GraphicsCommandList* const captureTo = first && captureList ? captureList : cmdList;
 
 	// Everything recorded from here on, whichever way out
 	struct Timed
@@ -939,29 +962,62 @@ NGXResult FrameGenerator::Evaluate(ID3D12GraphicsCommandList* cmdList, const NGX
 		ID3D12GraphicsCommandList* list;
 		~Timed() { timer.End(list); }
 	} timed{ timer, cmdList };
+
+	// Not from the capture list, which may run on another queue, a while before cmdList: its copies aren't counted
 	timer.Begin(device.Get(), cmdList);
 
 	// While the network port's kernels are being created: a bar in the real and the generated frames, only where the
 	// game gets both, else it would blink with every other frame. Never in the back buffer
 	const auto progress = NetworkPort::Progress();
 
-	if (outputReal)
-	{
-		Copy(cmdList, outputReal, OutputState, backbuffer, BackbufferState);
-		DrawProgressBar(cmdList, outputReal, progress.done, progress.total);
-	}
+	// Where the real frame is read from: the game's back buffer, or for a cooperative caller once the set's first
+	// evaluation copied it, the dll's copy. The same bits (a CopyResource, at most into the UNORM twin of an sRGB
+	// format, which copies take as the same format), and the game may be writing its own already
+	const auto realSource = [&]() -> std::pair<ID3D12Resource*, D3D12_RESOURCE_STATES>
+		{
+			if (copiesOnly)
+				return { context->frames[context->current].backbuffer.Get(), XeFGInputState };
 
-	if (!params.GetOr<uint32_t>("DLSSG.EnableInterp", 1))
+			return { backbuffer, BackbufferState };
+		};
+
+	const auto writeReal = [&](ID3D12GraphicsCommandList* list)
+		{
+			const auto [source, sourceState] = realSource();
+			Copy(list, outputReal, OutputState, source, sourceState);
+			DrawProgressBar(list, outputReal, progress.done, progress.total);
+		};
+
+	const bool interpolation = params.GetOr<uint32_t>("DLSSG.EnableInterp", 1) != 0;
+	const bool inputs = params.GetOr<ID3D12Resource*>("DLSSG.Depth", nullptr) &&
+		params.GetOr<ID3D12Resource*>("DLSSG.MVecs", nullptr);
+
+	// The real output. With a capture list it's written after the capture, from the dll's copy, into the evaluation's
+	// own list: a write to one of the set's outputs, which OptiScaler allows after the capture, and the game doesn't
+	// wait for it. Without one (or a capture), first thing from the back buffer into cmdList as always: nothing is
+	// captured then, and on D3D12OnVk the back buffer is given back to vkd3d-proton at the end of the list it was
+	// borrowed in (Exports.cpp restores cmdList's)
+	const bool realAfterCapture = outputReal && captureTo != cmdList && interpolation && inputs;
+
+	if (outputReal && !realAfterCapture)
+		writeReal(cmdList);
+
+	if (!interpolation)
 	{
 		if (context)
 			context->pairValid = false;
 
+		if (first)
+			notCaptured = "interpolation is off (DLSSG.EnableInterp 0)";
+
 		return NGX_SUCCESS;
 	}
 
-	if (!params.GetOr<ID3D12Resource*>("DLSSG.Depth", nullptr) ||
-		!params.GetOr<ID3D12Resource*>("DLSSG.MVecs", nullptr))
+	if (!inputs)
 	{
+		if (first)
+			notCaptured = "depth or motion vectors are missing";
+
 		Log::Error("Missing depth or motion vectors");
 		return NGX_FAIL_INVALID_PARAMETER;
 	}
@@ -970,13 +1026,33 @@ NGXResult FrameGenerator::Evaluate(ID3D12GraphicsCommandList* cmdList, const NGX
 	const uint32_t frameCount = std::clamp(params.GetOr<uint32_t>("DLSSG.MultiFrameCount", 1), 1u, MaxFrames);
 	const uint32_t frameIndex = std::clamp(params.GetOr<uint32_t>("DLSSG.MultiFrameIndex", 1), 1u, frameCount);
 
-	if (frameIndex == 1)
+	// A later index past MultiFrameCount clamps to 1 and captures again as always, except where the caller was told that
+	// nothing after the set's first evaluation reads the game's resources
+	if (frameIndex == 1 && (first || !copiesOnly))
 	{
-		CaptureRealFrame(cmdList, params);
+		CaptureRealFrame(captureTo, params, captureTo != cmdList);
+
+		// D3D12OnVk: the game's images the capture borrowed go back to vkd3d-proton's layouts at the end of the capture
+		// list, so that nothing after it touches them, before anything is recorded into cmdList
+		if (captureTo != cmdList && D3D12OnVk::IsDevice(device.Get()))
+			D3D12OnVk::RestoreLayouts(captureTo);
+
+		// From here on, and in the set's later evaluations, XeFG reads only the copies, and the back buffer is read
+		// from the dll's copy where there is one. Without a context (a 16-bit float back buffer XeFG doesn't take, or a
+		// failed creation) or with a failed copy, the back buffer itself is shown, read where it's needed as always
+		const bool copied = context && context->frames[context->current].valid;
+		copiesOnly = cooperative && copied;
+		notCaptured = copied ? nullptr
+			: context ? "a copy of the game's resources failed"
+			: settings.format == DXGI_FORMAT_R16G16B16A16_FLOAT ? "a 16-bit float back buffer, XeFG has no context for it"
+			: "XeFG has no context";
 
 		Plugin::Report({ settings.width, settings.height, frameCount,
 			settings.uiMode != XEFGD_UI_MODE_AUTO, settings.model == XeFGXmxModel, settings.waveMatrix, context == nullptr,
 			settings.format == DXGI_FORMAT_R16G16B16A16_FLOAT });
+
+		if (realAfterCapture)
+			writeReal(cmdList);
 	}
 
 	const auto result = Interpolate(cmdList, output->GetDesc(), frameIndex, frameCount, time);
@@ -985,7 +1061,10 @@ NGXResult FrameGenerator::Evaluate(ID3D12GraphicsCommandList* cmdList, const NGX
 	if (result == InterpolateResult::Interpolated)
 		Copy(cmdList, output, OutputState, context->outputs[frameIndex - 1].Get(), OutputState);
 	else
-		Copy(cmdList, output, OutputState, backbuffer, BackbufferState);
+	{
+		const auto [source, sourceState] = realSource();
+		Copy(cmdList, output, OutputState, source, sourceState);
+	}
 
 	if (outputReal)
 		DrawProgressBar(cmdList, output, progress.done, progress.total);

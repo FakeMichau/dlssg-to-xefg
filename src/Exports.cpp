@@ -13,6 +13,8 @@
 
 #include <atomic>
 #include <map>
+#include <mutex>
+#include <string>
 #include <vector>
 
 #define NGX_EXPORT extern "C" __declspec(dllexport)
@@ -27,6 +29,10 @@ struct FeatureHandle : NGXHandle
 	ComPtr<ID3D12Device> device;
 	ComPtr<ID3D12DXVKInteropDevice1> interop;
 	bool onVulkan = false;
+
+	// The generator that told OptiScaler the current set's later evaluations read none of the game's resources (see
+	// CooperativeCapture), they read its copies
+	const FrameGenerator* capturedBy = nullptr;
 };
 
 // The D3D12OnVk device the Vulkan exports' features run on, and the D3D12 ones' on vkd3d-proton: created by the
@@ -348,6 +354,100 @@ NGX_EXPORT NGXResult NVSDK_NGX_D3D12_ReleaseFeature(NGXHandle* handle)
 	return NGX_SUCCESS;
 }
 
+// OptiScaler's cooperative capture, which lets the game's next frame run beside a set's generated frames. Before each
+// set's first evaluation (DLSSG.MultiFrameIndex 1) OptiScaler sets uint OptiScaler.DLSSG.InputsCaptured to 0, and may
+// set pointer OptiScaler.DLSSG.CaptureList to an open command list of its own, of the evaluation's type and device, that
+// runs right before the evaluation's list with the game's resources in the same states. The dll then records every read
+// of the game's resources for the whole set into it (FrameGenerator::Evaluate), leaves them in their states, and sets
+// InputsCaptured and CaptureListUsed (both 0 before) to 1: OptiScaler may let the game's next frame run once that list
+// is done. The list may hold OptiScaler's own commands already (its HUD fixup), recorded before the evaluation.
+// Without a capture list, InputsCaptured = 1 says that the set's later evaluations read none of them, only the dll's
+// copies: the game may run once the first evaluation's list is done (CaptureListUsed stays 0, as it does wherever the
+// list was refused). Wherever that isn't so both stay 0, and OptiScaler waits for the whole set as before. Without OptiScaler (neither parameter) nothing changes. PopulateParameters tells OptiScaler the dll takes
+// part, on D3D12: the Vulkan exports have no D3D12 command lists to take
+namespace CooperativeCapture
+{
+	// What the log said last of the capture list and of InputsCaptured, it speaks again when that changes. A host can
+	// change it with every set (one that gives a capture list every other frame), so only the first changes are Info
+	static std::mutex lock;
+	static std::string listLogged, capturedLogged;
+	static uint32_t changes = 0;
+	constexpr uint32_t InfoChanges = 32;
+
+	static void Say(std::string& logged, std::string state)
+	{
+		std::scoped_lock guard(lock);
+		if (state == logged)
+			return;
+
+		if (++changes < InfoChanges)
+			Log::Info("{}", state);
+		else if (changes == InfoChanges)
+			Log::Info("{} (further changes of OptiScaler's capture are logged at debug level)", state);
+		else
+			Log::Debug("{}", state);
+
+		logged = std::move(state);
+	}
+
+	// At a set's first evaluation: whether the caller asks for InputsCaptured
+	static bool Asked(const NGXParameter& params)
+	{
+		unsigned int captured = 0;
+		return params.Get("OptiScaler.DLSSG.InputsCaptured", &captured) == NGX_SUCCESS ||
+			params.GetOr<void*>("OptiScaler.DLSSG.CaptureList", nullptr);
+	}
+
+	// The caller's capture list where it can take the capture, else nullptr. state: which, and why for the log
+	static ID3D12GraphicsCommandList* List(const NGXParameter& params, ID3D12GraphicsCommandList* cmdList,
+		std::string& state)
+	{
+		auto list = static_cast<ID3D12GraphicsCommandList*>(params.GetOr<void*>("OptiScaler.DLSSG.CaptureList", nullptr));
+		if (!list)
+		{
+			state = "OptiScaler gives no capture list, a set's capture runs in its first evaluation's list";
+			return nullptr;
+		}
+
+		// Devices through ReShade's proxies, which hand out their own
+		ComPtr<ID3D12Device> device, listDevice;
+		if (list->GetType() != cmdList->GetType())
+		{
+			state = std::format("OptiScaler's capture list refused: of command list type {}, the evaluation's is {}",
+				(int)list->GetType(), (int)cmdList->GetType());
+		}
+		else if (FAILED(WithoutReShade(cmdList)->GetDevice(IID_PPV_ARGS(&device))) ||
+			FAILED(WithoutReShade(list)->GetDevice(IID_PPV_ARGS(&listDevice))) || device.Get() != listDevice.Get())
+		{
+			state = "OptiScaler's capture list refused: of another device than the evaluation's";
+		}
+		else
+		{
+			state = "OptiScaler's capture list takes each set's reads of the game's resources";
+			return list;
+		}
+
+		return nullptr;
+	}
+
+	// After a set's first evaluation: InputsCaptured, and CaptureListUsed where the set's reads of the game's resources
+	// went to the capture list (listUsed: the generator was given it). Set to 0 too, should a 1 of an earlier set be
+	// left. Whether InputsCaptured is 1
+	static bool Report(NGXParameter& params, const FrameGenerator& generator, std::string listState, bool listUsed)
+	{
+		const char* notCaptured = generator.NotCaptured();
+		params.Set("OptiScaler.DLSSG.InputsCaptured", notCaptured ? 0u : 1u);
+		params.Set("OptiScaler.DLSSG.CaptureListUsed", !notCaptured && listUsed ? 1u : 0u);
+
+		Say(listLogged, std::move(listState));
+		Say(capturedLogged, notCaptured ? std::format("OptiScaler.DLSSG.InputsCaptured stays 0: {}", notCaptured)
+			: listUsed ? "OptiScaler.DLSSG.InputsCaptured = 1: nothing after the capture list reads the game's resources"
+			: "OptiScaler.DLSSG.InputsCaptured = 1: a set's later evaluations read only the dll's copies");
+
+		return !notCaptured;
+	}
+} // namespace CooperativeCapture
+
 NGX_EXPORT NGXResult NVSDK_NGX_D3D12_EvaluateFeature(ID3D12GraphicsCommandList* cmdList, const NGXHandle* handle,
 	NGXParameter* params, void*)
 {
@@ -358,11 +458,11 @@ NGX_EXPORT NGXResult NVSDK_NGX_D3D12_EvaluateFeature(ID3D12GraphicsCommandList* 
 
 	// The handle is ours, const only in NGX's signature
 	auto feature = const_cast<FeatureHandle*>(static_cast<const FeatureHandle*>(handle));
+	const bool first = params->GetOr<uint32_t>("DLSSG.MultiFrameIndex", 1) <= 1;
 
 	// A feature moves between vkd3d-proton's D3D12 and its Vulkan device with a new generator at the next pair's
 	// first frame: for the tab's switch, and when the Vulkan device's matrices turn out not to be the kernels'
-	if (const bool wanted = feature->interop && OnVkd3dVulkan(*feature);
-		wanted != feature->onVulkan && params->GetOr<uint32_t>("DLSSG.MultiFrameIndex", 1) <= 1)
+	if (const bool wanted = feature->interop && OnVkd3dVulkan(*feature); wanted != feature->onVulkan && first)
 	{
 		Log::Info("vkd3d-proton: XeFG moves to its {}", wanted ? "Vulkan device" : "D3D12");
 		DeferredDestroy::Add(std::move(feature->generator));
@@ -370,8 +470,43 @@ NGX_EXPORT NGXResult NVSDK_NGX_D3D12_EvaluateFeature(ID3D12GraphicsCommandList* 
 		feature->onVulkan = wanted;
 	}
 
+	// OptiScaler's cooperative capture, at a set's first evaluation
+	const bool asked = first && CooperativeCapture::Asked(*params);
+	std::string captureState;
+	ID3D12GraphicsCommandList* const captureList =
+		asked ? CooperativeCapture::List(*params, cmdList, captureState) : nullptr;
+
+	if (first)
+		feature->capturedBy = nullptr;
+
+	// The feature's generator evaluates, and at a set's first evaluation tells OptiScaler what it asks
+	const auto evaluate = [&](ID3D12GraphicsCommandList* list, const NGXParameter& parameters,
+		ID3D12GraphicsCommandList* capture)
+		{
+			// The set's copies went with the generator that made them (vkd3d-proton's interop gave up mid-set). They are
+			// images of the Vulkan device, which only a Vulkan command buffer of the interop that just failed could
+			// read, and this generator would read the game's back buffer, which the game may be writing already. So the
+			// set's remaining evaluations record nothing and leave the output as it was, a stale frame instead of a
+			// failure, which can make Streamline turn frame generation off
+			if (!first && feature->capturedBy && feature->capturedBy != feature->generator.get())
+			{
+				static const bool logged = (Log::Warn("OptiScaler's capture: a set's copies went with the generator "
+					"that made them, its remaining evaluations leave their outputs as they were"), true);
+				return NGX_SUCCESS;
+			}
+
+			const NGXResult result = feature->generator->Evaluate(list, parameters, capture, asked);
+			if (asked &&
+				CooperativeCapture::Report(*params, *feature->generator, std::move(captureState), capture != nullptr))
+			{
+				feature->capturedBy = feature->generator.get();
+			}
+
+			return result;
+		};
+
 	if (!feature->onVulkan)
-		return feature->generator->Evaluate(cmdList, *params);
+		return evaluate(cmdList, *params, captureList);
 
 	// vkd3d-proton hands out the Vulkan command buffer its list records into, and takes its own state for lost
 	if (!vulkanDevice)
@@ -390,15 +525,38 @@ NGX_EXPORT NGXResult NVSDK_NGX_D3D12_EvaluateFeature(ID3D12GraphicsCommandList* 
 		feature->generator = std::make_shared<FrameGenerator>(feature->device.Get());
 		feature->interop.Reset();
 		feature->onVulkan = false;
-		return feature->generator->Evaluate(cmdList, *params);
+		return evaluate(cmdList, *params, captureList);
+	}
+
+	// OptiScaler's capture list is wrapped first: XeFG's own command lists record into the command buffer wrapped last
+	// (D3D12OnVk's current), the evaluation's. The FrameGenerator gives the game's images the capture borrowed back at
+	// the capture list's end
+	ComPtr<ID3D12GraphicsCommandList> vkd3dCapture, wrappedCapture;
+	if (captureList)
+	{
+		vkd3dCapture = WithoutReShade(captureList);
+		VkCommandBuffer captureBuffer = VK_NULL_HANDLE;
+		if (HRESULT hr = feature->interop->BeginVkCommandBufferInterop(vkd3dCapture.Get(), &captureBuffer);
+			FAILED(hr) || !captureBuffer)
+		{
+			captureState = std::format("OptiScaler's capture list refused: vkd3d-proton gives no Vulkan command buffer "
+				"for it ({:X}), a set's capture runs in its first evaluation's list", (uint32_t)hr);
+			vkd3dCapture.Reset();
+		}
+		else
+			wrappedCapture.Attach(D3D12OnVk::WrapCommandBuffer(vulkanDevice.Get(), captureBuffer));
 	}
 
 	ComPtr<ID3D12GraphicsCommandList> wrapped;
 	wrapped.Attach(D3D12OnVk::WrapCommandBuffer(vulkanDevice.Get(), commandBuffer));
 
 	Vkd3dParameters vkd3dParams(*params, vulkanDevice.Get(), feature->interop.Get());
-	const NGXResult result = feature->generator->Evaluate(wrapped.Get(), vkd3dParams);
+	const NGXResult result = evaluate(wrapped.Get(), vkd3dParams, wrappedCapture.Get());
 	D3D12OnVk::RestoreLayouts(wrapped.Get());
+
+	if (vkd3dCapture)
+		feature->interop->EndVkCommandBufferInterop(vkd3dCapture.Get());
+
 	feature->interop->EndVkCommandBufferInterop(vkd3dList.Get());
 	return result;
 }
@@ -434,6 +592,8 @@ NGX_EXPORT NGXResult NVSDK_NGX_D3D12_PopulateParameters_Impl(NGXParameter* param
 	params->Set("DLSSG.MultiFrameCountMax", (int)FrameGenerator::MaxFrames);
 	// Asked before Init too (OptiScaler does when it loads this dll), XeFG is searched for once
 	params->Set("FrameInterpolation.SupportsInterpolationTime", XeFG::Load() && XeFG::SupportsTime() ? 1 : 0);
+	// See CooperativeCapture
+	params->Set("OptiScaler.DLSSG.SupportsCaptureList", 1u);
 
 	return NGX_SUCCESS;
 }
@@ -566,5 +726,11 @@ NGX_EXPORT NGXResult NVSDK_NGX_VULKAN_EvaluateFeature(VkCommandBuffer cmdBuffer,
 
 NGX_EXPORT NGXResult NVSDK_NGX_VULKAN_PopulateParameters_Impl(NGXParameter* params)
 {
-	return NVSDK_NGX_D3D12_PopulateParameters_Impl(params);
+	const NGXResult result = NVSDK_NGX_D3D12_PopulateParameters_Impl(params);
+
+	// Its command lists are D3D12's, see CooperativeCapture
+	if (params)
+		params->Set("OptiScaler.DLSSG.SupportsCaptureList", 0u);
+
+	return result;
 }

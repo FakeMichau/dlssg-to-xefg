@@ -20,8 +20,18 @@ public:
 
 	explicit FrameGenerator(ID3D12Device* device) : device(device) {}
 
-	// Called once per generated frame, DLSSG.MultiFrameIndex 1 starts a new real frame
-	NGXResult Evaluate(ID3D12GraphicsCommandList* cmdList, const NGXParameter& params);
+	// Called once per generated frame, DLSSG.MultiFrameIndex 1 starts a new real frame.
+	//
+	// OptiScaler's cooperative capture (Exports.cpp's CooperativeCapture), at a set's first evaluation: captureList is
+	// a command list of the caller's that runs right before cmdList, with the game's resources in the same states, and
+	// takes every read of them for the whole set. cooperative: the caller asks whether the set's later evaluations read
+	// none of them (NotCaptured), they then read the dll's copies instead. Neither changes anything for other callers
+	NGXResult Evaluate(ID3D12GraphicsCommandList* cmdList, const NGXParameter& params,
+		ID3D12GraphicsCommandList* captureList = nullptr, bool cooperative = false);
+
+	// After a set's first evaluation, until the next one: why something after captureList (or without one, after that
+	// evaluation's list) may still read a resource of the game's, nullptr where nothing does
+	const char* NotCaptured() const { return notCaptured; }
 
 private:
 	// What the context was created for, it's recreated when any of it changes
@@ -57,9 +67,12 @@ private:
 		ComPtr<ID3D12Resource> outputs[MaxFrames];
 		xefgd_2d_t outputBases[MaxFrames]{};
 
-		// Ping-ponged between the previous and the current real frame
-		Frame frames[2];
+		// The previous and the current real frame, ping-ponged between the first two. A capture into a capture list goes
+		// to the one neither is in: it may run beside the last set's evaluations, which read both (OptiScaler's capture
+		// list on the game's queue, its evaluations on another)
+		Frame frames[3];
 		uint32_t current = 0;
+		uint32_t previous = 1;
 
 		// The previous and the current real frame can be interpolated
 		bool pairValid = false;
@@ -98,7 +111,7 @@ private:
 
 	bool CreateContext();
 	void DrawProgressBar(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* target, uint32_t done, uint32_t total);
-	void CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const NGXParameter& params);
+	void CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const NGXParameter& params, bool besideLastSet);
 	bool HalfUsable(ID3D12Resource* depth, ID3D12Resource* mvecs, const xefgd_frame_t& data) const;
 	bool CaptureHalf(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* depth, ID3D12Resource* mvecs, bool depthInverted,
 		Frame& frame);
@@ -112,4 +125,9 @@ private:
 	HalfPass halfPass;
 	GpuTimer timer;
 	bool createFailed = false; // retried when the settings change
+
+	// Fixed at a set's first evaluation for a cooperative caller: the later ones read the back buffer from the dll's
+	// copy of it, the game may be writing its own already. And what NotCaptured says
+	bool copiesOnly = false;
+	const char* notCaptured = "no set evaluated yet";
 };
