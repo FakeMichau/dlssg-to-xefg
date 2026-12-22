@@ -182,6 +182,10 @@ static ID3D12Device* Vkd3dVulkanDevice(ID3D12Device* device, ComPtr<ID3D12DXVKIn
 				subgroups = f->subgroupSizeControl && f->computeFullSubgroups;
 				dots = f->shaderIntegerDotProduct;
 			}
+			else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES)
+			{
+				info.halfFloats = reinterpret_cast<const VkPhysicalDeviceVulkan12Features*>(next)->shaderFloat16;
+			}
 			else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_8_FEATURES_KHR)
 			{
 				info.depthColorCopies = reinterpret_cast<const VkPhysicalDeviceMaintenance8FeaturesKHR*>(next)->maintenance8;

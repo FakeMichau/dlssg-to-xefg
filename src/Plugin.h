@@ -46,6 +46,8 @@ namespace Plugin
 		// Depth and motion vectors that come at the back buffer's size go to XeFG at half of it per axis
 		// (FrameGenerator::CaptureHalf)
 		std::atomic_bool halfInputs = false;
+		// The final blend is the dll's own, which samples moving textures sharper (shaders/SharpBlend.hlsl). Default network
+		std::atomic_bool sharpBlend = false;
 		// On vkd3d-proton, where its D3D12 has int8 wave matrices or the port's dot products and its Vulkan device the
 		// network port's cooperative matrices, or where the Vulkan device runs the port's int8 dot products: XeFG runs
 		// on a D3D12OnVk device over the Vulkan device (Exports.cpp). Off: on vkd3d-proton's D3D12. Otherwise XeFG runs

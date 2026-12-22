@@ -34,6 +34,7 @@
 #include "shaders/PortUNetRdna3Emu.h"
 #endif
 #include "shaders/PortUNetUp.h"
+#include "shaders/SharpBlend.h"
 #include "shaders/XeFGFlowUp.h"
 #include "shaders/XeFGSplatPadded.h"
 
@@ -43,6 +44,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -90,6 +92,9 @@ namespace
 		UNet9,       // 35852
 		UNet10,      // 28764
 		FlowUp,      // 3892, not ported: replaced by XeFGFlowUp.hlsl, which scales the flows
+		Stem,        // 38704, not ported: what it warps with is what the sharp blend warps again (SharpBlend.hlsl)
+		StemLow,     // 41888, the same for depth and motion vectors smaller than the output (two, by the depth's direction)
+		Blend,       // 6032, replaced by SharpBlend.hlsl while that is on
 	};
 
 	struct Known
@@ -131,6 +136,15 @@ namespace
 		{ 35852, 0x1f9af5ebb3b64e33, Layer::UNet9, 0 },
 		{ 28764, 0xb162cac2c4a02dad, Layer::UNet10, 0 },
 		{ 3892, 0x0b7ec63a601e6fc4, Layer::FlowUp, 0 },
+		{ 38704, 0x3a472f124f694e8a, Layer::Stem, 0 },
+		{ 41888, 0x34de9edabd9d6241, Layer::StemLow, 0 },
+		{ 41888, 0x0e500914f10bb805, Layer::StemLow, 0 },
+		{ 6032, 0xd18d9634b80ffd65, Layer::Blend, 0 },
+		// The same for 10-bit outputs
+		{ 38888, 0x237a19e6b6f21bfc, Layer::Stem, 0 },
+		{ 42068, 0xeb22e9f2b50412ad, Layer::StemLow, 0 },
+		{ 42068, 0x650b97d5a03a5927, Layer::StemLow, 0 },
+		{ 6108, 0x1213971ea7ad8726, Layer::Blend, 0 },
 	};
 
 	// Where XeFG's root signature puts a register: root parameter and descriptor offset in its table
@@ -152,6 +166,7 @@ namespace
 		Layer layer;
 		uint32_t clamp;
 		std::vector<Param> params;
+		bool separate = false; // Blend: the one for 10-bit outputs
 		// Held so that no other pipeline gets its address while it's known (XeFG recreates its pipelines with its
 		// context)
 		ComPtr<ID3D12PipelineState> pso;
@@ -195,7 +210,7 @@ namespace
 	constexpr const char* PartNames[Parts] = { "coarse flow net", "refinement flow net", "fusion U-Net" };
 	constexpr const char* LayerNames[] = { "CoarseIn", "CoarseDown", "CoarseConv", "CoarseHead", "RefineIn", "RefineDown",
 		"RefineConv", "RefineHead", "UNet0", "UNet1", "UNet2", "UNet3", "UNet4", "UNet5", "UNet6", "UNet7", "UNet8", "UNet9",
-		"UNet10", "FlowUp" };
+		"UNet10", "FlowUp", "Stem", "StemLow", "Blend" };
 
 	// Every compute pipeline XeFG created, by blob size and hash: what a part that didn't match should have found
 	struct Seen
@@ -302,6 +317,10 @@ namespace
 		bool scaled = false;           // the flow upsample got its scales
 		uint32_t span = 0;             // dispatches of the flow nets: counted while they run, expected while left out
 		std::vector<Capture> skipped;  // the dispatches left out so far, should XeFG record something else than expected
+
+		bool sharp = false; // the blend is SharpBlend.hlsl's
+		bool blended = false; // XeFG's blend was one the sharp one can replace
+		Capture stem;       // XeFG's stem, recorded as it is: the sharp blend needs what it was bound to
 	};
 
 	thread_local Recording* recording = nullptr;
@@ -870,14 +889,14 @@ namespace
 	constexpr auto Srv = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
 	constexpr auto Uav = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
 
-	// XeFG's root constants (b0) of the captured dispatch
-	const std::vector<uint32_t>* Constants(const Capture& c)
+	// XeFG's root constants (b0, or another register) of the captured dispatch
+	const std::vector<uint32_t>* Constants(const Capture& c, UINT reg = 0)
 	{
 		for (UINT i = 0; i < c.shader->params.size(); i++)
 		{
 			const auto& p = c.shader->params[i];
 			auto arg = c.args.find(i);
-			if (p.type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS && p.reg == 0 && p.space == 0 && arg != c.args.end())
+			if (p.type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS && p.reg == reg && p.space == 0 && arg != c.args.end())
 				return &arg->second.constants;
 		}
 		return nullptr;
@@ -1637,6 +1656,83 @@ namespace
 		Apply(r.list, r.rootSignature, r.pso, r.args);
 	}
 
+	// Shaders can take 16-bit floats on the device
+	bool HalfFloats(ID3D12Device* device)
+	{
+		if (D3D12OnVk::IsDevice(device))
+			return D3D12OnVk::HalfFloats(device);
+
+		D3D12_FEATURE_DATA_D3D12_OPTIONS4 options{};
+		return SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, &options, sizeof(options))) &&
+			options.Native16BitShaderOpsSupported;
+	}
+
+	// XeFG's blend as the dll's sharp one (shaders/SharpBlend.hlsl), which warps with the motion vectors again. Failed:
+	// XeFG's has to run
+	Result RecordBlend(Recording& r, const Capture& blend)
+	{
+		ComPtr<ID3D12Device> device;
+		if (!r.stem.shader || FAILED(r.list->GetDevice(IID_PPV_ARGS(&device))) || !Prepare(device.Get()))
+			return Result::Failed;
+
+		const auto* s = Constants(r.stem, 6);
+		const auto* b = Constants(blend);
+		// The blend's word 15 is XeFG's debug lines
+		if (!s || !b || s->size() < 51 || b->size() < 16 || (*b)[15] != 0)
+			return Result::Failed;
+
+		const Blob kernel = HalfFloats(device.Get()) ? B(SharpBlendHalf) : B(SharpBlend);
+		if (!Ready(device.Get(), { kernel }))
+			return Result::NotReady;
+
+		// Only the blend for 10-bit outputs reads its fourth warp from a texture, the other takes it from alphas
+		const auto fourth = blend.shader->separate ? Descriptor(blend, Srv, 4) : D3D12_GPU_DESCRIPTOR_HANDLE{};
+		if (blend.shader->separate && !fourth.ptr)
+			return Result::Failed;
+
+		// The stem's inputs, then the blend's, in the order of the shader's registers
+		const D3D12_GPU_DESCRIPTOR_HANDLE inputs[] = {
+			Descriptor(r.stem, Srv, 2), Descriptor(r.stem, Srv, 3), Descriptor(r.stem, Srv, 4), Descriptor(r.stem, Srv, 6),
+			Descriptor(r.stem, Srv, 8), Descriptor(blend, Srv, 0), Descriptor(blend, Srv, 1), Descriptor(blend, Srv, 2),
+			Descriptor(blend, Srv, 3), Descriptor(blend, Srv, 5), Descriptor(blend, Srv, 6), Descriptor(blend, Srv, 7),
+			Descriptor(blend, Srv, 8), Descriptor(blend, Srv, 9), Descriptor(blend, Srv, 10),
+			fourth.ptr ? fourth : Descriptor(blend, Srv, 3) };
+		const auto output = Descriptor(blend, Uav, 0);
+		if (!output.ptr || std::ranges::any_of(inputs, [](const auto& d) { return !d.ptr; }))
+			return Result::Failed;
+
+		const float t = std::bit_cast<float>((*s)[50]);
+		if (!(t > 0.0f && t < 1.0f))
+			return Result::Failed;
+
+		const uint32_t constants[] = {
+			(*b)[12], (*b)[13], (*b)[8], (*b)[9],   // the output's size and base
+			(*s)[0], (*s)[1], (*s)[4], (*s)[5],     // the two real frames' bases
+			(*s)[2], (*s)[3], (*s)[6], (*s)[7],     // and sizes
+			(*s)[42], (*s)[43], (*s)[44], (*s)[45], // 1 / their textures' sizes
+			(*s)[12], (*s)[13], (*s)[32], (*s)[33], // the motion vectors' size and base
+			(*s)[16], (*s)[17], (*s)[20], (*s)[21], // the splat's size, the vectors' scale to it
+			(*s)[26], (*s)[27], (*s)[22], (*s)[23], // a cell in output pixels, their offset
+			std::bit_cast<uint32_t>(t / (1.0f - t)), r.stem.shader->layer == Layer::Stem ? 1u : 0u,
+			(*b)[0], (*b)[1], (*b)[2], (*b)[3],     // the back buffer's and the UI's base
+			(*b)[4], (*b)[5], (*b)[14],             // the HUD-less color's, the UI mode
+			blend.shader->separate ? 1u : 0u };
+
+		static bool logged = false;
+		if (!std::exchange(logged, true))
+			Log::Info("Sharp blend: {}x{}, motion vectors {}x{}, {} bit floats", constants[0], constants[1], constants[16],
+				constants[17], kernel.data == SharpBlendHalf ? 16 : 32);
+
+		Use(r.list, K(kernel.data));
+		setConstants(r.list, 0, UINT(std::size(constants)), constants, 0);
+		for (UINT i = 0; i < std::size(inputs); i++)
+			setTable(r.list, 1 + i, inputs[i]);
+		setTable(r.list, 1 + UINT(std::size(inputs)), output);
+		// 8x8 threads of 2x2 pixels
+		dispatch(r.list, (constants[0] + 15) / 16, (constants[1] + 15) / 16, 1);
+		return Result::Done;
+	}
+
 	// True for a dispatch of the flow nets that is left out. In the evaluation that runs them it only counts them
 	bool Shared(Recording& r, UINT x, UINT y, UINT z)
 	{
@@ -1852,6 +1948,33 @@ namespace
 			return;
 		Retime(*r);
 
+		if (r->sharp && r->shader && r->captured.empty())
+		{
+			const Layer layer = r->shader->layer;
+			if (layer == Layer::Stem || layer == Layer::StemLow)
+				r->stem = { r->shader, r->rootSignature, r->pso, r->args, { x, y, z } };
+			else if (layer == Layer::Blend)
+			{
+				Result result;
+				{
+					std::scoped_lock guard(lock);
+					result = port.failed ? Result::Failed : RecordBlend(*r, { r->shader, r->rootSignature, r->pso, r->args, { x, y, z } });
+				}
+				if (result == Result::Failed)
+				{
+					static bool logged = false;
+					if (!std::exchange(logged, true))
+						Log::Warn("Sharp blend: XeFG's passes weren't as expected, XeFG's own blend runs");
+				}
+				if (result != Result::Done)
+					dispatch(list, x, y, z);
+				else
+					Apply(list, r->rootSignature, r->pso, r->args);
+				r->blended = true;
+				return;
+			}
+		}
+
 		if (r->path == Path::None)
 			return dispatch(list, x, y, z);
 
@@ -1860,7 +1983,7 @@ namespace
 			(!r->shader || PartOf(r->shader->layer) != PartOf(r->captured.front().shader->layer)))
 			Fail(*r, PartOf(r->captured.front().shader->layer));
 
-		if (!r->shader || r->shader->layer == Layer::FlowUp || partOff[PartOf(r->shader->layer)] ||
+		if (!r->shader || r->shader->layer >= Layer::FlowUp || partOff[PartOf(r->shader->layer)] ||
 			!Ports(r->path, PartOf(r->shader->layer)))
 			return dispatch(list, x, y, z);
 
@@ -2005,7 +2128,7 @@ void NetworkPort::OnPipeline(ID3D12PipelineState* pso, const void* blob, size_t 
 	if (!known)
 		return;
 
-	Shader shader{ known->layer, known->clamp, {}, pso };
+	Shader shader{ known->layer, known->clamp, {}, size == 6108, pso };
 	ComPtr<ID3D12VersionedRootSignatureDeserializer> deserializer;
 	const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* desc = nullptr;
 	if (FAILED(D3D12CreateVersionedRootSignatureDeserializer(blob, size, IID_PPV_ARGS(&deserializer))) ||
@@ -2123,7 +2246,7 @@ void NetworkPort::ReplacementFailed()
 	flowUnscaled = true;
 }
 
-void NetworkPort::Begin(ID3D12GraphicsCommandList* list, Path path, float time, Pair pair, bool paddedSplat)
+void NetworkPort::Begin(ID3D12GraphicsCommandList* list, Path path, float time, Pair pair, bool paddedSplat, bool sharp)
 {
 	static const bool ownSplat = []
 		{
@@ -2178,7 +2301,7 @@ void NetworkPort::Begin(ID3D12GraphicsCommandList* list, Path path, float time, 
 	if (ownTime)
 		time = 0.0f;
 
-	if (off || (path == Path::None && time <= 0.0f) || !list)
+	if (off || (path == Path::None && time <= 0.0f && !sharp) || !list)
 		return;
 
 	Hook(list);
@@ -2188,11 +2311,12 @@ void NetworkPort::Begin(ID3D12GraphicsCommandList* list, Path path, float time, 
 	// Before XeFG sets anything on the list: the self-test leaves its own pipeline and root signature there
 	if (path == Path::CooperativeMatrix && !MatricesTested(list))
 		path = Path::None;
-	if (path == Path::None && time <= 0.0f)
+	if (path == Path::None && time <= 0.0f && !sharp)
 		return;
 
 	static thread_local Recording r;
 	r = Recording{ list, path, time };
+	r.sharp = sharp;
 	recording = &r;
 
 	std::scoped_lock guard(lock);
@@ -2230,6 +2354,13 @@ void NetworkPort::End()
 			pairFlows = { r.pair, r.span };
 		else if (!r.left)
 			pairFlows = {};
+	}
+
+	if (recording && recording->sharp && !recording->blended)
+	{
+		static bool logged = false;
+		if (!std::exchange(logged, true))
+			Log::Warn("Sharp blend: XeFG's blend isn't one it knows, XeFG's own runs");
 	}
 
 	if (recording && !recording->captured.empty())

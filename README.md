@@ -54,6 +54,7 @@ The tab shows whether XeFG is running and how much GPU time it takes. Settings a
   real frames may show artifacts. Always on at 5x, 6x and in constant fps mode.
 - **Half-res MVs and depth** (off): for games running without an upscaler, or for native AA. Around 10% faster, but edges of moving
   things are a little less accurate.
+- **Sharper motion** (off): keeps the detail of moving textures that XeFG blurs, most visible on roads in racing games.
 - **UI interpolation** (on): turn it off if UI glitching is distracting to you. Only available in games that give a
   HUD-less image.
 - **Run on vkd3d-proton's Vulkan device** (on): Linux only, shows up where XeFG can run there. Leave it on.

@@ -244,6 +244,9 @@ headers = {
     "PortConvLinAlg.h": ("PortConv.hlsl", "cs_6_10", sm610, port_convs("LinAlg", 1)),
     "PortUNetUp.h": ("PortUNetUp.hlsl", "cs_6_6", "dxc", {"PortUNetUp": "-DSKIP_TEX=0", "PortUNetUpTex": "-DSKIP_TEX=1"}),
     "XeFGFlowUp.h": ("XeFGFlowUp.hlsl", "cs_6_6", "dxc", {"XeFGFlowUp": ""}),
+    "SharpBlend.h": ("SharpBlend.hlsl", "cs_6_4", "dxc", {
+        "SharpBlend": "-DHALF=0", "SharpBlendHalf": "-DHALF=1 -enable-16bit-types",
+    }),
     "HalfInputs.h": ("HalfInputs.hlsl", "cs_6_0", "dxc", {"HalfInputs": ""}),
     "XeFGSplatPadded.h": ("XeFGSplatPadded.hlsl", "cs_6_0", "dxc", {"XeFGSplatPadded": ""}),
     "PortUNetAgs.h": ("PortUNetConv.hlsl", "cs_6_6", "dxc", *unet_convs("Ags", 0)),

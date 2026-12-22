@@ -884,7 +884,7 @@ FrameGenerator::InterpolateResult FrameGenerator::Interpolate(ID3D12GraphicsComm
 
 	NetworkPort::Begin(cmdList, Plugin::options.networkPort ? settings.waveMatrix : WaveMatrix::Path::None,
 		scaleFlows ? flowTime : 0.0f, { scaleFlows && frameCount > 1 ? context.get() : nullptr, frameIndex == 1 },
-		context->frames[context->current].padSplat);
+		context->frames[context->current].padSplat, scaleFlows && Plugin::options.sharpBlend);
 	auto result = XeFG::Execute(context->handle, cmdList, params, time);
 	NetworkPort::End();
 

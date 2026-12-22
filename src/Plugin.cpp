@@ -22,8 +22,8 @@ namespace
 	// No real frame for this long and frame generation is off
 	constexpr ULONGLONG IdleAfterMs = 1000;
 
-	// DLSSG_TO_XEFG_SHARE_FLOWS and DLSSG_TO_XEFG_HALF_INPUTS, 0 or 1, set the tab's switches before OptiScaler's
-	// settings are read, for runs without the menu
+	// DLSSG_TO_XEFG_SHARE_FLOWS, DLSSG_TO_XEFG_HALF_INPUTS and DLSSG_TO_XEFG_SHARP, 0 or 1, set the tab's switches
+	// before OptiScaler's settings are read, for runs without the menu
 	const bool environmentRead = []
 		{
 			char setting[8]{};
@@ -31,6 +31,8 @@ namespace
 				Plugin::options.shareFlows = setting[0] != '0';
 			if (GetEnvironmentVariableA("DLSSG_TO_XEFG_HALF_INPUTS", setting, sizeof(setting)))
 				Plugin::options.halfInputs = setting[0] != '0';
+			if (GetEnvironmentVariableA("DLSSG_TO_XEFG_SHARP", setting, sizeof(setting)))
+				Plugin::options.sharpBlend = setting[0] != '0';
 			return true;
 		}();
 
@@ -244,6 +246,17 @@ namespace
 						 "Edges of moving objects become less defined.");
 		api->Disabled(false);
 
+		bool sharpBlend = Plugin::options.sharpBlend;
+
+		if (api->Checkbox("Sharper motion", &sharpBlend))
+		{
+			Plugin::options.sharpBlend = sharpBlend;
+			api->SetBool(self, "SharpBlend", sharpBlend);
+		}
+
+		api->ItemTooltip("Keeps the detail of moving textures, such as a road at speed, that XeFG blurs.\n"
+						 "Not for the XMX network.");
+
 		// Without a HUDless image the UI is interpolated whatever the setting says
 		const bool hudlessProvided = Plugin::hudlessProvided;
 		bool uiInterpolation = !hudlessProvided || Plugin::options.uiInterpolation;
@@ -296,6 +309,7 @@ extern "C" __declspec(dllexport) bool OptiPluginInit(const OptiPluginApi* optiAp
 	Plugin::options.networkPort = api->GetBool(self, "NetworkPort", Plugin::options.networkPort);
 	Plugin::options.shareFlows = api->GetBool(self, "ShareFlows", Plugin::options.shareFlows);
 	Plugin::options.halfInputs = api->GetBool(self, "HalfInputs", Plugin::options.halfInputs);
+	Plugin::options.sharpBlend = api->GetBool(self, "SharpBlend", Plugin::options.sharpBlend);
 	Plugin::options.vkd3dVulkan = api->GetBool(self, "Vkd3dVulkan", Plugin::options.vkd3dVulkan);
 	// Wmma=false is the older AMD WMMA checkbox, off
 	const auto waveMatrices = api->GetInt(self, "WaveMatrices", api->GetBool(self, "Wmma", true)

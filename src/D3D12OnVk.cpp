@@ -324,6 +324,7 @@ namespace
 		D3D12OnVk::DotSupport dots;       // see D3D12OnVk::IntegerDotProducts and DotSubgroupSize
 		bool fuseDots = false;          // see FuseDotAccumulate
 		bool depthColorCopies = false;  // see DeviceInfo::depthColorCopies
+		bool halfFloats = false;        // see D3D12OnVk::HalfFloats
 
 		// The game's command buffer of the evaluation in progress. XeFG's own command lists record into it instead of
 		// being submitted, a game's queues are only safe to use from the game
@@ -3000,6 +3001,11 @@ ID3D12Device* D3D12OnVk::CreateDevice(const DeviceInfo& info)
 	vk.vkGetPhysicalDeviceFeatures2(info.physicalDevice, &features);
 	device->integerDotProduct = features13.shaderIntegerDotProduct && vk.vkGetDeviceImageMemoryRequirements;
 
+	VkPhysicalDeviceDriverProperties driver{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES };
+	VkPhysicalDeviceProperties2 driverProperties{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &driver };
+	vk.vkGetPhysicalDeviceProperties2(info.physicalDevice, &driverProperties);
+	device->halfFloats = features12.shaderFloat16 && (info.halfFloats || driver.driverID == VK_DRIVER_ID_MESA_RADV);
+
 	// For DXIL shaders using Device scope, see Translate
 	// ponytail: like integer dot products, assumes the device enabled the memory model when the GPU has it
 	device->vulkanMemoryModel = features12.vulkanMemoryModel;
@@ -3031,6 +3037,8 @@ ID3D12GraphicsCommandList* D3D12OnVk::WrapCommandBuffer(ID3D12Device* device, Vk
 }
 
 bool D3D12OnVk::IsDevice(ID3D12Device* device) { return *reinterpret_cast<void***>(device) == Device::VTable(); }
+
+bool D3D12OnVk::HalfFloats(ID3D12Device* device) { return IsDevice(device) && As<Device>(device)->halfFloats; }
 
 uint32_t D3D12OnVk::VendorId(ID3D12Device* device) { return IsDevice(device) ? As<Device>(device)->properties.vendorID : 0; }
 
