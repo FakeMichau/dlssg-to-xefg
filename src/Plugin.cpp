@@ -130,11 +130,6 @@ namespace
 			Red("No compatible libxess_fg.dll");
 			logTooltip();
 		}
-		else if (active && current.failed && current.fp16)
-		{
-			Red("16-bit HDR isn't supported");
-			api->Text("XeFG only supports SDR and HDR10, switch the game to one of them");
-		}
 		else if (active && current.failed)
 		{
 			Red("XeFG couldn't start");
@@ -143,8 +138,14 @@ namespace
 		else if (active)
 		{
 			Green(std::format("Generating {}x", current.generatedFrames + 1).c_str());
-			api->Text(std::format("{}x{} \xC2\xB7 {}", current.width, current.height,
-				current.hudless ? "HUDless UI" : "UI interpolated").c_str());
+			api->Text(std::format("{}x{} \xC2\xB7 {}{}", current.width, current.height,
+				current.hudless ? "HUDless UI" : "UI interpolated", current.hdr16 ? " \xC2\xB7 16-bit HDR" : "").c_str());
+
+			if (current.hdr16)
+			{
+				api->ItemTooltip("XeFG gets 16-bit HDR as HDR10 and its frames are converted back.\n"
+								 "Real frames stay as the game made them.");
+			}
 		}
 		else
 		{

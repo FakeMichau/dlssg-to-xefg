@@ -11,6 +11,7 @@
 #include "XeFGModel16.h"
 #include "XeFGModels.h"
 #include "shaders/HalfInputs.h"
+#include "shaders/HdrConvert.h"
 
 #include <DirectXMath.h>
 
@@ -238,6 +239,154 @@ bool FrameGenerator::HalfUsable(ID3D12Resource* depth, ID3D12Resource* mvecs, co
 		VectorViewFormat(vectorDesc.Format) != DXGI_FORMAT_UNKNOWN;
 }
 
+// Creates pass from a shader with its root signature in it, for sets of so many views
+HRESULT FrameGenerator::CreatePass(Pass& pass, D3D12_SHADER_BYTECODE shader, uint32_t views)
+{
+	D3D12_COMPUTE_PIPELINE_STATE_DESC pipelineDesc{};
+	pipelineDesc.CS = shader;
+	const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, pass.sets * views,
+		D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE };
+
+	HRESULT hr = device->CreateRootSignature(0, shader.pShaderBytecode, shader.BytecodeLength,
+		IID_PPV_ARGS(&pass.rootSignature));
+	pipelineDesc.pRootSignature = pass.rootSignature.Get();
+
+	if (SUCCEEDED(hr))
+		hr = device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&pass.heap));
+
+	if (SUCCEEDED(hr))
+		hr = device->CreateComputePipelineState(&pipelineDesc, IID_PPV_ARGS(&pass.pipeline));
+
+	pass.failed = FAILED(hr);
+	return hr;
+}
+
+// Writes source's colors into target, 16-bit HDR ones as HDR10 (toPq) or the other way around, for a target a shader can
+// write and textures of the same size (shaders/HdrConvert.hlsl). base: the frame's top left in both. Both are back in
+// their states afterwards
+void FrameGenerator::ConvertHdr(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* target,
+	D3D12_RESOURCE_STATES targetState, ID3D12Resource* source, D3D12_RESOURCE_STATES sourceState, xefgd_2d_t base, bool toPq)
+{
+	// Not a shader's state alone: the game's back buffer is in that one already, and D3D12OnVk only learns from a
+	// transition which layout an image of the game's is in
+	constexpr auto ReadState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_COPY_SOURCE;
+
+	const auto targetDesc = target->GetDesc();
+	const uint32_t increment = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+	const uint32_t first = (hdrPass.next++ % hdrPass.sets) * 2;
+	auto cpu = hdrPass.heap->GetCPUDescriptorHandleForHeapStart();
+	auto gpu = hdrPass.heap->GetGPUDescriptorHandleForHeapStart();
+	cpu.ptr += size_t(first) * increment;
+	gpu.ptr += uint64_t(first) * increment;
+
+	D3D12_SHADER_RESOURCE_VIEW_DESC read{ TypedFormat(source->GetDesc().Format), D3D12_SRV_DIMENSION_TEXTURE2D,
+		D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING };
+	read.Texture2D.MipLevels = 1;
+	device->CreateShaderResourceView(source, &read, cpu);
+	cpu.ptr += increment;
+	const D3D12_UNORDERED_ACCESS_VIEW_DESC written{ TypedFormat(targetDesc.Format), D3D12_UAV_DIMENSION_TEXTURE2D };
+	device->CreateUnorderedAccessView(target, nullptr, &written, cpu);
+
+	const uint32_t constants[5] = { (uint32_t)targetDesc.Width, targetDesc.Height, base.x, base.y, toPq };
+	ID3D12DescriptorHeap* heaps[] = { hdrPass.heap.Get() };
+
+	Barrier(cmdList, source, sourceState, ReadState);
+	Barrier(cmdList, target, targetState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+	cmdList->SetDescriptorHeaps(1, heaps);
+	cmdList->SetComputeRootSignature(hdrPass.rootSignature.Get());
+	cmdList->SetPipelineState(hdrPass.pipeline.Get());
+	cmdList->SetComputeRoot32BitConstants(0, (UINT)std::size(constants), constants, 0);
+	cmdList->SetComputeRootDescriptorTable(1, gpu);
+	cmdList->Dispatch((constants[0] + 7) / 8, (constants[1] + 7) / 8, 1);
+	Barrier(cmdList, source, ReadState, sourceState);
+
+	if (targetState != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+		Barrier(cmdList, target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, targetState);
+	else
+	{
+		D3D12_RESOURCE_BARRIER uav{ D3D12_RESOURCE_BARRIER_TYPE_UAV };
+		uav.UAV.pResource = target;
+		cmdList->ResourceBarrier(1, &uav);
+	}
+}
+
+// Whether ConvertHdr can read a texture's colors as 16-bit HDR ones. What else a game with such a back buffer hands over
+// isn't scRGB
+static bool IsHdr16Color(const D3D12_RESOURCE_DESC& desc)
+{
+	switch (TypedFormat(desc.Format))
+	{
+	case DXGI_FORMAT_R16G16B16A16_FLOAT:
+	case DXGI_FORMAT_R32G32B32A32_FLOAT:
+	case DXGI_FORMAT_R11G11B10_FLOAT:
+		return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.SampleDesc.Count == 1;
+	default:
+		return false;
+	}
+}
+
+// Capture for the back buffer and the HUDless color: copy is what XeFG reads, 16-bit HDR colors become HDR10 ones in it.
+// Those are read straight from the game's texture, or from exact, a copy of it as it is, where that is wanted for more
+// (keepExact) or a shader can't read the game's.
+// On Vulkan the HUDless image is taken to allow sampling, like depth and motion vectors (HalfUsable)
+bool FrameGenerator::CaptureColor(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* source,
+	D3D12_RESOURCE_STATES sourceState, xefgd_2d_t base, ComPtr<ID3D12Resource>& copy, ComPtr<ID3D12Resource>& exact,
+	bool keepExact)
+{
+	if (!source || !Hdr16())
+		return Capture(device.Get(), cmdList, source, sourceState, copy);
+
+	const auto sourceDesc = source->GetDesc();
+	if (!IsHdr16Color(sourceDesc))
+		return false;
+
+	if (keepExact || (sourceDesc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
+	{
+		if (!Capture(device.Get(), cmdList, source, sourceState, exact))
+			return false;
+
+		source = exact.Get();
+		sourceState = XeFGInputState;
+	}
+
+	const D3D12_RESOURCE_DESC desc{ D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, sourceDesc.Width, sourceDesc.Height, 1, 1,
+		XeFGFormat(), { 1, 0 }, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS };
+
+	if (!Ensure(device.Get(), copy, desc))
+		return false;
+
+	ConvertHdr(cmdList, copy.Get(), XeFGInputState, source, sourceState, base, true);
+	return true;
+}
+
+// A generated frame of XeFG's into the game's output, false when a texture it takes can't be created
+bool FrameGenerator::WriteOutput(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* output, ID3D12Resource* generated)
+{
+	if (!Hdr16())
+	{
+		Copy(cmdList, output, OutputState, generated, OutputState);
+		return true;
+	}
+
+	auto desc = output->GetDesc();
+	if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+	{
+		ConvertHdr(cmdList, output, OutputState, generated, OutputState, {}, false);
+		return true;
+	}
+
+	desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+	if (!context->converted)
+		context->converted = CreateTexture(device.Get(), desc, OutputState, L"dlssg-to-xefg 16-bit output");
+
+	if (!context->converted)
+		return false;
+
+	ConvertHdr(cmdList, context->converted.Get(), OutputState, generated, OutputState, {}, false);
+	Copy(cmdList, output, OutputState, context->converted.Get(), OutputState);
+	return true;
+}
+
 // Gives frame depth and motion vectors of half the back buffer's size per axis, written by a pass that reads the game's
 // own (shaders/HalfInputs.hlsl), and their regions in frame.data. XeFG's motion vector splat is the costliest of its
 // passes at the output's size, and it runs over the motion vectors' pixels.
@@ -253,24 +402,9 @@ bool FrameGenerator::CaptureHalf(ID3D12GraphicsCommandList* cmdList, ID3D12Resou
 
 	if (!halfPass.pipeline)
 	{
-		D3D12_COMPUTE_PIPELINE_STATE_DESC pipelineDesc{};
-		pipelineDesc.CS = { HalfInputs, sizeof(HalfInputs) };
-		const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, HalfPass::Sets * 4,
-			D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE };
-
-		HRESULT hr = device->CreateRootSignature(0, HalfInputs, sizeof(HalfInputs), IID_PPV_ARGS(&halfPass.rootSignature));
-		pipelineDesc.pRootSignature = halfPass.rootSignature.Get();
-
-		if (SUCCEEDED(hr))
-			hr = device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&halfPass.heap));
-
-		if (SUCCEEDED(hr))
-			hr = device->CreateComputePipelineState(&pipelineDesc, IID_PPV_ARGS(&halfPass.pipeline));
-
-		if (FAILED(hr))
+		if (HRESULT hr = CreatePass(halfPass, { HalfInputs, sizeof(HalfInputs) }, 4); FAILED(hr))
 		{
 			Log::Warn("Half-size depth and motion vectors: the pass couldn't be created ({:X}), copying them", (uint32_t)hr);
-			halfPass.failed = true;
 			return false;
 		}
 	}
@@ -289,7 +423,7 @@ bool FrameGenerator::CaptureHalf(ID3D12GraphicsCommandList* cmdList, ID3D12Resou
 		return false;
 
 	const uint32_t increment = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-	const uint32_t first = (halfPass.next++ % HalfPass::Sets) * 4;
+	const uint32_t first = (halfPass.next++ % halfPass.sets) * 4;
 	auto cpu = halfPass.heap->GetCPUDescriptorHandleForHeapStart();
 	auto gpu = halfPass.heap->GetGPUDescriptorHandleForHeapStart();
 	cpu.ptr += size_t(first) * increment;
@@ -782,6 +916,15 @@ bool FrameGenerator::CreateContext()
 {
 	auto newContext = std::make_shared<Context>();
 
+	if (Hdr16() && !hdrPass.pipeline)
+	{
+		if (HRESULT hr = CreatePass(hdrPass, { HdrConvert, sizeof(HdrConvert) }, 2); FAILED(hr))
+		{
+			Log::Error("16-bit HDR: the pass that converts it for XeFG couldn't be created ({:X})", (uint32_t)hr);
+			return false;
+		}
+	}
+
 	// XeFG reads the adapter's vendor while creating its context and pipelines
 	RealVendor::Scope realVendor(device.Get());
 	std::scoped_lock lock(creation);
@@ -800,13 +943,14 @@ bool FrameGenerator::CreateContext()
 
 	xefgd_init_params_t initParams{};
 	initParams.outputResolution = { settings.width, settings.height };
-	initParams.backBufferFormat = settings.format;
+	initParams.backBufferFormat = XeFGFormat();
 	initParams.initFlags = settings.initFlags;
 	initParams.maxInterpolatedFrames = MaxFrames;
 	initParams.uiMode = settings.uiMode;
 
-	Log::Info("Creating XeFG context: {}x{}, format: {}, flags: {:X}, ui mode: {}, model: {}", settings.width,
-		settings.height, (uint32_t)settings.format, settings.initFlags, settings.uiMode, settings.model);
+	Log::Info("Creating XeFG context: {}x{}, format: {}{}, flags: {:X}, ui mode: {}, model: {}", settings.width,
+		settings.height, (uint32_t)XeFGFormat(), Hdr16() ? " (HDR10, converted from and to 16-bit HDR)" : "",
+		settings.initFlags, settings.uiMode, settings.model);
 
 	const auto uploads = static_cast<XmxUploads::Mode>(Plugin::options.xmxUploads.load());
 	const bool cm = XeFGModels::Get(settings.model).cm;
@@ -833,9 +977,10 @@ bool FrameGenerator::CreateContext()
 	return true;
 }
 
-// besideLastSet: cmdList is a capture list that may run on the GPU beside the last set's evaluations
+// besideLastSet: cmdList is a capture list that may run on the GPU beside the last set's evaluations. cooperative: the
+// set's later evaluations read the real frame from the dll's copy
 void FrameGenerator::CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const NGXParameter& params,
-	uint32_t frameCount, bool besideLastSet)
+	uint32_t frameCount, bool besideLastSet, bool cooperative)
 {
 	static bool warnedCameraMotion = false;
 	if (params.GetOr<uint32_t>("DLSSG.CameraMotionIncluded", 1) == 0 && !std::exchange(warnedCameraMotion, true))
@@ -859,6 +1004,16 @@ void FrameGenerator::CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const 
 	wanted.width = (uint32_t)outputDesc.Width;
 	wanted.height = outputDesc.Height;
 	wanted.format = TypedFormat(outputDesc.Format);
+
+	// XeFG tells the UI by comparing the two colors, in the same encoding
+	if (hudless && wanted.format == DXGI_FORMAT_R16G16B16A16_FLOAT && !IsHdr16Color(hudless->GetDesc()))
+	{
+		static const bool logged = (Log::Warn("The HUDless color's format {} isn't 16-bit HDR like the back buffer's, it's "
+			"left out", (uint32_t)hudless->GetDesc().Format), true);
+		(void)logged;
+		hudless = nullptr;
+	}
+
 	wanted.initFlags = (depthInverted ? XEFGD_INIT_FLAG_INVERTED_DEPTH : 0) |
 		(params.GetOr<uint32_t>("DLSSG.MvecJittered", 0) ? XEFGD_INIT_FLAG_JITTERED_MV : 0);
 	wanted.uiMode = hudless ? XEFGD_UI_MODE_BACKBUFFER_HUDLESS : XEFGD_UI_MODE_AUTO;
@@ -933,7 +1088,8 @@ void FrameGenerator::CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const 
 	if (data.motionVectorScale[0] == 0.0f || data.motionVectorScale[1] == 0.0f)
 		data.motionVectorScale[0] = data.motionVectorScale[1] = 1.0f;
 
-	bool captured = Capture(device.Get(), cmdList, backbuffer, BackbufferState, frame.backbuffer);
+	bool captured = CaptureColor(cmdList, backbuffer, BackbufferState, data.backBuffer.base, frame.backbuffer,
+		frame.exactBackbuffer, cooperative);
 
 	const bool inputPasses = XeFGModels::Get(settings.model).smallInputs;
 
@@ -951,10 +1107,10 @@ void FrameGenerator::CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const 
 		captured &= Capture(device.Get(), cmdList, mvecs, InputState, frame.mvecs);
 	}
 
-	Capture(device.Get(), cmdList, hudless, InputState, frame.hudless);
-
 	if (hudless)
 		data.hudlessColor = Subrect(params, "HUDLess", hudless);
+
+	CaptureColor(cmdList, hudless, InputState, data.hudlessColor.base, frame.hudless, frame.exactHudless, false);
 
 	if (!captured)
 		data.backBuffer = data.depth = data.motionVectors = data.hudlessColor = {};
@@ -985,7 +1141,7 @@ FrameGenerator::InterpolateResult FrameGenerator::Interpolate(ID3D12GraphicsComm
 	if (!context || !context->pairValid)
 		return InterpolateResult::Skipped;
 
-	outputDesc.Format = settings.format;
+	outputDesc.Format = XeFGFormat();
 	outputDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 
 	const auto uploads = context->uploads.get();
@@ -1184,11 +1340,15 @@ NGXResult FrameGenerator::Evaluate(ID3D12GraphicsCommandList* cmdList, const NGX
 
 	// Where the real frame is read from: the game's back buffer, or for a cooperative caller once the set's first
 	// evaluation copied it, the dll's copy. The same bits (a CopyResource, at most into the UNORM twin of an sRGB
-	// format, which copies take as the same format), and the game may be writing its own already
+	// format, which copies take as the same format; of 16-bit HDR the exact copy, not XeFG's), and the game may be
+	// writing its own already
 	const auto realSource = [&]() -> std::pair<ID3D12Resource*, D3D12_RESOURCE_STATES>
 		{
 			if (copiesOnly)
-				return { context->frames[context->current].backbuffer.Get(), XeFGInputState };
+			{
+				const auto& frame = context->frames[context->current];
+				return { Hdr16() ? frame.exactBackbuffer.Get() : frame.backbuffer.Get(), XeFGInputState };
+			}
 
 			return { backbuffer, BackbufferState };
 		};
@@ -1242,7 +1402,7 @@ NGXResult FrameGenerator::Evaluate(ID3D12GraphicsCommandList* cmdList, const NGX
 	// nothing after the set's first evaluation reads the game's resources
 	if (frameIndex == 1 && (first || !copiesOnly))
 	{
-		CaptureRealFrame(captureTo, params, frameCount, captureTo != cmdList);
+		CaptureRealFrame(captureTo, params, frameCount, captureTo != cmdList, cooperative);
 
 		// D3D12OnVk: the game's images the capture borrowed go back to vkd3d-proton's layouts at the end of the capture
 		// list, so that nothing after it touches them, before anything is recorded into cmdList
@@ -1250,18 +1410,15 @@ NGXResult FrameGenerator::Evaluate(ID3D12GraphicsCommandList* cmdList, const NGX
 			D3D12OnVk::RestoreLayouts(captureTo);
 
 		// From here on, and in the set's later evaluations, XeFG reads only the copies, and the back buffer is read
-		// from the dll's copy where there is one. Without a context (a 16-bit float back buffer XeFG doesn't take, or a
-		// failed creation) or with a failed copy, the back buffer itself is shown, read where it's needed as always
+		// from the dll's copy where there is one. Without a context (a failed creation) or with a failed copy, the back
+		// buffer itself is shown, read where it's needed as always
 		const bool copied = context && context->frames[context->current].valid;
 		copiesOnly = cooperative && copied;
 		notCaptured = copied ? nullptr
-			: context ? "a copy of the game's resources failed"
-			: settings.format == DXGI_FORMAT_R16G16B16A16_FLOAT ? "a 16-bit float back buffer, XeFG has no context for it"
-			: "XeFG has no context";
+			: context ? "a copy of the game's resources failed" : "XeFG has no context";
 
 		Plugin::Report({ settings.width, settings.height, frameCount,
-			settings.uiMode != XEFGD_UI_MODE_AUTO, settings.model, settings.waveMatrix, context == nullptr,
-			settings.format == DXGI_FORMAT_R16G16B16A16_FLOAT });
+			settings.uiMode != XEFGD_UI_MODE_AUTO, settings.model, settings.waveMatrix, context == nullptr, Hdr16() });
 
 		if (realAfterCapture)
 			writeReal(cmdList);
@@ -1270,9 +1427,8 @@ NGXResult FrameGenerator::Evaluate(ID3D12GraphicsCommandList* cmdList, const NGX
 	const auto result = Interpolate(cmdList, output->GetDesc(), frameIndex, frameCount, time);
 
 	// Without a usable pair (first frame, reset) the real frame is shown again, that's not an error
-	if (result == InterpolateResult::Interpolated)
-		Copy(cmdList, output, OutputState, context->outputs[frameIndex - 1].Get(), OutputState);
-	else
+	if (result != InterpolateResult::Interpolated ||
+		!WriteOutput(cmdList, output, context->outputs[frameIndex - 1].Get()))
 	{
 		const auto [source, sourceState] = realSource();
 		Copy(cmdList, output, OutputState, source, sourceState);

@@ -116,7 +116,7 @@ namespace Plugin
 		int32_t model = 0; // XeFG's number (XeFGModels)
 		WaveMatrix::Path waveMatrix = WaveMatrix::Path::None;
 		bool failed = false; // no XeFG context
-		bool fp16 = false;   // 16-bit float (scRGB) back buffer, XeFG only takes 8-bit and HDR10
+		bool hdr16 = false;  // 16-bit HDR (scRGB) back buffer, XeFG gets it as HDR10
 	};
 
 	void Report(const Status& status);
