@@ -11,6 +11,8 @@ on AMD, Intel and older Nvidia cards. Inspired by Nukem9's [dlssg-to-fsr3](https
 - RDNA3 and RDNA4 get the biggest boost thanks to reimplementing some shaders on INT8 matrices (WMMA or LinAlg on DX12,
   cooperative matrices on Vulkan) and optimizing the kernels to take advantage of that. LinAlg can be considered WIP.
 - RDNA2 runs those kernels on INT8 dot products instead, on DX12 and on Vulkan with RADV.
+- Nvidia RTX cards run them as CUDA kernels on their tensor cores, on DX12 and Vulkan with any driver, vkd3d-proton
+  included. LinAlg takes over on DX12 where the CUDA kernels can't run.
 - vkd3d-proton doesn't expose INT8 WMMA, so on RADV XeFG runs on vkd3d-proton's Vulkan device through its
   interop instead. On RDNA3 and RDNA4 that needs ``VK_EXT_cooperative_matrix_maintenance1``, RDNA2 runs the dot
   products there too, or on vkd3d-proton's D3D12 with the switch below off.
@@ -57,8 +59,12 @@ The tab shows whether XeFG is running and how much GPU time it takes. Settings a
     `Graphics` folder of the extracted driver installer and put it next to this dll. Without it `18` runs.
   - Auto takes `17` on Intel GPUs that can run it and `18` on all others. Only Intel GPUs without XMX that can't run `17` take
     `16` at 3x and up, if the file is there.
-- **Wave matrices**: the INT8 matrix speedup, WMMA or LinAlg on DX12, cooperative matrices on Vulkan, INT8 dot
-  products on both. Leave it on Auto.
+- **Variant**: which kernels run model `18`, the image is the same with all of them. Leave it on Auto.
+  - `Stock`: XeFG's own shaders.
+  - `DP4a (AMD)`: INT8 dot products, Auto's pick on RDNA2.
+  - `WMMA (AMD)`, or `Coop matrix` on Vulkan: INT8 matrices, Auto's pick on RDNA3 and RDNA4.
+  - `Cuda (Nvidia)`: the tensor cores of RTX cards, Auto's pick there.
+  - `LinAlg (SM 6.10)`: INT8 matrices on DX12 with the 1.621 Agility SDK, Auto's pick where none of the above run.
 - **Share flow nets between fake frames** (on): faster at 3x and 4x, but objects that left the screen between the two
   real frames may show artifacts. Always on at 5x, 6x and in constant fps mode. Models 17 and 18; on 17 off only makes it
   slower, the image stays the same.

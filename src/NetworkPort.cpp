@@ -3,6 +3,7 @@
 #include "D3D12OnVk.h"
 #include "D3D12Vtables.h"
 #include "Log.h"
+#include "NvCuda.h"
 #include "Util.h"
 #include "VtableHooks.h"
 #include "shaders/PortCoarse.h"
@@ -13,6 +14,8 @@
 #include "shaders/PortConvLinAlgK32.h"
 #include "shaders/PortConvLinAlgK32Rtx50.h"
 #include "shaders/PortConvRdna3.h"
+#include "shaders/PortCudaCopy.h"
+#include "shaders/PortCudaLayout.h"
 #include "shaders/PortDot.h"
 #include "shaders/PortDotDxil.h"
 #include "shaders/PortRefine.h"
@@ -213,7 +216,7 @@ namespace
 	constexpr const char* PathName(Path path)
 	{
 		return path == Path::LinAlg ? "LinAlg" : path == Path::CooperativeMatrix ? "cooperative matrices"
-			: path == Path::DotProduct ? "int8 dot products" : "AMD intrinsics";
+			: path == Path::DotProduct ? "int8 dot products" : path == Path::Cuda ? "CUDA kernels" : "AMD intrinsics";
 	}
 	// The parts the port's kernels run on a path: every part on every path but None
 	constexpr bool Ports(Path path, uint32_t)
@@ -368,6 +371,7 @@ namespace
 	{
 		ComPtr<ID3D12RootSignature> rootSignature;
 		ComPtr<ID3D12PipelineState> pso;
+		NvCuda::Kernel cuda; // instead of the two: a kernel of shaders/PortCuda.cu
 	};
 
 	struct Tensor
@@ -385,6 +389,14 @@ namespace
 		Tensor tensors[UNetLayers], ups[UNetLayers];
 		bool repacked = false, logged = false;
 		bool k32 = false; // the 3x3 convs' weights are repacked for 16x32x8 matrices (K32)
+
+		// The CUDA kernels' (Path::Cuda): the convs' weights and params repacked once more for them, and their tensors,
+		// which have another layout (shaders/PortCudaLayout.h). pm: the convs' outputs by layer, and after them a
+		// flow net's first tensor or the copy of the U-Net's input texture; pmUps: the up layers' inputs
+		ComPtr<ID3D12Resource> cudaWeights[UNetLayers], cudaParams[UNetLayers];
+		Tensor pm[UNetLayers + 1], pmUps[UNetLayers];
+		bool cudaRepacked = false;
+		uint32_t cudaWaited = 0; // recordings since the port's own repack, which the CUDA kernels' reads the output of
 	};
 
 	// The 3x3 convs (PortConv*.h)
@@ -396,13 +408,58 @@ namespace
 		Stride2In32,  // 20336
 	};
 
+	// A kernel of shaders/PortCuda.cu, created with blocks of warps * 32 threads
+	struct CudaSpec
+	{
+		const char* name;
+		uint32_t warps;
+	};
+
+	// A kernel to create: a DXIL or SPIR-V blob, or (cuda, size 0) a CUDA kernel, whose data is its CudaSpec's address
 	struct Blob
 	{
 		const uint8_t* data;
 		size_t size;
+		const CudaSpec* cuda = nullptr;
 	};
 
 	template <size_t N> constexpr Blob B(const uint8_t (&blob)[N]) { return { blob, N }; }
+	const uint8_t* Key(const CudaSpec& spec) { return reinterpret_cast<const uint8_t*>(&spec); }
+	Blob C(const CudaSpec& spec) { return { Key(spec), 0, &spec }; }
+
+	// The convs a CUDA kernel runs, and which one: per family of GPUs and size class, see shaders/PortCudaTuning.inc
+	enum class CudaLayer : uint8_t
+	{
+		CoarseDown, CoarseConv, RefineDown, RefineConv, UNet0, UNet1, UNet2, UNet3, UNet4, UNet5, UNet6, UNet7, UNet8, UNet9,
+		UNet10, UNet11,
+	};
+	enum class CudaFamily : uint8_t { Blackwell, Ampere, Turing };
+
+	struct CudaPick
+	{
+		CudaFamily family;
+		CudaLayer layer;
+		int sizeClass;
+		CudaSpec spec;
+		uint32_t pl; // units a warp makes one after another
+		const PortCuda::Variant* variant;
+	};
+
+	constexpr CudaPick CudaPicks[] = {
+#define PICK(family, layer, size, kernel, warps, pl) \
+		{ CudaFamily::family, CudaLayer::layer, size, { #kernel, warps }, pl, PortCuda::Find(#kernel) },
+#include "shaders/PortCudaTuning.inc"
+#undef PICK
+	};
+	static_assert(std::all_of(std::begin(CudaPicks), std::end(CudaPicks), [](const CudaPick& p) { return p.variant != nullptr; }),
+		"PortCudaTuning.inc names a kernel PortCudaVariants.inc doesn't have");
+
+	// The kernels around the convs
+	constexpr CudaSpec CudaUp{ "up", 4 }, CudaToPm{ "to_pm", 4 }, CudaFromPm{ "from_pm", 4 }, CudaRepackW{ "repack_w", 4 },
+		CudaRepackP{ "repack_p", 1 }, CudaTestFill{ "selftest_fill", 1 }, CudaTestRun{ "selftest", 1 };
+
+	// The CUDA kernels' self-test: its launches recorded, its answer copied to where the CPU reads it, read
+	enum class CudaTest { NotRun, Recorded, Copied, Passed, Failed };
 
 	// Whether the GPU's cooperative matrices have the layout the Vulkan kernels are written for, AMD's of RDNA4
 	// (PortMatrixSelfTest.comp): asked once per device, in the game's command buffer, answered some frames later
@@ -426,6 +483,14 @@ namespace
 		uint32_t matrixTestFrames = 0;            // recordings since the test's
 		uint32_t dotTable = 0;                    // PortDotConvs' for the device's subgroup size: 0 for 32, 1 for 64
 		bool dxilDots = false;                    // the dot product kernels are DXIL (PortDotDxil.h), not SPIR-V
+		CudaTest cudaTest = CudaTest::NotRun;
+		ComPtr<ID3D12Resource> cudaTestData, cudaTestOut, cudaTestReadback;
+		uint32_t cudaTestFrames = 0;              // recordings since the test's last step
+		uint32_t cudaSm = 0;                      // what the CUDA kernels the driver picked are built for: 75, 86, 89, 120
+		bool cudaFailed = false;                  // something of theirs failed: no CUDA kernels on this device anymore
+		// The last launches' arguments: NVAPI is said to copy them when a launch is recorded, these outlive the command
+		// list in case it doesn't
+		std::deque<std::array<uint64_t, 9>> cudaArguments;
 		Part coarse, refine, unet;
 		std::vector<ComPtr<ID3D12Resource>> retired; // tensors of other sizes, maybe still in flight
 		bool failed = false;
@@ -485,7 +550,14 @@ namespace
 
 	bool CreateKernel(const Job& job, Kernel& kernel)
 	{
-		const auto [data, size] = job.blob;
+		if (job.blob.cuda)
+		{
+			kernel.cuda = NvCuda::Create(job.device.Get(), job.blob.cuda->name, job.blob.cuda->warps * 32);
+			return bool(kernel.cuda);
+		}
+
+		const auto data = job.blob.data;
+		const auto size = job.blob.size;
 		// DXIL carries its root signature, the SPIR-V kernels' are apart
 		Blob rootSignature = job.blob;
 		const auto find = [&](std::span<const PortCoopKernel> kernels)
@@ -545,12 +617,17 @@ namespace
 				{
 					if (ok)
 						port.kernels[job.blob.data] = std::move(kernel);
+					// Only the CUDA path goes without its kernels, the others' still work
+					else if (job.blob.cuda)
+						port.cudaFailed = true;
 					else
 						port.failed = true;
 				}
 			}
 
-			if (!ok && !stale)
+			if (!ok && !stale && job.blob.cuda)
+				Log::Error("Network port: creating a CUDA kernel failed, the CUDA kernels stay off");
+			else if (!ok && !stale)
 				Log::Error("Network port: creating a kernel failed, XeFG's shaders run");
 
 			// Nothing of the job's device is held once the worker is idle (Release waits for that)
@@ -1069,6 +1146,9 @@ namespace
 	void ToRead(ID3D12GraphicsCommandList* list, Part& part, bool k32)
 	{
 		part.k32 = k32;
+		// The CUDA kernels' weights are made from these
+		part.cudaRepacked = false;
+		part.cudaWaited = 0;
 		std::vector<D3D12_RESOURCE_BARRIER> barriers;
 		for (uint32_t i = 0; i < UNetLayers; i++)
 			for (ID3D12Resource* r : { part.weights[i].Get(), part.params[i].Get() })
@@ -1114,6 +1194,248 @@ namespace
 		UavBarrier(list);
 	}
 
+	// What recording a part gave. Failed: nothing recorded that matters, XeFG's dispatches run and the part is off.
+	// NotReady: the same for this frame only (kernels are still being created)
+	enum class Result { Failed, NotReady, Done };
+
+	// ---- The convs on CUDA kernels (Path::Cuda, NvCuda.h): shaders/PortCuda.cu's, with tensors and weights in layouts
+	// of their own (shaders/PortCudaLayout.h). A part's other kernels stay the DXIL ones the dot product path has, so
+	// a flow net's first tensor is converted for its convs and their outputs the head reads converted back, and the
+	// U-Net's ends copy XeFG's textures (shaders/PortCudaCopy.hlsl) ----
+
+	// Where a CUDA kernel reaches a buffer, for its arguments. A D3D12OnVk device's root descriptors take another
+	// address, GetGPUVirtualAddress's
+	uint64_t Address(const ComPtr<ID3D12Resource>& buffer) { return NvCuda::Address(buffer.Get()); }
+	uint64_t Address(const Tensor& t) { return Address(t.buffer); }
+
+	const CudaPick& Pick(CudaLayer layer, int sizeClass)
+	{
+		// By what the kernels the driver picked are built for: Ada's (sm_89) take Ampere's picks
+		const CudaFamily family = port.cudaSm < 80 ? CudaFamily::Turing : port.cudaSm < 100 ? CudaFamily::Ampere
+			: CudaFamily::Blackwell;
+		for (const auto& pick : CudaPicks)
+			if (pick.family == family && pick.layer == layer && pick.sizeClass == sizeClass)
+				return pick;
+		return CudaPicks[0];
+	}
+
+	// A tensor of the CUDA kernels: rows x padded pixels of channels bytes, the image at (1, 1), zeros around it
+	bool EnsurePm(Tensor& t, uint32_t width, uint32_t height, uint32_t channels)
+	{
+		if (t.buffer && t.width == width && t.height == height && t.channels == channels)
+			return true;
+		if (t.buffer)
+			port.retired.push_back(std::move(t.buffer));
+		t = { nullptr, width, height, channels, (width + 15) / 16 * 16 + 18, height + 4 };
+		t.buffer = CreateBuffer(PortCuda::TensorBytes(t.padded, t.rows, channels));
+		return t.buffer != nullptr;
+	}
+
+	// A launch of a created kernel, UAV barrier after it. NVAPI gets the list without the port looking on: what it
+	// calls on it isn't XeFG's. D3D12OnVk records its launch with barriers of its own around it
+	bool Launch(ID3D12GraphicsCommandList* list, const CudaSpec& spec, const PortCuda::Launch& launch)
+	{
+		auto& arguments = port.cudaArguments.emplace_back();
+		std::copy_n(launch.args, launch.count, arguments.begin());
+		if (port.cudaArguments.size() > 4096)
+			port.cudaArguments.pop_front();
+
+		Recording* const suspended = std::exchange(recording, nullptr);
+		const bool ok = NvCuda::Launch(list, K(Key(spec)).cuda, launch.gridX, launch.gridY, { arguments.data(), launch.count });
+		recording = suspended;
+		UavBarrier(list);
+		if (!ok && !port.cudaFailed)
+		{
+			port.cudaFailed = true;
+			Log::Error("Network port: the driver refused the launch of the CUDA kernel {}, the CUDA kernels stay off",
+				spec.name);
+		}
+		return ok;
+	}
+
+	// The CUDA kernels run on list's device and give the right answer (shaders/PortCuda.cu selftest: buffers reached
+	// by their addresses, the matrix multiply's registers where the kernels expect them). Until that is known they
+	// don't: the test is recorded into list once its kernels are there, its answer copied and read on later
+	// recordings, when the GPU has run it
+	bool CudaTested(ID3D12GraphicsCommandList* list)
+	{
+		std::scoped_lock guard(lock);
+		ComPtr<ID3D12Device> device;
+		if (FAILED(list->GetDevice(IID_PPV_ARGS(&device))) || !Prepare(device.Get()) || port.cudaFailed)
+			return false;
+
+		// Recordings between the steps: several go into one command list, which the GPU runs after the last of them
+		constexpr uint32_t Between = 8, WaitFrames = 240;
+		if (port.cudaTest == CudaTest::NotRun && Ready(device.Get(), { C(CudaTestFill), C(CudaTestRun) }))
+		{
+			D3D12_HEAP_PROPERTIES heap{ D3D12_HEAP_TYPE_READBACK };
+			D3D12_RESOURCE_DESC desc{ D3D12_RESOURCE_DIMENSION_BUFFER, 0, 4096, 1, 1, 1, DXGI_FORMAT_UNKNOWN, { 1, 0 },
+				D3D12_TEXTURE_LAYOUT_ROW_MAJOR };
+			port.cudaTestData = CreateBuffer(4096);
+			port.cudaTestOut = CreateBuffer(4096);
+			if (!port.cudaTestData || !port.cudaTestOut || FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE,
+				&desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&port.cudaTestReadback))))
+			{
+				port.cudaTest = CudaTest::Failed;
+				Log::Error("Network port: creating the CUDA self-test's buffers failed, XeFG's shaders run");
+				return false;
+			}
+
+			PortCuda::Launch fill{ 1, 1, 1 }, test{ 1, 1, 2 };
+			fill.args[0] = test.args[0] = Address(port.cudaTestData);
+			test.args[1] = Address(port.cudaTestOut);
+			if (!test.args[0] || !test.args[1])
+			{
+				port.cudaTest = CudaTest::Failed;
+				Log::Error("Network port: the device gives no addresses of buffers for CUDA kernels, XeFG's shaders run");
+				return false;
+			}
+
+			const bool recorded = Launch(list, CudaTestFill, fill) && Launch(list, CudaTestRun, test);
+			port.cudaTest = recorded ? CudaTest::Recorded : CudaTest::Failed;
+			port.cudaTestFrames = 0;
+		}
+		else if (port.cudaTest == CudaTest::Recorded && ++port.cudaTestFrames >= Between)
+		{
+			list->CopyBufferRegion(port.cudaTestReadback.Get(), 0, port.cudaTestOut.Get(), 0, PortCuda::SelfTestWords * 4);
+			port.cudaTest = CudaTest::Copied;
+			port.cudaTestFrames = 0;
+		}
+		else if (port.cudaTest == CudaTest::Copied && ++port.cudaTestFrames >= Between)
+		{
+			const uint32_t* words = nullptr;
+			const D3D12_RANGE range{ 0, PortCuda::SelfTestWords * 4 };
+			if (FAILED(port.cudaTestReadback->Map(0, &range, reinterpret_cast<void**>(const_cast<uint32_t**>(&words)))))
+				words = nullptr;
+
+			if (words && words[128] >> 16 == 0xC0DA)
+			{
+				uint32_t sm = 0;
+				const bool ok = PortCuda::SelfTestPasses(words, sm);
+				port.cudaTest = ok ? CudaTest::Passed : CudaTest::Failed;
+				port.cudaSm = sm;
+				if (ok)
+					Log::Info("Network port: the CUDA kernels (built for sm_{}) give the right answer", sm);
+				else
+					Log::Warn("Network port: the CUDA kernels (sm_{}) give another answer than expected ({:08X} {:08X} .. "
+						"{:08X}), XeFG's shaders run", sm, words[0], words[1], words[127]);
+			}
+			else if (!words || port.cudaTestFrames > WaitFrames)
+			{
+				port.cudaTest = CudaTest::Failed;
+				Log::Warn("Network port: the CUDA self-test never answered, XeFG's shaders run");
+			}
+
+			if (words)
+			{
+				const D3D12_RANGE none{};
+				port.cudaTestReadback->Unmap(0, &none);
+			}
+		}
+
+		return port.cudaTest == CudaTest::Passed;
+	}
+
+	// Something of the CUDA path failed on this device, where it stays off. NotReady: the part at hand runs XeFG's own
+	// shaders, whatever of it was recorded so far only wrote the port's own buffers
+	Result CudaOff(const char* what)
+	{
+		if (!port.cudaFailed)
+		{
+			port.cudaFailed = true;
+			Log::Error("Network port: {} failed, the CUDA kernels stay off", what);
+		}
+		return Result::NotReady;
+	}
+
+	// Whether the port's own repack of part, which the CUDA kernels' repack reads the output of, ran long enough ago
+	// for the GPU to have surely run it: the two are recorded several recordings apart, so that weights made once
+	// don't hang on how a Dispatch and a launch are ordered within one command list
+	bool CudaRepackDue(Part& part)
+	{
+		constexpr uint32_t Recordings = 8;
+		return part.cudaRepacked || part.cudaWaited++ >= Recordings;
+	}
+
+	// A conv's weights and params for the CUDA kernels, from the port's own (RepackCoarse, RepackRefine, RepackUNet).
+	// ordered: its input tensor is one a CUDA kernel wrote; split: the params are the U-Net's
+	struct CudaLayerShape
+	{
+		uint32_t i, cin, cout;
+		bool ordered, split;
+	};
+
+	bool RepackCuda(ID3D12GraphicsCommandList* list, Part& part, std::span<const CudaLayerShape> layers)
+	{
+		UavBarrier(list);
+		for (const auto& l : layers)
+		{
+			// The ones it had may still be in flight
+			if (part.cudaWeights[l.i])
+				port.retired.push_back(std::move(part.cudaWeights[l.i]));
+			if (part.cudaParams[l.i])
+				port.retired.push_back(std::move(part.cudaParams[l.i]));
+			part.cudaWeights[l.i] = CreateBuffer(PortCuda::WeightBytes(l.cin, l.cout, port.cudaSm));
+			part.cudaParams[l.i] = CreateBuffer(l.cout * 8);
+			if (!part.cudaWeights[l.i] || !part.cudaParams[l.i])
+				return false;
+			if (!Launch(list, CudaRepackW, PortCuda::RepackWeights(l.cin, l.cout, l.ordered, port.cudaSm,
+					Address(part.weights[l.i]), Address(part.cudaWeights[l.i]), CudaRepackW.warps)) ||
+				!Launch(list, CudaRepackP, PortCuda::RepackParams(l.cout, l.split, Address(part.params[l.i]),
+					Address(part.cudaParams[l.i]), CudaRepackP.warps)))
+				return false;
+		}
+		part.cudaRepacked = true;
+		return true;
+	}
+
+	// A flow net's seven convs (its layers 1 to 7, the first of them strided, cin -> cout channels, then cout -> cout)
+	// on CUDA kernels: tensors[0] -> pm[0] -> the convs through pm[1 .. 7] -> tensors[1] and tensors[7], which the
+	// head reads. k, c: XeFG's constants and captured dispatches of the layers
+	bool EnsureFlowPm(Part& part, uint32_t cin, uint32_t cout)
+	{
+		const auto& t = part.tensors;
+		if (!EnsurePm(part.pm[0], t[0].width, t[0].height, cin))
+			return false;
+		for (uint32_t i = 1; i < 8; i++)
+			if (!EnsurePm(part.pm[i], t[1].width, t[1].height, cout))
+				return false;
+		return true;
+	}
+
+	bool RepackCudaFlow(ID3D12GraphicsCommandList* list, Part& part, uint32_t cin, uint32_t cout)
+	{
+		CudaLayerShape layers[7];
+		for (uint32_t i = 1; i < 8; i++)
+			layers[i - 1] = { i, i == 1 ? cin : cout, cout, i != 1, false };
+		return RepackCuda(list, part, layers);
+	}
+
+	// False: a launch was refused
+	bool RecordCudaFlow(ID3D12GraphicsCommandList* list, Part& part, const CudaPick& down, const CudaPick& same, uint32_t cin,
+		const std::vector<uint32_t>* const k[Layers], const std::vector<Capture>& c)
+	{
+		const auto& t = part.tensors;
+		const auto& pm = part.pm;
+		const uint32_t w = t[1].width, h = t[1].height, cout = t[1].channels;
+		if (!Launch(list, CudaToPm, PortCuda::Convert(false, t[0].width, t[0].height, cin, t[0].padded, t[0].rows, pm[0].padded,
+			Address(t[0]), Address(pm[0]), CudaToPm.warps)))
+			return false;
+		for (uint32_t i = 1; i < 8; i++)
+		{
+			const CudaPick& pick = i == 1 ? down : same;
+			if (!Launch(list, pick.spec, PortCuda::Conv(*pick.variant, w, h, pm[i - 1].padded, pm[i].padded, Address(pm[i - 1]),
+				Address(part.cudaWeights[i]), Address(part.cudaParams[i]), Address(pm[i]),
+				pick.spec.warps, pick.pl, { (*k[i])[9], (*k[i])[10], int32_t(c[i].shader->clamp), 0 })))
+				return false;
+		}
+		for (const uint32_t i : { 1u, 7u })
+			if (!Launch(list, CudaFromPm, PortCuda::Convert(true, w, h, cout, t[i].padded, t[i].rows, pm[i].padded, Address(pm[i]),
+				Address(t[i]), CudaFromPm.warps)))
+				return false;
+		return true;
+	}
+
 	// XeFG's weights of the coarse net -> the port's layouts, on the GPU, once, in the game's list ahead of the chain
 	bool RepackCoarse(ID3D12GraphicsCommandList* list, const std::vector<Capture>& c, bool k32)
 	{
@@ -1152,9 +1474,6 @@ namespace
 		return true;
 	}
 
-	// NotReady: kernels are still being created, nothing recorded
-	enum class Result { Failed, NotReady, Done };
-
 	// The captured coarse net, the port's way. Failed: nothing recorded
 	Result RecordCoarse(Recording& r)
 	{
@@ -1173,12 +1492,18 @@ namespace
 		const auto& k0 = *k[0];
 		const uint32_t w0 = k0[4], h0 = k0[5], w1 = (*k[1])[4], h1 = (*k[1])[5];
 		const int sizeClass = CoarseSizeClass(w1);
-		const Blob convDown = ConvBlob(r.path, ConvKind::Stride2In112, sizeClass);
-		const Blob conv = ConvBlob(r.path, ConvKind::In224, sizeClass);
+		const bool cuda = r.path == Path::Cuda;
+		const CudaPick* const pickDown = cuda ? &Pick(CudaLayer::CoarseDown, sizeClass) : nullptr;
+		const CudaPick* const pickConv = cuda ? &Pick(CudaLayer::CoarseConv, sizeClass) : nullptr;
+		const Blob convDown = cuda ? C(pickDown->spec) : ConvBlob(r.path, ConvKind::Stride2In112, sizeClass);
+		const Blob conv = cuda ? C(pickConv->spec) : ConvBlob(r.path, ConvKind::In224, sizeClass);
 		const bool k32 = K32(r.path);
-		if (!Ready(device.Get(), { B(PortCoarseIn), B(PortCoarseHead), B(PortRepack6468),
+		std::vector<Blob> wanted = { B(PortCoarseIn), B(PortCoarseHead), B(PortRepack6468),
 			k32 ? B(PortRepackConvK32) : B(PortRepackConv), B(PortRepackParams), B(PortRepackHead),
-			B(PortRepackHeadBias), convDown, conv }))
+			B(PortRepackHeadBias), convDown, conv };
+		if (cuda)
+			wanted.insert(wanted.end(), { C(CudaToPm), C(CudaFromPm), C(CudaRepackW), C(CudaRepackP) });
+		if (!Ready(device.Get(), wanted))
 			return Result::NotReady;
 
 		auto& part = port.coarse;
@@ -1188,10 +1513,17 @@ namespace
 		for (uint32_t i = 1; i < 8; i++)
 			if (!EnsureTensor(t[i], w1, h1, 224))
 				return Result::Failed;
+		// The stride 2 conv reads 112 of the first tensor's 128 channels
+		if (cuda && (port.cudaFailed || !EnsureFlowPm(part, 112, 224)))
+			return CudaOff("creating the CUDA kernels' tensors");
 
 		auto list = r.list;
 		if (!Repacked(part, r.path) && !RepackCoarse(list, c, k32))
 			return Result::Failed;
+		if (cuda && !CudaRepackDue(part))
+			return Result::NotReady;
+		if (cuda && !part.cudaRepacked && !RepackCudaFlow(list, part, 112, 224))
+			return CudaOff("repacking the weights for the CUDA kernels");
 
 		if (!part.logged)
 		{
@@ -1214,8 +1546,10 @@ namespace
 		dispatch(list, (w0 * h0 + 63) / 64, 128 / 16, 1);
 		UavBarrier(list);
 
-		// 11764 and 12068 x6: 3x3 convs on wave matrices or dot products
-		for (uint32_t i = 1; i < 8; i++)
+		// 11764 and 12068 x6: 3x3 convs on wave matrices, dot products or CUDA kernels
+		if (cuda && !RecordCudaFlow(list, part, *pickDown, *pickConv, 112, k, c))
+			return CudaOff("a launch");
+		for (uint32_t i = 1; i < 8 && !cuda; i++)
 			RecordConv(list, r.path, K(i == 1 ? convDown.data : conv.data),
 				Config(r.path, i == 1 ? ConvKind::Stride2In112 : ConvKind::In224, sizeClass), t[i - 1], t[i],
 				part.weights[i].Get(), part.params[i].Get(), (*k[i])[9], (*k[i])[10], c[i].shader->clamp);
@@ -1287,12 +1621,19 @@ namespace
 
 		const int sizeClass = RefineSizeClass(w1);
 		const bool k32 = K32(r.path);
+		// The CUDA path's input layer is the dot product one
+		const bool cuda = r.path == Path::Cuda, dotIn = r.path == Path::DotProduct || cuda;
 		const Blob in = r.path == Path::LinAlg ? LinAlgRefineIn() : r.path == Path::CooperativeMatrix ? CoopRefineIn()
-			: r.path == Path::DotProduct ? B(PortRefineInDot) : RefineInBlob();
-		const Blob convDown = ConvBlob(r.path, ConvKind::Stride2In32, sizeClass);
-		const Blob conv = ConvBlob(r.path, ConvKind::In64, sizeClass);
-		if (!Ready(device.Get(), { B(PortRefineHead), B(PortRepack16432), k32 ? B(PortRepackConvK32) : B(PortRepackConv),
-			B(PortRepackParams), in, convDown, conv }))
+			: dotIn ? B(PortRefineInDot) : RefineInBlob();
+		const CudaPick* const pickDown = cuda ? &Pick(CudaLayer::RefineDown, sizeClass) : nullptr;
+		const CudaPick* const pickConv = cuda ? &Pick(CudaLayer::RefineConv, sizeClass) : nullptr;
+		const Blob convDown = cuda ? C(pickDown->spec) : ConvBlob(r.path, ConvKind::Stride2In32, sizeClass);
+		const Blob conv = cuda ? C(pickConv->spec) : ConvBlob(r.path, ConvKind::In64, sizeClass);
+		std::vector<Blob> wanted = { B(PortRefineHead), B(PortRepack16432), k32 ? B(PortRepackConvK32) : B(PortRepackConv),
+			B(PortRepackParams), in, convDown, conv };
+		if (cuda)
+			wanted.insert(wanted.end(), { C(CudaToPm), C(CudaFromPm), C(CudaRepackW), C(CudaRepackP) });
+		if (!Ready(device.Get(), wanted))
 			return Result::NotReady;
 
 		auto& part = port.refine;
@@ -1302,10 +1643,16 @@ namespace
 		for (uint32_t i = 1; i < 8; i++)
 			if (!EnsureTensor(t[i], w1, h1, 64))
 				return Result::Failed;
+		if (cuda && (port.cudaFailed || !EnsureFlowPm(part, 32, 64)))
+			return CudaOff("creating the CUDA kernels' tensors");
 
 		auto list = r.list;
 		if (!Repacked(part, r.path) && !RepackRefine(list, c, k32))
 			return Result::Failed;
+		if (cuda && !CudaRepackDue(part))
+			return Result::NotReady;
+		if (cuda && !part.cudaRepacked && !RepackCudaFlow(list, part, 32, 64))
+			return CudaOff("repacking the weights for the CUDA kernels");
 
 		if (!part.logged)
 		{
@@ -1330,14 +1677,16 @@ namespace
 		setUav(list, 5, t[0].buffer->GetGPUVirtualAddress());
 		if (r.path == Path::AmdIntrinsics)
 			setUav(list, 6, port.magic->GetGPUVirtualAddress());
-		if (r.path == Path::DotProduct)
+		if (dotIn)
 			dispatch(list, (w0 * h0 + 63) / 64, 32 / 16, 1);
 		else
 			dispatch(list, (c0[13] * h0 + 3) / 4, 1, 1);
 		UavBarrier(list);
 
 		// 20336 and 20832 x6
-		for (uint32_t i = 1; i < 8; i++)
+		if (cuda && !RecordCudaFlow(list, part, *pickDown, *pickConv, 32, k, c))
+			return CudaOff("a launch");
+		for (uint32_t i = 1; i < 8 && !cuda; i++)
 			RecordConv(list, r.path, K(i == 1 ? convDown.data : conv.data),
 				Config(r.path, i == 1 ? ConvKind::Stride2In32 : ConvKind::In64, sizeClass), t[i - 1], t[i],
 				part.weights[i].Get(), part.params[i].Get(), (*k[i])[9], (*k[i])[10], c[i].shader->clamp);
@@ -1401,6 +1750,104 @@ namespace
 		return true;
 	}
 
+	// The captured U-Net on CUDA kernels (Path::Cuda): XeFG's input texture -> pm[UNetLayers], channels in order with
+	// 0x80808080 added to every dword as XeFG's first layer reads them -> the twelve convs through pm[0 .. 11], an up
+	// layer's input (pmUps) from the layer before it and its skip, which for the last one is the input's copy ->
+	// XeFG's output texture
+	Result RecordCudaUNet(Recording& r, ID3D12Device* device, const std::vector<Capture>& c, D3D12_GPU_DESCRIPTOR_HANDLE input,
+		D3D12_GPU_DESCRIPTOR_HANDLE output, uint32_t W, uint32_t H, const uint32_t (&widths)[UNetLayers],
+		const uint32_t (&heights)[UNetLayers], int sizeClass)
+	{
+		const CudaPick* picks[UNetLayers];
+		std::vector<Blob> wanted = { B(PortRepackUNet), B(PortRepackUNetParams), B(PortCudaIn), B(PortCudaOut), C(CudaUp),
+			C(CudaRepackW), C(CudaRepackP) };
+		for (uint32_t i = 0; i < UNetLayers; i++)
+		{
+			picks[i] = &Pick(CudaLayer(uint32_t(CudaLayer::UNet0) + i), sizeClass);
+			wanted.push_back(C(picks[i]->spec));
+		}
+		if (port.cudaFailed || !Ready(device, wanted))
+			return Result::NotReady;
+
+		auto& part = port.unet;
+		auto& pm = part.pm;
+		Tensor& copy = pm[UNetLayers];
+		bool tensors = EnsurePm(copy, W, H, 16);
+		for (uint32_t i = 0; i < UNetLayers && tensors; i++)
+		{
+			const auto& d = UNetDefs[i];
+			tensors = EnsurePm(pm[i], widths[i], heights[i], d.cout) &&
+				(d.kind != UNetKind::Up || EnsurePm(part.pmUps[i], widths[i], heights[i], d.cin));
+		}
+		if (!tensors)
+			return CudaOff("creating the CUDA kernels' tensors");
+
+		auto list = r.list;
+		if (!Repacked(part, r.path) && !RepackUNet(list, c, false))
+			return Result::Failed;
+		if (!CudaRepackDue(part))
+			return Result::NotReady;
+		if (!part.cudaRepacked)
+		{
+			CudaLayerShape layers[UNetLayers];
+			for (uint32_t i = 0; i < UNetLayers; i++)
+				layers[i] = { i, UNetDefs[i].cin, UNetDefs[i].cout, i != 0, true };
+			if (!RepackCuda(list, part, layers))
+				return CudaOff("repacking the weights for the CUDA kernels");
+		}
+
+		if (!part.logged)
+		{
+			part.logged = true;
+			Log::Info("Network port ({}): fusion U-Net {}x{} on the port's kernels", PathName(r.path), W, H);
+		}
+
+		UavBarrier(list);
+
+		// The texture and the texels around it that the first conv's positions reach
+		Use(list, K(PortCudaIn));
+		const uint32_t ki[4] = { W, H, copy.padded, 0 };
+		setConstants(list, 0, 4, ki, 0);
+		setTable(list, 1, input);
+		setUav(list, 2, copy.buffer->GetGPUVirtualAddress());
+		dispatch(list, (W + 3 + 7) / 8, (H + 4 + 7) / 8, 1);
+		UavBarrier(list);
+
+		for (uint32_t i = 0; i < UNetLayers; i++)
+		{
+			const auto& d = UNetDefs[i];
+			const Tensor* in = i ? &pm[i - 1] : &copy;
+			if (d.kind == UNetKind::Up)
+			{
+				// The last one's skip is XeFG's input, as its copy holds it (mode 1)
+				const Tensor& skip = d.skip < 0 ? copy : pm[d.skip];
+				const Tensor& up = part.pmUps[i];
+				if (!Launch(list, CudaUp, PortCuda::Up(up.width, up.height, d.cin, d.skip < 0 ? 1 : 0, in->padded, skip.padded,
+					up.padded, Address(*in), Address(skip), Address(up), CudaUp.warps)))
+					return CudaOff("a launch");
+				in = &up;
+			}
+
+			// The layers before an up layer keep their sign (XeFG's 56280, 35316, 28764), the others are clamped at 0
+			const int32_t lo = i == 6 || i == 8 || i == 10 ? -128 : 0;
+			const CudaPick& pick = *picks[i];
+			if (!Launch(list, pick.spec, PortCuda::Conv(*pick.variant, widths[i], heights[i], in->padded, pm[i].padded,
+				Address(*in), Address(part.cudaWeights[i]), Address(part.cudaParams[i]), Address(pm[i]), pick.spec.warps,
+				pick.pl, { 0, 0, 0, lo })))
+				return CudaOff("a launch");
+		}
+
+		const Tensor& last = pm[UNetLayers - 1];
+		Use(list, K(PortCudaOut));
+		const uint32_t ko[4] = { W, H, last.padded, 0 };
+		setConstants(list, 0, 4, ko, 0);
+		setUav(list, 1, last.buffer->GetGPUVirtualAddress());
+		setTable(list, 2, output);
+		dispatch(list, (W + 7) / 8, (H + 7) / 8, 1);
+		UavBarrier(list);
+		return Result::Done;
+	}
+
 	// The captured U-Net, the port's way: XeFG's input texture (R81, half resolution, 16 channels) -> its output
 	// texture, the 11 textures between them (read by nothing else) stay unwritten. Failed: nothing recorded
 	Result RecordUNet(Recording& r)
@@ -1446,6 +1893,9 @@ namespace
 				return Result::Failed;
 			widths[i] = w, heights[i] = h;
 		}
+
+		if (r.path == Path::Cuda)
+			return RecordCudaUNet(r, device.Get(), c, input, output, W, H, widths, heights, sizeClass);
 
 		// The SPIR-V paths' up pass is PortUNetUp.comp
 		const bool vulkan = r.path == Path::CooperativeMatrix || (dot && !port.dxilDots);
@@ -2459,6 +2909,12 @@ bool NetworkPort::MatricesFailed()
 	return port.matrixTest == MatrixTest::Failed;
 }
 
+bool NetworkPort::CudaFailed(ID3D12Device* device)
+{
+	std::scoped_lock guard(lock);
+	return port.device == device && (port.cudaFailed || port.cudaTest == CudaTest::Failed);
+}
+
 uint32_t NetworkPort::PortedParts()
 {
 	uint32_t count = 0;
@@ -2525,6 +2981,12 @@ void NetworkPort::Begin(ID3D12GraphicsCommandList* list, Path path, float time, 
 	// Before XeFG sets anything on the list: the self-test leaves its own pipeline and root signature there
 	if (path == Path::CooperativeMatrix && !MatricesTested(list))
 		path = Path::None;
+	// The same for the CUDA kernels' self-test, whose launches leave nothing on the list
+	if (path == Path::Cuda && !CudaTested(list))
+		path = Path::None;
+	if (path == Path::None)
+		for (auto& ported : partPorted)
+			ported = false;
 	if (path == Path::None && time <= 0.0f && !sharp)
 		return;
 

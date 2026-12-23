@@ -14,6 +14,7 @@
 #include <d3d12.h>
 
 #include <functional>
+#include <span>
 
 namespace D3D12OnVk
 {
@@ -28,6 +29,10 @@ namespace D3D12OnVk
 		bool depthColorCopies = false;
 		// The device enabled shaderFloat16
 		bool halfFloats = false;
+		// Whether the device enabled what CUDA kernels need, VK_NVX_binary_import and bufferDeviceAddress (CudaKernels):
+		// vkd3d-proton tells what its device enabled, a game's device can't be asked
+		enum class Enabled { Unknown, No, Yes };
+		Enabled cudaKernels = Enabled::Unknown;
 	};
 
 	// nullptr on failure, the log says why
@@ -57,7 +62,7 @@ namespace D3D12OnVk
 	// Whether the network port's int8 dot product kernels run on the device: packed 4x8-bit signed dot products the GPU
 	// accelerates (VK_KHR_shader_integer_dot_product) and compute subgroups of DotSubgroupSize. Preferred: they are
 	// what the port runs unless told otherwise, on RDNA2 (GFX10.3) on RADV, where they were made for; other GPUs only
-	// run them when picked. DLSSG_TO_XEFG_DOT=1 prefers them wherever they run, over cooperative matrices too, =0 says
+	// run them when picked. DLSSG_TO_XEFG_DOT=1 prefers them wherever they run, over cooperative matrices and CUDA kernels too, =0 says
 	// they don't
 	enum class DotProducts { None, Usable, Preferred };
 	DotProducts IntegerDotProducts(ID3D12Device* device);
@@ -82,6 +87,30 @@ namespace D3D12OnVk
 	// minSize to maxSize: Preferred on RDNA2 (rdna2) and with DOT=1, None with DOT=0; subgroups of DOT_WAVE, else size,
 	// as far as the GPU has them
 	DotSupport DotSettings(bool usable, bool rdna2, uint32_t size, uint32_t minSize, uint32_t maxSize);
+
+	// CUDA kernels can be created on the device and launched in its command buffers, as NVAPI's cubin calls do on
+	// D3D12 (NvCuda.h), through VK_NVX_binary_import: the GPU is NVIDIA's, lists the extension and has
+	// bufferDeviceAddress, and the device enabled both. Enabled: what DeviceInfo::cudaKernels says; where that is
+	// Unknown, that the device resolves the commands (vkGetDeviceProcAddr has none of an extension that isn't
+	// enabled), which is all Vulkan tells about a device someone else created
+	bool CudaKernels(ID3D12Device* device);
+
+	// The kernel name of module, a fatbin as NVAPI takes it, with blocks of threads threads. Null if the driver doesn't
+	// take it, the log says why. Destroyed with DestroyCudaKernel, before the device is
+	void* CreateCudaKernel(ID3D12Device* device, const void* module, size_t size, const char* name, uint32_t threads);
+	void DestroyCudaKernel(ID3D12Device* device, void* kernel);
+
+	// Records a launch of gridX x gridY blocks of kernel into list, between two full memory barriers: all that was
+	// recorded before it is done and visible to it, what it writes is to all that comes after it. arguments: the
+	// kernel's, 64 bits each, handed to the driver while this records
+	void LaunchCudaKernel(ID3D12GraphicsCommandList* list, void* kernel, uint32_t gridX, uint32_t gridY,
+		std::span<const uint64_t> arguments);
+
+	bool IsResource(ID3D12Resource* resource);
+
+	// The address a CUDA kernel reaches buffer at (VK_KHR_buffer_device_address), on a device with CudaKernels; 0 if
+	// there is none. GetGPUVirtualAddress is another one, made up for this layer's root descriptors
+	uint64_t KernelAddress(ID3D12Resource* buffer);
 
 	// Releases what the device kept alive for command buffers the GPU may still run, once it's idle
 	void ReleaseHeld(ID3D12Device* device);

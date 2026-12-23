@@ -8,6 +8,7 @@
 #include "XeFGModels.h"
 #include "optiscaler_plugin.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <format>
 #include <iterator>
@@ -38,6 +39,27 @@ namespace
 	{
 		const auto& model = XeFGModels::Get(id);
 		return std::format("{}, {}", model.id, Plugin::hasXmx ? model.name : model.nameNoXmx);
+	}
+
+	// The tab's variants, besides Auto
+	constexpr const char* StockName = "Stock";
+	constexpr const char* DotName = "DP4a (AMD)";
+	constexpr const char* WmmaName = "WMMA (AMD)";
+	constexpr const char* CoopName = "Coop matrix"; // in WMMA's place on Vulkan
+	constexpr const char* CudaName = "Cuda (Nvidia)";
+	constexpr const char* LinAlgName = "LinAlg (SM 6.10)";
+
+	const char* VariantName(WaveMatrix::Path path)
+	{
+		switch (path)
+		{
+		case WaveMatrix::Path::DotProduct: return DotName;
+		case WaveMatrix::Path::AmdIntrinsics: return WmmaName;
+		case WaveMatrix::Path::CooperativeMatrix: return CoopName;
+		case WaveMatrix::Path::Cuda: return CudaName;
+		case WaveMatrix::Path::LinAlg: return LinAlgName;
+		default: return StockName;
+		}
 	}
 
 	void SetXmxUploads(int32_t mode)
@@ -125,22 +147,17 @@ namespace
 
 		if (active && !current.failed)
 		{
-			// The default network, as far as the port's kernels don't run it instead of XeFG's shaders
 			const auto& model = XeFGModels::Get(current.model);
-			const uint32_t ported = model.ownKernels ? NetworkPort::PortedParts() : 0;
 			line += std::format(" \xC2\xB7 model {}", ModelName(model.id));
-			if (ported == NetworkPort::Parts)
-				line += " \xC2\xB7 network port";
-			else if (ported)
-				line += std::format(" \xC2\xB7 network port ({} of {} parts)", ported, NetworkPort::Parts);
-			if (current.waveMatrix == WaveMatrix::Path::AmdIntrinsics)
-				line += " \xC2\xB7 WMMA (AMD)";
-			else if (current.waveMatrix == WaveMatrix::Path::LinAlg)
-				line += " \xC2\xB7 WMMA (LinAlg)";
-			else if (current.waveMatrix == WaveMatrix::Path::CooperativeMatrix)
-				line += " \xC2\xB7 cooperative matrices";
-			else if (current.waveMatrix == WaveMatrix::Path::DotProduct)
-				line += " \xC2\xB7 int8 dot products";
+
+			if (model.ownKernels)
+			{
+				line += std::format(" \xC2\xB7 {}", VariantName(current.waveMatrix));
+				// XeFG's own shaders run the other parts, all of them until the kernels are compiled
+				if (const uint32_t ported = NetworkPort::PortedParts();
+					current.waveMatrix != WaveMatrix::Path::None && ported < NetworkPort::Parts)
+					line += std::format(" ({} of {} parts)", ported, NetworkPort::Parts);
+			}
 		}
 
 		api->Text(line.c_str());
@@ -157,8 +174,8 @@ namespace
 
 		if (const auto progress = NetworkPort::Progress(); progress.total)
 		{
-			api->Text(std::format("Network port: preparing kernels {}/{}", progress.done, progress.total).c_str());
-			api->ItemTooltip("Generated frames use XeFG's own shaders until the port's kernels are compiled");
+			api->Text(std::format("Variant: preparing kernels {}/{}", progress.done, progress.total).c_str());
+			api->ItemTooltip("Generated frames use XeFG's own shaders until the variant's kernels are compiled");
 		}
 	}
 
@@ -231,62 +248,51 @@ namespace
 			api->ItemTooltip(tooltip.c_str());
 		}
 
-		const bool noAmd = Plugin::amdIntrinsics == Plugin::Xmx::Unsupported;
-		const bool noLinAlg = Plugin::linAlg == Plugin::Xmx::Unsupported;
-		const bool noCooperative = Plugin::cooperativeMatrices != Plugin::Xmx::Supported;
+		// Vulkan has cooperative matrices in place of D3D12's AMD intrinsics, and no LinAlg
+		using Plugin::WaveMatrices;
+		const bool vulkan = Plugin::vulkan;
+		const bool noWmma = vulkan ? Plugin::cooperativeMatrices != Plugin::Xmx::Supported
+			: Plugin::amdIntrinsics == Plugin::Xmx::Unsupported;
+		const bool noLinAlg = vulkan || Plugin::linAlg == Plugin::Xmx::Unsupported;
 		const bool noDot = Plugin::dotProducts != Plugin::Xmx::Supported;
-		const bool none = noAmd && noLinAlg && noCooperative && noDot;
-		bool networkPort = Plugin::options.networkPort;
+		const bool noCuda = Plugin::cuda != Plugin::Xmx::Supported;
+		const bool none = noWmma && noLinAlg && noDot && noCuda;
+
+		const char* const items[] = { StockName, "Auto", DotName, vulkan ? CoopName : WmmaName, CudaName, LinAlgName };
+		const WaveMatrices values[] = { WaveMatrices::Off, WaveMatrices::Auto, WaveMatrices::DotProduct,
+			vulkan ? WaveMatrices::CooperativeMatrix : WaveMatrices::AmdIntrinsics, WaveMatrices::Cuda, WaveMatrices::LinAlg };
+		const bool disabled[] = { false, none, noDot, noWmma, noCuda, noLinAlg };
+		auto item = int32_t(std::ranges::find(values, Plugin::ForApi(Plugin::options.waveMatrices, vulkan)) - values);
 
 		api->Disabled(none);
 
-		if (api->Checkbox("Network port", &networkPort))
+		if (api->Combo("Variant", &item, items, int32_t(std::size(items)), disabled))
 		{
-			Plugin::options.networkPort = networkPort;
-			api->SetBool(self, "NetworkPort", networkPort);
+			Plugin::options.waveMatrices = values[item];
+			// Still under the item's older name, for the settings people have
+			api->SetInt(self, "WaveMatrices", static_cast<int32_t>(values[item]));
 		}
 
 		api->ItemTooltip(!model.ownKernels ? notForModel.c_str() : none
-			? "Needs int8 wave matrices or dot products, see Wave matrices"
-			: "Runs whole parts of the default network with dlssg-to-xefg's own kernels on the wave matrices\n"
-			  "picked below (the flow nets and the fusion U-Net), same output. Off: XeFG's shaders for them.");
-
-		// The API's own ways only: Off and Auto, then AMD intrinsics and LinAlg on D3D12, cooperative matrices on Vulkan,
-		// and int8 dot products on both
-		using Plugin::WaveMatrices;
-		const bool vulkan = Plugin::vulkan;
-		const char* const d3d12Items[] = { "Off", "Auto", "AMD intrinsics", "LinAlg (SM 6.10)", "Int8 dot products" };
-		const bool d3d12Disabled[] = { false, none, noAmd, noLinAlg, noDot };
-		const char* const vulkanItems[] = { "Off", "Auto", "Cooperative matrices", "Int8 dot products" };
-		const bool vulkanDisabled[] = { false, noCooperative && noDot, noCooperative, noDot };
-		const int32_t dotItem = vulkan ? 3 : 4;
-		const auto picked = Plugin::ForApi(Plugin::options.waveMatrices, vulkan);
-		auto item = picked == WaveMatrices::CooperativeMatrix ? 2 : picked == WaveMatrices::DotProduct ? dotItem
-			: static_cast<int32_t>(picked);
-
-		if (api->Combo("Wave matrices", &item, vulkan ? vulkanItems : d3d12Items, vulkan ? 4 : 5,
-			vulkan ? vulkanDisabled : d3d12Disabled))
-		{
-			const auto value = vulkan && item == 2 ? WaveMatrices::CooperativeMatrix
-				: item == dotItem ? WaveMatrices::DotProduct : static_cast<WaveMatrices>(item);
-			Plugin::options.waveMatrices = value;
-			api->SetInt(self, "WaveMatrices", static_cast<int32_t>(value));
-		}
-
-		api->ItemTooltip(!model.ownKernels ? notForModel.c_str() : none
-			? "Only for GPUs with int8 wave matrices, default network. DX12: AMD's driver extension (RDNA3, RDNA4)\n"
-			  "or Shader Model 6.10 LinAlg (needs the 1.621 Agility SDK, OptiScaler's FsrAgilitySDKUpgrade).\n"
-			  "Vulkan: VK_KHR_cooperative_matrix with VK_EXT_cooperative_matrix_maintenance1.\n"
-			  "Both: int8 dot products (DX12: Shader Model 6.6)"
+			? "This GPU or driver can't run any of dlssg-to-xefg's own kernels, so XeFG's shaders run"
 			: vulkan
-			? "Runs the default network's flow nets and fusion U-Net on int8 cooperative matrices\n"
-			  "or int8 dot products (the network port's kernels), same output.\n"
-			  "Auto: cooperative matrices where they're there, else dot products on RDNA2 (RADV).\n"
-			  "Off uses XeFG's own shaders. Recreates XeFG's context."
-			: "Runs the default network's heaviest convolutions on int8 wave matrices, or its flow nets and\n"
-			  "fusion U-Net on int8 dot products (the network port's kernels), same output.\n"
-			  "Auto: dot products on RDNA2, else AMD's driver extension where it's there, else LinAlg.\n"
-			  "Off uses XeFG's own shaders. Recreates XeFG's context.");
+			? "Which kernels run the network, same output with all of them. The grayed ones can't run here.\n"
+			  "Stock: XeFG's own shaders.\n"
+			  "Auto: Cuda on Nvidia RTX, DP4a on RDNA2, Coop matrix on RDNA3 and RDNA4.\n"
+			  "DP4a: INT8 dot products.\n"
+			  "Coop matrix: INT8 matrices, needs VK_EXT_cooperative_matrix_maintenance1.\n"
+			  "Cuda: the tensor cores of Nvidia RTX GPUs, any driver.\n"
+			  "LinAlg: DX12 only.\n"
+			  "Changing it recreates XeFG's context."
+			: "Which kernels run the network, same output with all of them. The grayed ones can't run here.\n"
+			  "Stock: XeFG's own shaders.\n"
+			  "Auto: Cuda on Nvidia RTX, DP4a on RDNA2, WMMA on RDNA3 and RDNA4, else LinAlg.\n"
+			  "DP4a: INT8 dot products.\n"
+			  "WMMA: INT8 matrices.\n"
+			  "Cuda: the tensor cores of Nvidia RTX GPUs, any driver.\n"
+			  "LinAlg: INT8 matrices on any GPU that has them, DX12 only. Needs the 1.621 Agility SDK\n"
+			  "(OptiScaler's FsrAgilitySDKUpgrade).\n"
+			  "Changing it recreates XeFG's context.");
 		api->Disabled(false);
 
 		// Only there on vkd3d-proton whose Vulkan device runs the network port's kernels
@@ -300,10 +306,9 @@ namespace
 				api->SetBool(self, "Vkd3dVulkan", vkd3dVulkan);
 			}
 
-			api->ItemTooltip("XeFG runs on the Vulkan device behind vkd3d-proton's D3D12, on int8 cooperative\n"
-							 "matrices or dot products. Off runs it on vkd3d-proton's D3D12, on that API's wave\n"
-							 "matrices or dot products where it has them. Same output, Wave matrices below offers\n"
-							 "the picked one's. Recreates XeFG's context.");
+			api->ItemTooltip("XeFG runs on the Vulkan device behind vkd3d-proton's D3D12. Off runs it on vkd3d-proton's\n"
+							 "D3D12. Same output, Variant above offers what the picked one has.\n"
+							 "Recreates XeFG's context.");
 		}
 
 		bool shareFlows = Plugin::options.shareFlows;
@@ -403,7 +408,6 @@ extern "C" __declspec(dllexport) bool OptiPluginInit(const OptiPluginApi* optiAp
 	if (Plugin::options.model == 0 && !api->GetBool(self, "XmxNetwork", true))
 		Plugin::options.model = XeFGModels::Hlsl;
 	Plugin::options.cmFlows = api->GetBool(self, "CmFlows", Plugin::options.cmFlows);
-	Plugin::options.networkPort = api->GetBool(self, "NetworkPort", Plugin::options.networkPort);
 	Plugin::options.shareFlows = api->GetBool(self, "ShareFlows", Plugin::options.shareFlows);
 	Plugin::options.halfInputs = api->GetBool(self, "HalfInputs", Plugin::options.halfInputs);
 	Plugin::options.sharpBlend = api->GetBool(self, "SharpBlend", Plugin::options.sharpBlend);
@@ -413,7 +417,7 @@ extern "C" __declspec(dllexport) bool OptiPluginInit(const OptiPluginApi* optiAp
 	// Wmma=false is the older AMD WMMA checkbox, off
 	const auto waveMatrices = api->GetInt(self, "WaveMatrices", api->GetBool(self, "Wmma", true)
 		? (int32_t)Plugin::WaveMatrices::Auto : (int32_t)Plugin::WaveMatrices::Off);
-	if (waveMatrices >= (int32_t)Plugin::WaveMatrices::Off && waveMatrices <= (int32_t)Plugin::WaveMatrices::DotProduct)
+	if (waveMatrices >= (int32_t)Plugin::WaveMatrices::Off && waveMatrices <= (int32_t)Plugin::WaveMatrices::Cuda)
 		Plugin::options.waveMatrices = static_cast<Plugin::WaveMatrices>(waveMatrices);
 
 	return api->RegisterTab(self, "dlssg-to-xefg", "XeFG replacing DLSS Frame Generation", DrawTab, nullptr);

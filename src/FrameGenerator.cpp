@@ -5,6 +5,7 @@
 #include "D3D12OnVk.h"
 #include "Log.h"
 #include "NetworkPort.h"
+#include "NvCuda.h"
 #include "Plugin.h"
 #include "Util.h"
 #include "XeFGModel16.h"
@@ -705,7 +706,9 @@ int32_t FrameGenerator::PickModel(uint32_t frameCount)
 
 // int8 wave matrices only run the default network: on native D3D12 AMD's intrinsics or LinAlg, on Vulkan the network
 // port's cooperative matrix kernels; or on both the port's int8 dot product kernels, ahead of those where the device
-// prefers them
+// prefers them, or its CUDA kernels.
+// Auto on an NVIDIA GPU, on either API: the CUDA kernels where they run and haven't failed, else LinAlg where the
+// driver has it, else XeFG's own shaders. Only DLSSG_TO_XEFG_DOT=1 puts the dot products ahead of them, as on any GPU
 static WaveMatrix::Path PickWaveMatrix(ID3D12Device* device, int32_t model)
 {
 	using Plugin::Xmx;
@@ -721,12 +724,20 @@ static WaveMatrix::Path PickWaveMatrix(ID3D12Device* device, int32_t model)
 
 	if (!kernels || D3D12OnVk::IsDevice(device))
 	{
+		// A D3D12OnVk device's CUDA kernels go through VK_NVX_binary_import
+		const bool cuda = kernels && D3D12OnVk::IsDevice(device) && NvCuda::Supported(device, 0);
+		// An NVIDIA GPU's cooperative matrices only run when they're picked: its kernels are the CUDA ones
+		const bool nvidia = D3D12OnVk::VendorId(device) == 0x10DE;
 		Plugin::amdIntrinsics = Xmx::Unsupported;
 		Plugin::linAlg = Xmx::Unsupported;
+		Plugin::cuda = cuda ? Xmx::Supported : Xmx::Unsupported;
 		switch (picked)
 		{
 		case Plugin::WaveMatrices::Auto:
-			return dot == D3D12OnVk::DotProducts::Preferred ? DotProduct : cooperative ? CooperativeMatrix : None;
+			return dot == D3D12OnVk::DotProducts::Preferred ? DotProduct : cuda && !NetworkPort::CudaFailed(device) ? Cuda
+				: cooperative && !nvidia ? CooperativeMatrix : None;
+		case Plugin::WaveMatrices::Cuda:
+			return cuda ? Cuda : None;
 		case Plugin::WaveMatrices::CooperativeMatrix:
 			return cooperative ? CooperativeMatrix : None;
 		case Plugin::WaveMatrices::DotProduct:
@@ -741,12 +752,18 @@ static WaveMatrix::Path PickWaveMatrix(ID3D12Device* device, int32_t model)
 	Plugin::amdIntrinsics = support.amdIntrinsics ? Xmx::Supported : Xmx::Unsupported;
 	Plugin::linAlg = support.linAlg ? Xmx::Supported : Xmx::Unsupported;
 	Plugin::dotProducts = dots != D3D12OnVk::DotProducts::None ? Xmx::Supported : Xmx::Unsupported;
+	// On vkd3d-proton also where its Vulkan device runs them: picking them moves XeFG there (Exports.cpp)
+	Plugin::cuda = support.cuda || Plugin::vkd3dCuda ? Xmx::Supported : Xmx::Unsupported;
 
 	switch (picked)
 	{
 	case Plugin::WaveMatrices::Auto:
-		return dots == D3D12OnVk::DotProducts::Preferred ? DotProduct : support.amdIntrinsics ? AmdIntrinsics
-			: support.linAlg ? LinAlg : None;
+		// The dot products are only preferred on RDNA2, unless DLSSG_TO_XEFG_DOT=1 says so, and the intrinsics are
+		// AMD's: an NVIDIA GPU gets its CUDA kernels, then LinAlg
+		return dots == D3D12OnVk::DotProducts::Preferred ? DotProduct : support.cuda && !NetworkPort::CudaFailed(device) ? Cuda
+			: support.amdIntrinsics ? AmdIntrinsics : support.linAlg ? LinAlg : None;
+	case Plugin::WaveMatrices::Cuda:
+		return support.cuda ? Cuda : None;
 	case Plugin::WaveMatrices::AmdIntrinsics:
 		return support.amdIntrinsics ? AmdIntrinsics : None;
 	case Plugin::WaveMatrices::LinAlg:
@@ -799,9 +816,9 @@ bool FrameGenerator::CreateContext()
 		WaveMatrix::HookPipelines(device.Get());
 
 	// Init creates the network's pipelines. Model 16's stay XeFG's own, whatever it shares with the others
-	std::optional<WaveMatrix::Scope> waveMatrix;
+	std::optional<WaveMatrix::Scope> ownPipelines;
 	if (settings.model != XeFGModels::HlslMultiFrame)
-		waveMatrix.emplace(settings.waveMatrix, settings.width, settings.height);
+		ownPipelines.emplace();
 
 	if (auto result = XeFG::Init(newContext->handle, initParams); result != XEFGD_RESULT_SUCCESS)
 	{
@@ -1042,7 +1059,7 @@ FrameGenerator::InterpolateResult FrameGenerator::Interpolate(ID3D12GraphicsComm
 	}
 	else
 	{
-		NetworkPort::Begin(cmdList, Plugin::options.networkPort ? settings.waveMatrix : WaveMatrix::Path::None,
+		NetworkPort::Begin(cmdList, settings.waveMatrix,
 			scaleFlows ? flowTime : 0.0f, { scaleFlows && frameCount > 1 ? context.get() : nullptr, frameIndex == 1 },
 			context->frames[context->current].padSplat, model.sharpBlend && Plugin::options.sharpBlend);
 	}

@@ -10,7 +10,8 @@
 
 // Runs whole parts of XeFG's default network with the dll's own kernels on int8 wave matrices (native D3D12, and
 // Vulkan's cooperative matrices through D3D12OnVk, once a self-test on the GPU found the layout the kernels need), or on
-// int8 dot products (DXIL kernels on D3D12, SPIR-V ones through D3D12OnVk): while
+// int8 dot products (DXIL kernels on D3D12, SPIR-V ones through D3D12OnVk), or with its convolutions on NVIDIA's tensor
+// cores through CUDA kernels in the command list (NvCuda.h, after a self-test too; the rest as on dot products): while
 // XeFG records a frame into the game's command list, the dispatches of a ported part are captured instead of recorded
 // (their bindings and root constants), and at the part's last one the port records its own chain, which reads XeFG's
 // inputs and writes XeFG's output of that part through XeFG's own descriptors, same bits. XeFG's weights are repacked
@@ -77,6 +78,10 @@ namespace NetworkPort
 	// The cooperative matrix self-test found another layout than the kernels', or never answered: XeFG's shaders run
 	// on that device from now on
 	bool MatricesFailed();
+
+	// Something of the CUDA kernels failed on device (a kernel's creation, a launch, the self-test): XeFG's shaders run
+	// there while they stay the path, so Auto goes on to what it has after them
+	bool CudaFailed(ID3D12Device* device);
 
 	// How many of the network's 3 parts (coarse flow net, refinement flow net, fusion U-Net) the port's kernels ran
 	// when XeFG last recorded them
