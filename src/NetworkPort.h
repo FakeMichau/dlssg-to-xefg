@@ -25,11 +25,13 @@ namespace NetworkPort
 	void OnPipeline(ID3D12PipelineState* pso, const void* blob, size_t size);
 
 	// The dll's shader for one of XeFG's (blob) that is replaced whatever the path, empty for every other: the flow
-	// upsample, which then scales its flows (XeFGFlowUp.hlsl)
-	std::span<const uint8_t> Replacement(const void* blob, size_t size);
+	// upsample, which then scales its flows (XeFGFlowUp.hlsl), and the stem, which gives the same bits in less time
+	// (XeFGStem.hlsl) on the GPUs it's faster on. DLSSG_TO_XEFG_STEM=0 or 1 decides that for any
+	std::span<const uint8_t> Replacement(ID3D12Device* device, const void* blob, size_t size);
 
-	// The replacement's pipeline couldn't be created, XeFG's shader runs: flows aren't scaled from now on
-	void ReplacementFailed();
+	// The pipeline of a shader Replacement gave couldn't be created, XeFG's own runs from now on. Without the dll's flow
+	// upsample flows aren't scaled. why: for the log
+	void ReplacementFailed(std::span<const uint8_t> replacement, const char* why);
 
 	// XeFG records into list between Begin and End on this thread; path: the wave matrices or dot products the port's
 	// kernels use, None records XeFG's own dispatches. time: the generated frame's interpolation time when it isn't one of those

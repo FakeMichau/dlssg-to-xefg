@@ -156,7 +156,7 @@ namespace
 	__declspec(noinline) HRESULT CreateXeFGPipeline(ID3D12Device* self, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc,
 		REFIID riid, void** pipelineState)
 	{
-		const auto always = NetworkPort::Replacement(desc->CS.pShaderBytecode, desc->CS.BytecodeLength);
+		const auto always = NetworkPort::Replacement(self, desc->CS.pShaderBytecode, desc->CS.BytecodeLength);
 
 		if (!always.empty())
 		{
@@ -168,8 +168,7 @@ namespace
 			if (SUCCEEDED(hr))
 				return Created(hr, desc, riid, pipelineState);
 
-			Log::Warn("Flow upsample: pipeline creation failed ({:X}), using XeFG's shader", (uint32_t)hr);
-			NetworkPort::ReplacementFailed();
+			NetworkPort::ReplacementFailed(always, std::format("pipeline creation failed ({:X})", (uint32_t)hr).c_str());
 		}
 
 		return Created(originalCreateComputePipelineState(self, desc, riid, pipelineState), desc, riid, pipelineState);

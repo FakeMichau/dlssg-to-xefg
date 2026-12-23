@@ -2401,16 +2401,15 @@ namespace
 			}
 			else
 			{
-				// XeFG's flow upsample becomes the dll's (NetworkPort::Replacement), which takes XeFG's root signature
+				// XeFG's flow upsample and stem become the dll's (NetworkPort::Replacement), which take XeFG's root
+				// signatures
 				const auto replacement = WaveMatrix::InScope() ?
-					NetworkPort::Replacement(desc->CS.pShaderBytecode, desc->CS.BytecodeLength) : std::span<const uint8_t>{};
+					NetworkPort::Replacement(reinterpret_cast<ID3D12Device*>(self), desc->CS.pShaderBytecode,
+						desc->CS.BytecodeLength) : std::span<const uint8_t>{};
 				const bool replaced = !replacement.empty() &&
 					Translate(self, { replacement.data(), replacement.size() }, translation, spirv);
 				if (!replacement.empty() && !replaced)
-				{
-					Log::Warn("Flow upsample: the replacement can't be translated, using XeFG's shader");
-					NetworkPort::ReplacementFailed();
-				}
+					NetworkPort::ReplacementFailed(replacement, "the dll's shader can't be translated");
 
 				if (!replaced && !Translate(self, desc->CS, translation, spirv))
 					return E_INVALIDARG;

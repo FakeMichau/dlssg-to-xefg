@@ -230,8 +230,16 @@ headers = {
     "PortCudaCopy.h": ("PortCudaCopy.hlsl", "cs_6_0", "dxc", {"PortCudaIn": "-DKIND=0", "PortCudaOut": "-DKIND=1"}),
     "PortConvAgs.h": ("PortConv.hlsl", "cs_6_6", "dxc", port_convs("Ags", 0)),
     "PortConvLinAlg.h": ("PortConv.hlsl", "cs_6_10", sm610, port_convs("LinAlg", 1)),
-    "PortUNetUp.h": ("PortUNetUp.hlsl", "cs_6_6", "dxc", {"PortUNetUp": "-DSKIP_TEX=0", "PortUNetUpTex": "-DSKIP_TEX=1"}),
+    "PortUNetUp.h": ("PortUNetUp.hlsl", "cs_6_6", "dxc", {
+        "PortUNetUp": "-DSKIP_TEX=0 -DQUAD=0", "PortUNetUpTex": "-DSKIP_TEX=1 -DQUAD=0",
+        "PortUNetUpQuad": "-DSKIP_TEX=0 -DQUAD=1", "PortUNetUpTexQuad": "-DSKIP_TEX=1 -DQUAD=1",
+    }),
     "XeFGFlowUp.h": ("XeFGFlowUp.hlsl", "cs_6_6", "dxc", {"XeFGFlowUp": ""}),
+    "XeFGStem.h": ("XeFGStem.hlsl", "cs_6_4", "dxc", {
+        "XeFGStem": "-DLOW=0", "XeFGStemTen": "-DLOW=0 -DTEN=1", "XeFGStemLow": "-DLOW=1",
+        "XeFGStemLowInverted": "-DLOW=1 -DINVERTED=1", "XeFGStemLowTen": "-DLOW=1 -DTEN=1",
+        "XeFGStemLowTenInverted": "-DLOW=1 -DTEN=1 -DINVERTED=1",
+    }),
     "SharpBlend.h": ("SharpBlend.hlsl", "cs_6_4", "dxc", {
         "SharpBlend": "-DHALF=0", "SharpBlendHalf": "-DHALF=1 -enable-16bit-types",
     }),
@@ -336,6 +344,8 @@ def coop_header(layout=""):
     up_rs = "RootConstants(num32BitConstants=12, b0), UAV(u1), UAV(u2), UAV(u0)"
     shared = {"PortUNetUpCoop": ("PortUNetUp.comp", "-DSKIP_TEX=0", up_rs),
               "PortUNetUpTexCoop": ("PortUNetUp.comp", "-DSKIP_TEX=1", up_rs + ", DescriptorTable(SRV(t2))"),
+              "PortUNetUpQuadCoop": ("PortUNetUp.comp", "-DSKIP_TEX=0 -DQUAD=1", up_rs),
+              "PortUNetUpTexQuadCoop": ("PortUNetUp.comp", "-DSKIP_TEX=1 -DQUAD=1", up_rs + ", DescriptorTable(SRV(t2))"),
               "PortMatrixSelfTest": ("PortMatrixSelfTest.comp", "", "UAV(u0)")}
     # PortCoop.h has every U-Net layer's root signature, its up input fused or not: the other layouts' kernels and the
     # dot product kernels (PortDot.h) take theirs from there, whichever tiles PortCoop.h's own kernels have

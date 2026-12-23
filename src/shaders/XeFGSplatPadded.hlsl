@@ -71,6 +71,41 @@ void Put(int2 cell, uint x, uint y)
 	splat.InterlockedMax(((cell.y + outSize.y) * outSize.x + cell.x) << 2, y);
 }
 
+// x and y at the lowest priority in the cells around one, where nothing has landed yet. Nearly every cell has something
+// in a game: with motion that changes a little from pixel to pixel most pixels have a neighbour that lands apart, and
+// the maxima of all their paddings were most of this pass. Reading first is safe, the cells only ever grow
+void Pad(int2 cell, uint x, uint y)
+{
+	const uint plane = (outSize.y * outSize.x) << 2;
+
+	// Away from the buffer's border they are three rows of three
+	if (all(cell >= 1) && all(cell < int2(outSize) - 1))
+	{
+		[unroll] for (int row = -1; row <= 1; row++)
+		{
+			const uint at = ((cell.y + row) * outSize.x + cell.x - 1) << 2;
+			const uint3 priorities = splat.Load3(at) & 0x7FFF0000;
+
+			[unroll] for (uint i = 0; i < 3; i++)
+			{
+				if (priorities[i] == 0 && (row != 0 || i != 1))
+				{
+					splat.InterlockedMax(at + 4 * i, x);
+					splat.InterlockedMax(at + 4 * i + plane, y);
+				}
+			}
+		}
+
+		return;
+	}
+
+	for (uint k = 0; k < 9; k++)
+	{
+		if (k != 4)
+			Put(cell + int2(k % 3, k / 3) - 1, x, y);
+	}
+}
+
 [numthreads(8, ROWS, 1)]
 void main(uint3 thread : SV_DispatchThreadID)
 {
@@ -110,12 +145,6 @@ void main(uint3 thread : SV_DispatchThreadID)
 		apart = apart || !all(isfinite(other)) || any(Landing(neighbour, other * scale) != landing + step);
 	}
 
-	if (!apart)
-		return;
-
-	for (uint k = 0; k < 9; k++)
-	{
-		if (k != 4)
-			Put(landing + int2(k % 3, k / 3) - 1, x, y);
-	}
+	if (apart)
+		Pad(landing, x, y);
 }

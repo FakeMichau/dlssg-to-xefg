@@ -4,6 +4,7 @@
 #include "D3D12Vtables.h"
 #include "Log.h"
 #include "NvCuda.h"
+#include "RealVendor.h"
 #include "Util.h"
 #include "VtableHooks.h"
 #include "shaders/PortCoarse.h"
@@ -45,6 +46,7 @@
 #include "shaders/XeFGSplatPadded.h"
 #include "shaders/XeFGSplatPaddedCm.h"
 #include "shaders/XeFGSplatPaddedInverted.h"
+#include "shaders/XeFGStem.h"
 
 #include <Windows.h>
 #include <wrl/client.h>
@@ -101,7 +103,7 @@ namespace
 		UNet9,       // 35852
 		UNet10,      // 28764
 		FlowUp,      // 3892, not ported: replaced by XeFGFlowUp.hlsl, which scales the flows
-		Stem,        // 38704, not ported: what it warps with is what the sharp blend warps again (SharpBlend.hlsl)
+		Stem,        // 38704, replaced by XeFGStem.hlsl. The sharp blend needs what it was bound to (SharpBlend.hlsl)
 		StemLow,     // 41888, the same for depth and motion vectors smaller than the output (two, by the depth's direction)
 		Blend,       // 6032, replaced by SharpBlend.hlsl while that is on
 	};
@@ -162,6 +164,39 @@ namespace
 		{ 42068, 0xc13490f3679c79c9, Layer::StemLow, 0 },
 		{ 42068, 0x05c7b908bda8f49d, Layer::StemLow, 0 },
 	};
+
+	// XeFG's stems and the dll's for the same root signatures (shaders/XeFGStem.hlsl), which give the same bits in less
+	// time. Model 17's write the features to a buffer and stay XeFG's
+	struct StemShader
+	{
+		size_t size;
+		uint64_t hash;
+		std::span<const uint8_t> own;
+	};
+
+	constexpr StemShader StemShaders[] = {
+		{ 38704, 0x3a472f124f694e8a, XeFGStem },
+		{ 38888, 0x237a19e6b6f21bfc, XeFGStemTen }, // for 10-bit outputs
+		// For depth and motion vectors smaller than the output, by the depth's direction
+		{ 41888, 0x34de9edabd9d6241, XeFGStemLow },
+		{ 41888, 0x0e500914f10bb805, XeFGStemLowInverted },
+		{ 42068, 0xeb22e9f2b50412ad, XeFGStemLowTen },
+		{ 42068, 0x650b97d5a03a5927, XeFGStemLowTenInverted },
+	};
+
+	// Whether device runs XeFGStem.hlsl and PortUNetUp's QUAD kernels. They take about a fifth and a third less time than
+	// what they replace on RDNA4 (RX 9070 XT), but 18 and 40% more on RDNA2 (RX 6700M). Other GPUs keep the old ones until
+	// somebody measures them there. variable, 0 or 1, decides for any GPU
+	bool ForRdna4(ID3D12Device* device, const char* variable)
+	{
+		char setting[8]{};
+		if (GetEnvironmentVariableA(variable, setting, sizeof(setting)))
+			return setting[0] != '0';
+
+		// Navi 48 and 44
+		const uint32_t ids = RealVendor::PciIds(device), id = ids & 0xFFFF;
+		return ids >> 16 == RealVendor::Amd && ((id >= 0x7550 && id <= 0x755F) || (id >= 0x7590 && id <= 0x759F));
+	}
 
 	// Where XeFG's root signature puts a register: root parameter and descriptor offset in its table
 	struct Range
@@ -477,6 +512,7 @@ namespace
 		UINT increment = 0;
 		std::map<const uint8_t*, Kernel> kernels; // the created ones, by blob
 		ComPtr<ID3D12Resource> magic;             // the AMD intrinsics' UAV
+		int quadUps = -1;                         // the up passes are PortUNetUp's QUAD ones (ForRdna4), -1: not asked yet
 		ComPtr<ID3D12Resource> matrixTestOut;     // the self-test's answer, mapped
 		MatrixTest matrixTest = MatrixTest::NotRun;
 		MatrixLayout matrixLayout = MatrixLayout::Rdna4;
@@ -1899,8 +1935,13 @@ namespace
 
 		// The SPIR-V paths' up pass is PortUNetUp.comp
 		const bool vulkan = r.path == Path::CooperativeMatrix || (dot && !port.dxilDots);
-		const Blob upKernel = vulkan ? B(PortUNetUpCoop) : B(PortUNetUp);
-		const Blob upTexKernel = vulkan ? B(PortUNetUpTexCoop) : B(PortUNetUpTex);
+		if (port.quadUps < 0)
+			port.quadUps = ForRdna4(device.Get(), "DLSSG_TO_XEFG_QUAD_UPS");
+		const bool quads = port.quadUps != 0;
+		const Blob upKernel = vulkan ? quads ? B(PortUNetUpQuadCoop) : B(PortUNetUpCoop)
+			: quads ? B(PortUNetUpQuad) : B(PortUNetUp);
+		const Blob upTexKernel = vulkan ? quads ? B(PortUNetUpTexQuadCoop) : B(PortUNetUpTexCoop)
+			: quads ? B(PortUNetUpTexQuad) : B(PortUNetUpTex);
 		const bool k32 = K32(r.path);
 		std::vector<Blob> wanted = { k32 ? B(PortRepackUNetK32) : B(PortRepackUNet), B(PortRepackUNetParams), upKernel,
 			upTexKernel };
@@ -1951,7 +1992,9 @@ namespace
 				setUav(list, 3, up.buffer->GetGPUVirtualAddress());
 				if (!skip)
 					setTable(list, 4, input);
-				dispatch(list, (up.width * up.height + 63) / 64, d.cin / 16, 1);
+				// A thread per pixel, or per low-res one
+				const uint32_t threads = quads ? (up.width + 1) / 2 * ((up.height + 1) / 2) : up.width * up.height;
+				dispatch(list, (threads + 63) / 64, d.cin / 16, 1);
 				UavBarrier(list);
 				in = &up;
 			}
@@ -2101,6 +2144,8 @@ namespace
 
 	// Set when the flow upsample runs XeFG's own shader, which can't scale
 	std::atomic<bool> flowUnscaled = false;
+	// A pipeline of the dll's stem couldn't be created: XeFG's stems run from then on
+	std::atomic<bool> stemOff = false;
 
 	// With both flow nets at 0.5 their outputs don't depend on the generated frame: the coarse flow at 1/4 and the
 	// refinement's residual at 1/16 are the same for every frame of a pair, and nothing but the nets writes XeFG's two
@@ -2929,21 +2974,36 @@ NetworkPort::KernelProgress NetworkPort::Progress()
 	return { done, total };
 }
 
-std::span<const uint8_t> NetworkPort::Replacement(const void* blob, size_t size)
+std::span<const uint8_t> NetworkPort::Replacement(ID3D12Device* device, const void* blob, size_t size)
 {
-	if (!blob || flowUnscaled)
+	if (!blob)
 		return {};
 
-	for (const auto& k : KnownShaders)
-		if (k.layer == Layer::FlowUp && k.size == size && Fnv(blob, size) == k.hash)
-			return XeFGFlowUp;
+	for (const auto& stem : StemShaders)
+	{
+		if (stem.size != size || Fnv(blob, size) != stem.hash)
+			continue;
+
+		const bool own = !stemOff && ForRdna4(device, "DLSSG_TO_XEFG_STEM");
+		static bool logged = false;
+		if (!std::exchange(logged, true))
+			Log::Info("Stem: {} shader", own ? "the dll's" : "XeFG's own");
+		return own ? stem.own : std::span<const uint8_t>{};
+	}
+
+	if (!flowUnscaled)
+		for (const auto& k : KnownShaders)
+			if (k.layer == Layer::FlowUp && k.size == size && Fnv(blob, size) == k.hash)
+				return XeFGFlowUp;
 
 	return {};
 }
 
-void NetworkPort::ReplacementFailed()
+void NetworkPort::ReplacementFailed(std::span<const uint8_t> replacement, const char* why)
 {
-	flowUnscaled = true;
+	const bool flow = replacement.data() == XeFGFlowUp;
+	Log::Warn("{}: {}, using XeFG's shader", flow ? "Flow upsample" : "Stem", why);
+	(flow ? flowUnscaled : stemOff) = true;
 }
 
 void NetworkPort::Begin(ID3D12GraphicsCommandList* list, Path path, float time, Pair pair, bool paddedSplat, bool sharp)
@@ -3117,7 +3177,8 @@ void NetworkPort::End()
 			pairFlows = {};
 	}
 
-	if (recording && recording->sharp && !recording->blended)
+	// An evaluation XeFG records nothing in, after a cut for one, has no stem either
+	if (recording && recording->sharp && recording->stem.shader && !recording->blended)
 	{
 		static bool logged = false;
 		if (!std::exchange(logged, true))
