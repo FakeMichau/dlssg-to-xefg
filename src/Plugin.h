@@ -47,8 +47,8 @@ namespace Plugin
 		// Model 17: its flow nets run at 0.5 and may be shared, as model 18's (NetworkPort::BeginCm). Not in the tab, for
 		// testers: CmFlows in the ini, DLSSG_TO_XEFG_CM_FLOWS=0
 		std::atomic_bool cmFlows = true;
-		// Depth and motion vectors that come at the back buffer's size go to XeFG at half of it per axis
-		// (FrameGenerator::CaptureHalf)
+		// Depth and motion vectors that come at the back buffer's size, or up to 1.9 times smaller, go to XeFG at half of
+		// it per axis (FrameGenerator::CaptureHalf)
 		std::atomic_bool halfInputs = false;
 		// The final blend is the dll's own, which samples moving textures sharper (shaders/SharpBlend.hlsl). Default network
 		std::atomic_bool sharpBlend = false;

@@ -326,19 +326,21 @@ namespace
 			  "the screen between the two frames. Always active in 5x, 6x and constant fps mode.");
 		api->Disabled(false);
 
-		// Where it can't apply nothing is halved whatever the setting says
+		// Where it can't apply nothing is lowered whatever the setting says
 		const bool halfUsable = Plugin::halfInputsUsable;
 		bool halfInputs = halfUsable && Plugin::options.halfInputs;
 		api->Disabled(!halfUsable);
 
-		if (api->Checkbox("Half-res MVs and depth", &halfInputs))
+		if (api->Checkbox("Lower res MVs and depth", &halfInputs))
 		{
 			Plugin::options.halfInputs = halfInputs;
 			api->SetBool(self, "HalfInputs", halfInputs);
 		}
 
 		api->ItemTooltip(!model.smallInputs ? notForModel.c_str()
-			: "Only takes effect without upscaling or with native AA.\n"
+			: "Gives XeFG motion vectors and depth at half the output resolution, for better performance.\n"
+			  "Takes effect where the game renders at up to 1.9x below the output resolution: native, native AA,\n"
+			  "and upscaler presets like Quality and Balanced. From Performance (2x) on they're already that small.\n"
 			  "Edges of moving objects become less defined.");
 		api->Disabled(false);
 

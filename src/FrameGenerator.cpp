@@ -210,19 +210,22 @@ static DXGI_FORMAT VectorViewFormat(DXGI_FORMAT format)
 	}
 }
 
-// Whether CaptureHalf can halve this depth and these motion vectors, their regions in data: plain 2D textures of the
-// back buffer's size that a shader can read as they are.
+// Whether CaptureHalf can lower this depth and these motion vectors, their regions in data, to half the back buffer's
+// size: plain 2D textures that a shader can read as they are, each between the back buffer's size and 1.9 times smaller
+// per axis. At 2 there is nothing left to lower, and just below it too little to pay for the pass.
 // ponytail: on Vulkan the game's images are taken to allow sampling, a Vulkan image can't be asked for its usage
 bool FrameGenerator::HalfUsable(ID3D12Resource* depth, ID3D12Resource* mvecs, const xefgd_frame_t& data) const
 {
 	const auto size = data.backBuffer.size;
-	const auto same = [](xefgd_2d_t a, xefgd_2d_t b) { return a.x == b.x && a.y == b.y; };
+	// Output / input is between 1.0 and 1.9
+	const auto inRange = [](uint32_t input, uint32_t output)
+		{
+			return input <= output && uint64_t(output) * 10 <= uint64_t(input) * 19;
+		};
+	const auto lowerable = [&](xefgd_2d_t input) { return inRange(input.x, size.x) && inRange(input.y, size.y); };
 
-	if (halfPass.failed || !same(data.depth.size, size) || !same(data.motionVectors.size, size) || size.x < 2 ||
-		size.y < 2)
-	{
+	if (halfPass.failed || !lowerable(data.depth.size) || !lowerable(data.motionVectors.size) || size.x < 2 || size.y < 2)
 		return false;
-	}
 
 	const auto depthDesc = depth->GetDesc(), vectorDesc = mvecs->GetDesc();
 	const auto readable = [](const D3D12_RESOURCE_DESC& desc)
@@ -235,8 +238,8 @@ bool FrameGenerator::HalfUsable(ID3D12Resource* depth, ID3D12Resource* mvecs, co
 		VectorViewFormat(vectorDesc.Format) != DXGI_FORMAT_UNKNOWN;
 }
 
-// Gives frame depth and motion vectors of half the size per axis, written by a pass that reads the game's own
-// (shaders/HalfInputs.hlsl), and their regions in frame.data. XeFG's motion vector splat is the costliest of its
+// Gives frame depth and motion vectors of half the back buffer's size per axis, written by a pass that reads the game's
+// own (shaders/HalfInputs.hlsl), and their regions in frame.data. XeFG's motion vector splat is the costliest of its
 // passes at the output's size, and it runs over the motion vectors' pixels.
 //
 // For inputs HalfUsable accepts. False when the pass or its textures can't be created: the caller copies them
@@ -244,7 +247,7 @@ bool FrameGenerator::CaptureHalf(ID3D12GraphicsCommandList* cmdList, ID3D12Resou
 	bool depthInverted, Frame& frame)
 {
 	auto& data = frame.data;
-	const auto size = data.backBuffer.size;
+	const auto size = data.backBuffer.size, depthSize = data.depth.size, vectorSize = data.motionVectors.size;
 	const DXGI_FORMAT depthFormat = DepthViewFormat(depth->GetDesc().Format);
 	const DXGI_FORMAT vectorFormat = VectorViewFormat(mvecs->GetDesc().Format);
 
@@ -315,8 +318,8 @@ bool FrameGenerator::CaptureHalf(ID3D12GraphicsCommandList* cmdList, ID3D12Resou
 	view(frame.depth.Get(), DXGI_FORMAT_R32_FLOAT, true);
 	view(frame.mvecs.Get(), DXGI_FORMAT_R16G16_FLOAT, true);
 
-	const uint32_t constants[7] = { data.depth.base.x, data.depth.base.y, data.motionVectors.base.x,
-		data.motionVectors.base.y, size.x, size.y, depthInverted };
+	const uint32_t constants[11] = { data.depth.base.x, data.depth.base.y, data.motionVectors.base.x,
+		data.motionVectors.base.y, depthSize.x, depthSize.y, vectorSize.x, vectorSize.y, half.x, half.y, depthInverted };
 	ID3D12DescriptorHeap* heaps[] = { halfPass.heap.Get() };
 
 	Barrier(cmdList, depth, InputState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -326,7 +329,7 @@ bool FrameGenerator::CaptureHalf(ID3D12GraphicsCommandList* cmdList, ID3D12Resou
 	cmdList->SetDescriptorHeaps(1, heaps);
 	cmdList->SetComputeRootSignature(halfPass.rootSignature.Get());
 	cmdList->SetPipelineState(halfPass.pipeline.Get());
-	cmdList->SetComputeRoot32BitConstants(0, 7, constants, 0);
+	cmdList->SetComputeRoot32BitConstants(0, (UINT)std::size(constants), constants, 0);
 	cmdList->SetComputeRootDescriptorTable(1, gpu);
 	cmdList->Dispatch((half.x + 7) / 8, (half.y + 7) / 8, 1);
 	Barrier(cmdList, depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, InputState);
@@ -335,8 +338,8 @@ bool FrameGenerator::CaptureHalf(ID3D12GraphicsCommandList* cmdList, ID3D12Resou
 	Barrier(cmdList, frame.mvecs.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, XeFGInputState);
 
 	// The vectors are still in pixels of their source
-	data.motionVectorScale[0] *= (float)half.x / (float)size.x;
-	data.motionVectorScale[1] *= (float)half.y / (float)size.y;
+	data.motionVectorScale[0] *= (float)half.x / (float)vectorSize.x;
+	data.motionVectorScale[1] *= (float)half.y / (float)vectorSize.y;
 	data.depth = { nullptr, {}, half };
 	data.motionVectors = { nullptr, {}, half };
 	return true;
@@ -936,7 +939,7 @@ void FrameGenerator::CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const 
 	const bool halfUsable = inputPasses && HalfUsable(depth, mvecs, data);
 	Plugin::halfInputsUsable = halfUsable;
 
-	// XeFG splats at the motion vectors' size where they are smaller than the output, an upscaler's as much as halved
+	// XeFG splats at the motion vectors' size where they are smaller than the output, an upscaler's as much as lowered
 	// ones, and its own splat loses edges there (shaders/XeFGSplatPadded.hlsl)
 	const bool smallInputs = data.motionVectors.size.x < data.backBuffer.size.x &&
 		data.motionVectors.size.y < data.backBuffer.size.y;

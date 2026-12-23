@@ -62,7 +62,7 @@ private:
 		ComPtr<ID3D12Resource> mvecs;
 		xefgd_frame_t data{};
 		bool valid = false;
-		bool halved = false;    // depth and mvecs are half-size ones CaptureHalf wrote
+		bool halved = false;    // depth and mvecs are ones of half the output's size CaptureHalf wrote
 		bool padSplat = false;  // XeFG's motion vector splat is recorded as the dll's padded one
 	};
 
@@ -95,7 +95,7 @@ private:
 		Failed,
 	};
 
-	// The pass that halves depth and motion vectors (shaders/HalfInputs.hlsl), created at its first use
+	// The pass that lowers depth and motion vectors to half the output's size (shaders/HalfInputs.hlsl), created at its first use
 	struct HalfPass
 	{
 		// Descriptor sets handed out in turn: command lists recorded a few frames back still use theirs
