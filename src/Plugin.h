@@ -30,11 +30,12 @@ namespace Plugin
 
 	struct Options
 	{
-		// Only matters where XeFG would pick the XMX network itself
-		std::atomic_bool xmxNetwork = true;
 		// Which int8 wave matrices, or on Vulkan dot products, run the default network's heaviest layers, where the GPU
 		// has them
 		std::atomic<WaveMatrices> waveMatrices = WaveMatrices::Auto;
+		// XeFG's number of the network (XeFGModels), 0: Auto. 17 and 15 count as Auto where they can't run, 16 as 18
+		// (FrameGenerator::PickModel)
+		std::atomic<int32_t> model = 0;
 		// The dll's own kernels for whole parts of the default network (NetworkPort), on those wave matrices
 		std::atomic_bool networkPort = true;
 		// XeFG interpolates the UI with the scene. Off lets it composite the UI from the game's HUDless color, where
@@ -43,6 +44,9 @@ namespace Plugin
 		// 3X and 4X: XeFG's flow nets run at 0.5 like they do above 4X and at chosen times, so that the generated
 		// frames of a pair share them (NetworkPort::Pair). Default network
 		std::atomic_bool shareFlows = true;
+		// Model 17: its flow nets run at 0.5 and may be shared, as model 18's (NetworkPort::BeginCm). Not in the tab, for
+		// testers: CmFlows in the ini, DLSSG_TO_XEFG_CM_FLOWS=0
+		std::atomic_bool cmFlows = true;
 		// Depth and motion vectors that come at the back buffer's size go to XeFG at half of it per axis
 		// (FrameGenerator::CaptureHalf)
 		std::atomic_bool halfInputs = false;
@@ -53,6 +57,10 @@ namespace Plugin
 		// on a D3D12OnVk device over the Vulkan device (Exports.cpp). Off: on vkd3d-proton's D3D12. Otherwise XeFG runs
 		// where the matrices are
 		std::atomic_bool vkd3dVulkan = true;
+		// Not in the tab, for testers: how the XMX networks' constants get to the GPU (XmxUploads::Mode), and another
+		// interpolation time in every pair, which gives those networks new ones each time
+		std::atomic<int32_t> xmxUploads = 2;
+		std::atomic_bool xmxTimeTest = false;
 		// Not saved
 		std::atomic_bool debugLines = false;
 	};
@@ -66,9 +74,20 @@ namespace Plugin
 		Unsupported,
 	};
 
-	inline std::atomic<Xmx> xmx = Xmx::Unknown;
+	// The GPU is Intel's, known from the first real frame on like the ones below
+	inline std::atomic_bool intel = false;
+	// The GPU has XMX. Models 15 and 17 don't need it
+	inline std::atomic_bool hasXmx = false;
+	// The GPU runs models 15 and 17
+	inline std::atomic_bool cmModels = false;
+	// Model 16 can run: libxess_fg.dll takes it and Intel's file with its shaders is there
+	inline std::atomic_bool model16 = false;
+	// Models XeFG couldn't start where another one could, a bit each
+	inline std::atomic<uint32_t> failedModels = 0;
+	inline bool ModelFailed(int32_t model) { return failedModels >> model & 1; }
+	inline void SetModelFailed(int32_t model) { failedModels |= 1u << model; }
 
-	// The same for the two ways to int8 wave matrices (WaveMatrix)
+	// The two ways to int8 wave matrices (WaveMatrix)
 	inline std::atomic<Xmx> amdIntrinsics = Xmx::Unknown;
 	inline std::atomic<Xmx> linAlg = Xmx::Unknown;
 	// and for Vulkan's int8 cooperative matrices and either API's dot products, which the network port's kernels use
@@ -90,7 +109,7 @@ namespace Plugin
 		uint32_t height = 0;
 		uint32_t generatedFrames = 0; // between two real frames
 		bool hudless = false;
-		bool xmxNetwork = false;
+		int32_t model = 0; // XeFG's number (XeFGModels)
 		WaveMatrix::Path waveMatrix = WaveMatrix::Path::None;
 		bool failed = false; // no XeFG context
 		bool fp16 = false;   // 16-bit float (scRGB) back buffer, XeFG only takes 8-bit and HDR10

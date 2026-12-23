@@ -142,3 +142,51 @@ void GpuTimer::End(ID3D12GraphicsCommandList* list)
 	slots[next].pending = true;
 	next = (next + 1) % Slots;
 }
+
+void GpuProgress::Record(ID3D12Device* recordingDevice, ID3D12GraphicsCommandList* list)
+{
+	Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList2> list2;
+	if (failed || FAILED(list->QueryInterface(IID_PPV_ARGS(&list2))))
+		return;
+
+	if (!finished)
+	{
+		failed = true;
+
+		const D3D12_HEAP_PROPERTIES heap{ D3D12_HEAP_TYPE_READBACK };
+		const D3D12_RESOURCE_DESC desc{ D3D12_RESOURCE_DIMENSION_BUFFER, 0, sizeof(uint32_t), 1, 1, 1,
+			DXGI_FORMAT_UNKNOWN, { 1, 0 }, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE };
+		D3D12_FEATURE_DATA_D3D12_OPTIONS3 options{};
+		void* mapped = nullptr;
+
+		if (FAILED(recordingDevice->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, &options, sizeof(options))) ||
+			!(options.WriteBufferImmediateSupportFlags & (1 << list->GetType())) ||
+			FAILED(recordingDevice->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+				D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback))) ||
+			FAILED(readback->Map(0, nullptr, &mapped)))
+		{
+			Log::Info("The GPU's progress can't be read back, what it may still use is kept for a number of evaluations");
+			return;
+		}
+
+		device = recordingDevice;
+		failed = false;
+		finished = static_cast<const volatile uint32_t*>(mapped);
+	}
+
+	// Out: once all work before it is done
+	const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER write{ readback->GetGPUVirtualAddress(), ++recorded };
+	const auto mode = D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT;
+	list2->WriteBufferImmediate(1, &write, &mode);
+}
+
+bool GpuProgress::Passed(uint32_t evaluation) const
+{
+	const auto value = finished.load();
+	return !value || int32_t(*value - evaluation) >= 0 || device->GetDeviceRemovedReason() != S_OK;
+}
+
+std::function<bool()> GpuProgress::Reached(bool current)
+{
+	return [self = shared_from_this(), evaluation = recorded + (current ? 1 : 0)] { return self->Passed(evaluation); };
+}

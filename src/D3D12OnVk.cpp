@@ -9,7 +9,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
-#include <deque>
 #include <map>
 #include <mutex>
 #include <span>
@@ -144,12 +143,8 @@ namespace
 		std::atomic_bool logged;
 	};
 
-	// Indexed by the stubs' code
-	std::deque<Stub> stubs;
-
-	HRESULT UnimplementedCall(uint32_t index)
+	HRESULT UnimplementedCall(Stub& stub)
 	{
-		auto& stub = stubs[index];
 		if (!stub.logged.exchange(true))
 			Log::Warn("D3D12OnVk: {}::{} isn't implemented", stub.family, stub.method);
 
@@ -158,25 +153,29 @@ namespace
 
 	using Methods = std::initializer_list<std::pair<const char*, void*>>;
 
-	// common holds the IUnknown/ID3D12Object/ID3D12DeviceChild methods, the ones a family lacks are skipped
+	// common holds the IUnknown/ID3D12Object/ID3D12DeviceChild methods, the ones a family lacks are skipped. Two
+	// families can be built at once: XeFG creates its pipelines on worker threads while its Init goes on. So they share
+	// nothing, each has its own stubs
 	void** BuildVTable(const char* family, std::span<const char* const> names, Methods common, Methods methods)
 	{
 		constexpr size_t StubSize = 32;
 
 		auto vtable = new void*[names.size()];
+		auto stubs = new Stub[names.size()]{};
 		auto code = static_cast<uint8_t*>(VirtualAlloc(nullptr, names.size() * StubSize, MEM_COMMIT | MEM_RESERVE,
 			PAGE_EXECUTE_READWRITE));
 
 		for (size_t i = 0; i < names.size(); i++)
 		{
-			auto index = (uint32_t)stubs.size();
-			stubs.emplace_back(family, names[i]);
+			stubs[i].family = family;
+			stubs[i].method = names[i];
 
-			// mov ecx, index ; mov rax, UnimplementedCall ; jmp rax
+			// mov rcx, stub ; mov rax, UnimplementedCall ; jmp rax
 			uint8_t* p = code + i * StubSize;
+			uint64_t stub = reinterpret_cast<uint64_t>(&stubs[i]);
 			uint64_t target = reinterpret_cast<uint64_t>(&UnimplementedCall);
 			vtable[i] = p;
-			*p++ = 0xB9, memcpy(p, &index, 4), p += 4;
+			*p++ = 0x48, *p++ = 0xB9, memcpy(p, &stub, 8), p += 8;
 			*p++ = 0x48, *p++ = 0xB8, memcpy(p, &target, 8), p += 8;
 			*p++ = 0xFF, *p++ = 0xE0;
 		}
@@ -2394,7 +2393,8 @@ namespace
 			else
 			{
 				// XeFG's flow upsample becomes the dll's (NetworkPort::Replacement), which takes XeFG's root signature
-				const auto replacement = NetworkPort::Replacement(desc->CS.pShaderBytecode, desc->CS.BytecodeLength);
+				const auto replacement = WaveMatrix::InScope() ?
+					NetworkPort::Replacement(desc->CS.pShaderBytecode, desc->CS.BytecodeLength) : std::span<const uint8_t>{};
 				const bool replaced = !replacement.empty() &&
 					Translate(self, { replacement.data(), replacement.size() }, translation, spirv);
 				if (!replacement.empty() && !replaced)
@@ -2459,7 +2459,7 @@ namespace
 			}
 
 			// The port knows XeFG's network shaders by their bytecode
-			if (!own)
+			if (!own && WaveMatrix::InScope())
 			{
 				NetworkPort::OnPipeline(reinterpret_cast<ID3D12PipelineState*>(pso), desc->CS.pShaderBytecode,
 					desc->CS.BytecodeLength);
@@ -3041,6 +3041,11 @@ bool D3D12OnVk::IsDevice(ID3D12Device* device) { return *reinterpret_cast<void**
 bool D3D12OnVk::HalfFloats(ID3D12Device* device) { return IsDevice(device) && As<Device>(device)->halfFloats; }
 
 uint32_t D3D12OnVk::VendorId(ID3D12Device* device) { return IsDevice(device) ? As<Device>(device)->properties.vendorID : 0; }
+
+uint32_t D3D12OnVk::PciIds(ID3D12Device* device)
+{
+	return IsDevice(device) ? VendorId(device) << 16 | (As<Device>(device)->properties.deviceID & 0xFFFF) : 0;
+}
 
 bool D3D12OnVk::CooperativeMatrices(ID3D12Device* device) { return IsDevice(device) && As<Device>(device)->cooperativeMatrices; }
 

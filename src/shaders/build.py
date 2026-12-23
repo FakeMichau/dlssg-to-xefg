@@ -249,6 +249,14 @@ headers = {
     }),
     "HalfInputs.h": ("HalfInputs.hlsl", "cs_6_0", "dxc", {"HalfInputs": ""}),
     "XeFGSplatPadded.h": ("XeFGSplatPadded.hlsl", "cs_6_0", "dxc", {"XeFGSplatPadded": ""}),
+    "XeFGSplatPaddedInverted.h": ("XeFGSplatPadded.hlsl", "cs_6_0", "dxc", {"XeFGSplatPaddedInverted": "-DINVERTED=1"}),
+    # Models 17 and 15
+    "XeFGSplatPaddedCm.h": ("XeFGSplatPadded.hlsl", "cs_6_0", "dxc", {
+        "XeFGSplatPadded17": "-DROWS=16 -DCONSTANTS=b5 -DSPLAT=u8",
+        "XeFGSplatPadded17Inverted": "-DROWS=16 -DCONSTANTS=b5 -DSPLAT=u8 -DINVERTED=1",
+        "XeFGSplatPadded15": "-DROWS=16", "XeFGSplatPadded15Inverted": "-DROWS=16 -DINVERTED=1",
+    }),
+    "XeFGFlowScale.h": ("XeFGFlowScale.hlsl", "cs_6_0", "dxc", {"XeFGFlowScale": ""}),
     "PortUNetAgs.h": ("PortUNetConv.hlsl", "cs_6_6", "dxc", *unet_convs("Ags", 0)),
     "PortUNetLinAlg.h": ("PortUNetConv.hlsl", "cs_6_10", sm610, *unet_convs("LinAlg", 1)),
 }

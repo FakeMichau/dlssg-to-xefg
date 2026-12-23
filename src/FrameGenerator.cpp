@@ -1,4 +1,5 @@
 #include "FrameGenerator.h"
+#include "Diagnostics.h"
 #include "RealVendor.h"
 #include "WaveMatrix.h"
 #include "D3D12OnVk.h"
@@ -6,14 +7,19 @@
 #include "NetworkPort.h"
 #include "Plugin.h"
 #include "Util.h"
+#include "XeFGModel16.h"
+#include "XeFGModels.h"
 #include "shaders/HalfInputs.h"
 
 #include <DirectXMath.h>
 
 #include <cmath>
+#include <mutex>
 #include <numbers>
+#include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 using namespace DirectX;
 
@@ -25,11 +31,9 @@ constexpr auto OutputState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 // What XeFG wants for its inputs, our copies always rest in this state
 constexpr auto XeFGInputState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
-// XeFG's default network. libxess_fg.dll doesn't ship its multi frame variant (16), which Init would switch to
-constexpr int32_t XeFGModel = 18;
-
-// XeFG's XMX network, which it only picks itself on Intel GPUs with XMX
-constexpr int32_t XeFGXmxModel = 17;
+// XeFG's model override is one for the process, and the model tables XeFGModel16 adds to are read while a context is
+// created: one creation at a time
+static std::mutex creation;
 
 FrameGenerator::Context::~Context()
 {
@@ -593,25 +597,110 @@ static void GetProjectionMatrix(const NGXParameter& params, bool depthInverted, 
 	memcpy(out, projection, sizeof(projection));
 }
 
-// XeFG's own XMX check decides whether the XMX network can be used, every other GPU gets the default network.
-static int32_t PickModel(ID3D12Device* device)
+// Whether an Intel GPU has XMX, by PCI device id (Mesa's iris_pci_ids.h and intel_device_info.c). cm: XeFG would run its CM
+// kernels on it, which takes no more than LSC: Meteor Lake and Arrow Lake S and U have that without XMX, everything
+// newer than this list surely has both. Without cm (Vulkan) the list decides
+static bool HasXmx(uint32_t device, bool cm)
 {
-	// The XMX network needs Intel's D3D12 driver extension, which Vulkan doesn't have
-	if (D3D12OnVk::IsDevice(device))
+	switch (device)
 	{
-		Plugin::xmx = Plugin::Xmx::Unsupported;
-		return XeFGModel;
+	case 0x7D40: case 0x7D41: case 0x7D45: case 0x7D55: case 0x7D60: case 0x7D67: case 0x7DD5:
+		return false;
+	case 0x7D51: case 0x7DD1:                       // Arrow Lake H
+	case 0x6420: case 0x64A0: case 0x64B0:          // Lunar Lake
+	case 0xFD80: case 0xFD81:                       // Wildcat Lake
+		return true;
+	default:
+		return cm || (device >= 0x5690 && device <= 0x56C2) || // Alchemist
+			(device >= 0xE200 && device <= 0xE2FF) ||          // Battlemage
+			(device >= 0xB080 && device <= 0xB0BF) ||          // Panther Lake
+			(device >= 0xD740 && device <= 0xD75F);            // Nova Lake
 	}
+}
 
-	static const bool xmx = [device]
+// XeFG's own check: whether it would run its CM kernels, models 15 and 17, on device
+static bool RunsCm(ID3D12Device* device)
+{
+	// They need Intel's D3D12 driver extension, which Vulkan doesn't have
+	if (D3D12OnVk::IsDevice(device))
+		return false;
+
+	static const bool runs = [device]
 		{
-			const bool supported = XeFG::AutoModel(device) == XeFGXmxModel;
-			Log::Info("XMX network supported: {}", supported);
-			Plugin::xmx = supported ? Plugin::Xmx::Supported : Plugin::Xmx::Unsupported;
+			// The probe goes by the adapter's vendor before it looks for Intel's extension
+			RealVendor::Scope realVendor(device);
+			std::scoped_lock lock(creation);
+			const bool supported = XeFG::AutoModel(device) == XeFGModels::Cm;
+			Log::Info("Models 15 and 17 (Intel's CM kernels) supported: {}", supported);
 			return supported;
 		}();
+	return runs;
+}
 
-	return xmx && Plugin::options.xmxNetwork ? XeFGXmxModel : XeFGModel;
+// The tab's choice as far as it can run here. Auto: 17 where XeFG runs CM kernels, whatever the count, so changing it
+// keeps the context. Else 18, only on Intel GPUs without XMX the multi frame network by XeFG's own rule above one
+// generated frame
+int32_t FrameGenerator::PickModel(uint32_t frameCount)
+{
+	const bool cm = RunsCm(device.Get());
+	const bool model16 = XeFGModel16::Available() && XeFGModel16::HasShaders();
+
+	if (!autoMultiFrame)
+	{
+		const uint32_t gpu = RealVendor::PciIds(device.Get());
+		const bool intel = gpu >> 16 == RealVendor::Intel;
+		const bool xmx = intel && HasXmx(gpu & 0xFFFF, cm);
+		autoMultiFrame = intel && !xmx;
+		Plugin::intel = intel;
+		Plugin::hasXmx = xmx;
+	}
+
+	Plugin::cmModels = cm;
+	Plugin::model16 = model16;
+
+	const int32_t option = Plugin::options.model;
+	const bool changed = std::exchange(pickedModel, option) != option;
+
+	// Everyone else doesn't miss it
+	if (!model16 && (*autoMultiFrame || option == XeFGModels::HlslMultiFrame))
+	{
+		static const bool logged = (Log::Info("Model 16 isn't available: it needs igxess_fg.dll of Intel's driver 101.8531 or "
+			"101.8626 next to this dll, and a known libxess_fg.dll"), true);
+		(void)logged;
+	}
+
+	const bool automatic = option == 0 || XeFGModels::Get(option).cm;
+
+	if (cm && option == XeFGModels::CmMultiFrame && !Plugin::ModelFailed(option))
+		return option;
+
+	if (cm && automatic && !Plugin::ModelFailed(XeFGModels::Cm))
+		return XeFGModels::Cm;
+
+	if (!model16)
+		return XeFGModels::Hlsl;
+
+	int32_t model = option;
+
+	if (automatic)
+	{
+		// Changing the network takes a new context, a visible hitch: Auto only does once the count asked for the other one
+		// in this many real frames in a row, so a count that keeps changing between 1 and 2 stays with what it has
+		constexpr uint32_t AutoAfter = 120;
+		model = *autoMultiFrame && frameCount > 1 ? XeFGModels::HlslMultiFrame : XeFGModels::Hlsl;
+
+		if (*autoMultiFrame && !changed && context && settings.model != model && !XeFGModels::Get(settings.model).cm &&
+			++otherNetwork < AutoAfter)
+			model = settings.model;
+		else
+			otherNetwork = 0;
+	}
+
+	if (model != XeFGModels::HlslMultiFrame)
+		return XeFGModels::Hlsl;
+
+	std::scoped_lock lock(creation);
+	return XeFGModel16::Prepare() ? XeFGModels::HlslMultiFrame : XeFGModels::Hlsl;
 }
 
 // int8 wave matrices only run the default network: on native D3D12 AMD's intrinsics or LinAlg, on Vulkan the network
@@ -622,14 +711,15 @@ static WaveMatrix::Path PickWaveMatrix(ID3D12Device* device, int32_t model)
 	using Plugin::Xmx;
 	using enum WaveMatrix::Path;
 
-	const bool cooperative = model == XeFGModel && D3D12OnVk::CooperativeMatrices(device);
-	const auto dot = model == XeFGModel ? D3D12OnVk::IntegerDotProducts(device) : D3D12OnVk::DotProducts::None;
+	const bool kernels = XeFGModels::Get(model).ownKernels;
+	const bool cooperative = kernels && D3D12OnVk::CooperativeMatrices(device);
+	const auto dot = kernels ? D3D12OnVk::IntegerDotProducts(device) : D3D12OnVk::DotProducts::None;
 	const auto picked = Plugin::ForApi(Plugin::options.waveMatrices, D3D12OnVk::IsDevice(device));
 	Plugin::vulkan = D3D12OnVk::IsDevice(device);
 	Plugin::cooperativeMatrices = cooperative ? Xmx::Supported : Xmx::Unsupported;
 	Plugin::dotProducts = dot != D3D12OnVk::DotProducts::None ? Xmx::Supported : Xmx::Unsupported;
 
-	if (model != XeFGModel || D3D12OnVk::IsDevice(device))
+	if (!kernels || D3D12OnVk::IsDevice(device))
 	{
 		Plugin::amdIntrinsics = Xmx::Unsupported;
 		Plugin::linAlg = Xmx::Unsupported;
@@ -674,6 +764,7 @@ bool FrameGenerator::CreateContext()
 
 	// XeFG reads the adapter's vendor while creating its context and pipelines
 	RealVendor::Scope realVendor(device.Get());
+	std::scoped_lock lock(creation);
 
 	// Process wide, they also affect other XeFG contexts. Must happen before the context picks its model
 	XeFG::SetMaxInterpolatedFrames(MaxFrames);
@@ -697,8 +788,20 @@ bool FrameGenerator::CreateContext()
 	Log::Info("Creating XeFG context: {}x{}, format: {}, flags: {:X}, ui mode: {}, model: {}", settings.width,
 		settings.height, (uint32_t)settings.format, settings.initFlags, settings.uiMode, settings.model);
 
-	// Init creates the network's pipelines
-	const WaveMatrix::Scope waveMatrix(settings.waveMatrix, settings.width, settings.height);
+	const auto uploads = static_cast<XmxUploads::Mode>(Plugin::options.xmxUploads.load());
+	const bool cm = XeFGModels::Get(settings.model).cm;
+	Diagnostics::ContextCreated(settings.model, cm, uploads);
+	if (cm)
+		newContext->uploads = std::make_unique<XmxUploads::Context>(device.Get(), uploads);
+
+	// Of the CM networks only the HLSL passes come by the hooks
+	if (XeFGModels::Get(settings.model).cm)
+		WaveMatrix::HookPipelines(device.Get());
+
+	// Init creates the network's pipelines. Model 16's stay XeFG's own, whatever it shares with the others
+	std::optional<WaveMatrix::Scope> waveMatrix;
+	if (settings.model != XeFGModels::HlslMultiFrame)
+		waveMatrix.emplace(settings.waveMatrix, settings.width, settings.height);
 
 	if (auto result = XeFG::Init(newContext->handle, initParams); result != XEFGD_RESULT_SUCCESS)
 	{
@@ -712,7 +815,7 @@ bool FrameGenerator::CreateContext()
 
 // besideLastSet: cmdList is a capture list that may run on the GPU beside the last set's evaluations
 void FrameGenerator::CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const NGXParameter& params,
-	bool besideLastSet)
+	uint32_t frameCount, bool besideLastSet)
 {
 	static bool warnedCameraMotion = false;
 	if (params.GetOr<uint32_t>("DLSSG.CameraMotionIncluded", 1) == 0 && !std::exchange(warnedCameraMotion, true))
@@ -739,7 +842,7 @@ void FrameGenerator::CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const 
 	wanted.initFlags = (depthInverted ? XEFGD_INIT_FLAG_INVERTED_DEPTH : 0) |
 		(params.GetOr<uint32_t>("DLSSG.MvecJittered", 0) ? XEFGD_INIT_FLAG_JITTERED_MV : 0);
 	wanted.uiMode = hudless ? XEFGD_UI_MODE_BACKBUFFER_HUDLESS : XEFGD_UI_MODE_AUTO;
-	wanted.model = PickModel(device.Get());
+	wanted.model = PickModel(frameCount);
 	wanted.waveMatrix = PickWaveMatrix(device.Get(), wanted.model);
 
 	if (wanted != settings)
@@ -752,7 +855,35 @@ void FrameGenerator::CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const 
 	}
 
 	if (!context && !createFailed)
+	{
 		createFailed = !CreateContext();
+
+		// Where only the network can't start the next simpler one runs from now on: 15 needs Intel's extension like 17, and
+		// 16 is put together at runtime
+		std::vector<int32_t> failed;
+		while (createFailed && settings.model != XeFGModels::Hlsl)
+		{
+			failed.push_back(settings.model);
+			settings.model = settings.model == XeFGModels::CmMultiFrame && !Plugin::ModelFailed(XeFGModels::Cm) ? XeFGModels::Cm
+				: XeFGModels::Hlsl;
+			settings.waveMatrix = PickWaveMatrix(device.Get(), settings.model);
+			createFailed = !CreateContext();
+		}
+
+		if (createFailed)
+			settings = wanted;
+		else
+		{
+			for (int32_t model : failed)
+			{
+				Log::Warn("Model {} couldn't start, model {} runs instead from now on", model, settings.model);
+				if (model == XeFGModels::HlslMultiFrame)
+					XeFGModel16::Disable();
+				else
+					Plugin::SetModelFailed(model);
+			}
+		}
+	}
 
 	if (!context)
 		return;
@@ -784,7 +915,8 @@ void FrameGenerator::CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const 
 
 	bool captured = Capture(device.Get(), cmdList, backbuffer, BackbufferState, frame.backbuffer);
 
-	const bool halfUsable = HalfUsable(depth, mvecs, data);
+	const bool inputPasses = XeFGModels::Get(settings.model).smallInputs;
+	const bool halfUsable = inputPasses && HalfUsable(depth, mvecs, data);
 	Plugin::halfInputsUsable = halfUsable;
 
 	// XeFG splats at the motion vectors' size where they are smaller than the output, an upscaler's as much as halved
@@ -792,7 +924,7 @@ void FrameGenerator::CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const 
 	const bool smallInputs = data.motionVectors.size.x < data.backBuffer.size.x &&
 		data.motionVectors.size.y < data.backBuffer.size.y;
 	frame.halved = halfUsable && Plugin::options.halfInputs && CaptureHalf(cmdList, depth, mvecs, depthInverted, frame);
-	frame.padSplat = frame.halved || smallInputs;
+	frame.padSplat = inputPasses && (frame.halved || smallInputs);
 
 	if (!frame.halved)
 	{
@@ -837,6 +969,14 @@ FrameGenerator::InterpolateResult FrameGenerator::Interpolate(ID3D12GraphicsComm
 	outputDesc.Format = settings.format;
 	outputDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 
+	const auto uploads = context->uploads.get();
+	if (uploads && frameIndex == 1)
+		uploads->BeginSet();
+
+	// A test: another time in every pair gives the XMX networks new constants in every pair
+	if (uploads && Plugin::options.xmxTimeTest && XeFG::SupportsTime())
+		time = uploads->Sets() % 2 ? 0.45f : 0.55f;
+
 	for (uint32_t i = 0; i < frameCount; i++)
 	{
 		if (!context->outputs[i])
@@ -872,7 +1012,12 @@ FrameGenerator::InterpolateResult FrameGenerator::Interpolate(ID3D12GraphicsComm
 
 	// The network port records its own kernels for the parts of XeFG's network it has, and scales the flows of the
 	// default network to a chosen time
-	const bool scaleFlows = settings.model == XeFGModel;
+	const auto& model = XeFGModels::Get(settings.model);
+	// The network's flow nets are CM kernels, or for development pass for ones
+	// The time test is about the constants XeFG's own times take, which scaled flows would leave out
+	const bool cmFlows = Plugin::options.cmFlows && XeFG::SupportsTime() && model.scaledFlows &&
+		(model.cm || NetworkPort::CmFlowsOnHlsl()) && !(uploads && Plugin::options.xmxTimeTest);
+	const bool scaleFlows = model.scaledFlows && (!model.cm || cmFlows);
 
 	// XeFG's own times above 4X (fifths and sixths) are as much outside what its flow nets place well as a chosen one,
 	// computed the way XeFG does. At 3X and 4X the tab's switch decides: XeFG's own times, or 0.5 as well. Wherever the
@@ -880,13 +1025,37 @@ FrameGenerator::InterpolateResult FrameGenerator::Interpolate(ID3D12GraphicsComm
 	constexpr uint32_t XeFGOwnFrames = 3;
 	const bool ownTimes = time <= 0.0f && frameCount <= XeFGOwnFrames;
 	const bool middle = !ownTimes || (frameCount > 1 && Plugin::options.shareFlows);
-	const float flowTime = !middle ? 0.0f : time > 0.0f ? time : (float)frameIndex * (1.0f / (float)(frameCount + 1));
+	const float frameTime = time > 0.0f ? time : (float)frameIndex * (1.0f / (float)(frameCount + 1));
+	const float flowTime = middle ? frameTime : 0.0f;
 
-	NetworkPort::Begin(cmdList, Plugin::options.networkPort ? settings.waveMatrix : WaveMatrix::Path::None,
-		scaleFlows ? flowTime : 0.0f, { scaleFlows && frameCount > 1 ? context.get() : nullptr, frameIndex == 1 },
-		context->frames[context->current].padSplat, scaleFlows && Plugin::options.sharpBlend);
-	auto result = XeFG::Execute(context->handle, cmdList, params, time);
+	// At 2X the only frame is the middle one, as XeFG runs it
+	if (cmFlows && (frameCount > 1 || frameTime != 0.5f))
+	{
+		// At 0.5 whatever the switch says, which then only decides whether they're shared: XeFG writes the constant
+		// buffers these nets have their time in on the command list, whenever it changes. So it doesn't, not even with
+		// the count
+		if (const float netTime = NetworkPort::BeginCm(cmdList, frameTime,
+			{ frameCount > 1 && middle ? context.get() : nullptr, frameIndex == 1 },
+			context->frames[context->current].padSplat);
+			netTime > 0.0f)
+			time = netTime;
+	}
+	else
+	{
+		NetworkPort::Begin(cmdList, Plugin::options.networkPort ? settings.waveMatrix : WaveMatrix::Path::None,
+			scaleFlows ? flowTime : 0.0f, { scaleFlows && frameCount > 1 ? context.get() : nullptr, frameIndex == 1 },
+			context->frames[context->current].padSplat, model.sharpBlend && Plugin::options.sharpBlend);
+	}
+
+	const auto result = [&]
+		{
+			const XmxUploads::Scope scope(uploads, cmdList);
+			return XeFG::Execute(context->handle, cmdList, params, time);
+		}();
 	NetworkPort::End();
+
+	if (uploads && frameIndex == frameCount)
+		uploads->EndSet(frameCount);
 
 	if (result == XEFGD_RESULT_SUCCESS)
 		return InterpolateResult::Interpolated;
@@ -901,6 +1070,15 @@ FrameGenerator::InterpolateResult FrameGenerator::Interpolate(ID3D12GraphicsComm
 	Log::Error("XeFG Execute error: {}, frame {}/{}", result, frameIndex, frameCount);
 	context->pairValid = false;
 	return InterpolateResult::Failed;
+}
+
+void FrameGenerator::Retire(std::shared_ptr<FrameGenerator> generator)
+{
+	if (generator)
+	{
+		auto done = generator->progress->Reached(false);
+		DeferredDestroy::Add(std::move(generator), std::move(done));
+	}
 }
 
 NGXResult FrameGenerator::Evaluate(ID3D12GraphicsCommandList* cmdList, const NGXParameter& params,
@@ -946,6 +1124,8 @@ NGXResult FrameGenerator::Evaluate(ID3D12GraphicsCommandList* cmdList, const NGX
 		return NGX_FAIL_INVALID_PARAMETER;
 	}
 
+	Diagnostics::DeviceRemoved(device.Get());
+
 	if (first)
 		Timing::RealFrame();
 
@@ -954,6 +1134,19 @@ NGXResult FrameGenerator::Evaluate(ID3D12GraphicsCommandList* cmdList, const NGX
 	// It may hold the caller's own commands already, with any state set: what's recorded there sets all it uses, like
 	// it does in cmdList
 	ID3D12GraphicsCommandList* const captureTo = first && captureList ? captureList : cmdList;
+
+	// After everything recorded into cmdList, whichever way out: what this evaluation retires may go once the GPU got there
+	struct Progressed
+	{
+		FrameGenerator& generator;
+		ID3D12GraphicsCommandList* list;
+		~Progressed()
+		{
+			DeferredDestroy::currentDone = nullptr;
+			generator.progress->Record(generator.device.Get(), list);
+		}
+	} progressed{ *this, cmdList };
+	DeferredDestroy::currentDone = progress->Reached(true);
 
 	// Everything recorded from here on, whichever way out
 	struct Timed
@@ -1030,7 +1223,7 @@ NGXResult FrameGenerator::Evaluate(ID3D12GraphicsCommandList* cmdList, const NGX
 	// nothing after the set's first evaluation reads the game's resources
 	if (frameIndex == 1 && (first || !copiesOnly))
 	{
-		CaptureRealFrame(captureTo, params, captureTo != cmdList);
+		CaptureRealFrame(captureTo, params, frameCount, captureTo != cmdList);
 
 		// D3D12OnVk: the game's images the capture borrowed go back to vkd3d-proton's layouts at the end of the capture
 		// list, so that nothing after it touches them, before anything is recorded into cmdList
@@ -1048,7 +1241,7 @@ NGXResult FrameGenerator::Evaluate(ID3D12GraphicsCommandList* cmdList, const NGX
 			: "XeFG has no context";
 
 		Plugin::Report({ settings.width, settings.height, frameCount,
-			settings.uiMode != XEFGD_UI_MODE_AUTO, settings.model == XeFGXmxModel, settings.waveMatrix, context == nullptr,
+			settings.uiMode != XEFGD_UI_MODE_AUTO, settings.model, settings.waveMatrix, context == nullptr,
 			settings.format == DXGI_FORMAT_R16G16B16A16_FLOAT });
 
 		if (realAfterCapture)

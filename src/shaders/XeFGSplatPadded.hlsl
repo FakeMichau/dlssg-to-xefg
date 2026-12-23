@@ -13,9 +13,21 @@
 // it (an edge between two motions, or motion that spreads out) also to the eight cells around, at the lowest
 // priority: those only stay where nothing else lands, and take the place of the hole next to the pixel.
 //
-// Same bindings, constants and buffer layout as XeFG's shader, used with its root signature.
+// Same bindings, constants and buffer layout as XeFG's shader, used with its root signature. Its networks have different
+// ones, and each has a second one for inverted depth:
+// CONSTANTS, SPLAT: the registers, b0 and u0 by default
+// ROWS: the thread group's height, 8 by default. XeFG's dispatch goes by its own shader's
+// INVERTED 1: depth 1 is near
 
-cbuffer Constants : register(b0)
+#ifndef CONSTANTS
+#define CONSTANTS b0
+#define SPLAT u0
+#endif
+#ifndef ROWS
+#define ROWS 8
+#endif
+
+cbuffer Constants : register(CONSTANTS)
 {
 	uint2 inSize;
 	uint2 outSize;
@@ -26,7 +38,7 @@ cbuffer Constants : register(b0)
 
 Texture2D<float2> vectors : register(t0);
 Texture2D<float> depths : register(t1);
-RWByteAddressBuffer splat : register(u0); // outSize uints of x, then outSize uints of y
+RWByteAddressBuffer splat : register(SPLAT); // outSize uints of x, then outSize uints of y
 
 // Half of v in the low 16 bits, rounded like XeFG does
 uint Half(float v)
@@ -59,7 +71,7 @@ void Put(int2 cell, uint x, uint y)
 	splat.InterlockedMax(((cell.y + outSize.y) * outSize.x + cell.x) << 2, y);
 }
 
-[numthreads(8, 8, 1)]
+[numthreads(8, ROWS, 1)]
 void main(uint3 thread : SV_DispatchThreadID)
 {
 	const int2 id = thread.xy;
@@ -73,7 +85,10 @@ void main(uint3 thread : SV_DispatchThreadID)
 		return;
 
 	vector *= scale;
-	const float depth = depths.Load(int3(id + depthBase, 0));
+	float depth = depths.Load(int3(id + depthBase, 0));
+#if INVERTED
+	depth = 1.0 - depth;
+#endif
 	const int2 landing = Landing(id, vector);
 
 	// Bit 31 marks a written cell, the 15 bits below it are the priority, nearer is higher

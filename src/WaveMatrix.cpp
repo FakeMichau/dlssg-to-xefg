@@ -1,7 +1,9 @@
 #include "WaveMatrix.h"
 #include "Log.h"
 #include "NetworkPort.h"
+#include "RealVendor.h"
 #include "Util.h"
+#include "VtableHooks.h"
 #include "Vkd3d.h"
 #include "XeFG.h"
 #include "shaders/XeFGConvLinAlg.h"
@@ -26,6 +28,7 @@
 #include <string>
 
 using Microsoft::WRL::ComPtr;
+using RealVendor::KernelPciIds;
 
 namespace
 {
@@ -732,37 +735,6 @@ namespace
 		return shape;
 	}
 
-	// gdi32's D3DKMT functions and their structures for an adapter's PCI ids (d3dkmthk.h)
-	struct KmtOpenAdapterFromLuid { LUID luid; UINT adapter; };
-	struct KmtQueryAdapterInfo { UINT adapter; UINT type; void* data; UINT size; };
-	struct KmtQueryDeviceIds { UINT physicalAdapterIndex, vendorId, deviceId, subVendorId, subSystemId, revisionId, busType; };
-	struct KmtCloseAdapter { UINT adapter; };
-	constexpr UINT KmtPhysicalAdapterDeviceIds = 31; // KMTQAITYPE_PHYSICALADAPTERDEVICEIDS
-
-	// The PCI vendor << 16 | device of the adapter as its kernel-mode driver reports them, 0 where it doesn't: below
-	// DXGI, whose adapter descriptions spoofers change
-	uint32_t KernelPciIds(LUID luid)
-	{
-		HMODULE gdi = LoadLibraryW(L"gdi32.dll");
-		auto open = gdi ? reinterpret_cast<LONG(APIENTRY*)(KmtOpenAdapterFromLuid*)>(
-			GetProcAddress(gdi, "D3DKMTOpenAdapterFromLuid")) : nullptr;
-		auto query = gdi ? reinterpret_cast<LONG(APIENTRY*)(const KmtQueryAdapterInfo*)>(
-			GetProcAddress(gdi, "D3DKMTQueryAdapterInfo")) : nullptr;
-		auto close = gdi ? reinterpret_cast<LONG(APIENTRY*)(const KmtCloseAdapter*)>(
-			GetProcAddress(gdi, "D3DKMTCloseAdapter")) : nullptr;
-		KmtOpenAdapterFromLuid adapter{ luid };
-
-		if (!open || !query || !close || open(&adapter) < 0)
-			return 0;
-
-		KmtQueryDeviceIds ids{};
-		const KmtQueryAdapterInfo info{ adapter.adapter, KmtPhysicalAdapterDeviceIds, &ids, sizeof(ids) };
-		const bool found = query(&info) >= 0;
-		const KmtCloseAdapter closed{ adapter.adapter };
-		close(&closed);
-		return found ? ids.vendorId << 16 | (ids.deviceId & 0xFFFF) : 0;
-	}
-
 	// AMD's RDNA2 (GFX10.3) GPUs by PCI device id (pci.ids, libdrm's amdgpu.ids): Navi 21, 22 and 23 (the 0x73F0
 	// among them is Navi 33, RDNA3), Navi 24, and the APUs Van Gogh and Sephiroth (Steam Deck), Rembrandt, Raphael,
 	// Granite Ridge and Mendocino
@@ -800,7 +772,7 @@ namespace
 		}
 		else
 		{
-			const uint32_t ids = KernelPciIds(device->GetAdapterLuid());
+			const uint32_t ids = RealVendor::PciIds(device);
 			found = D3D12OnVk::DotSettings(true, ids >> 16 == 0x1002 && Rdna2(ids & 0xFFFF), 32, options1.WaveLaneCountMin,
 				options1.WaveLaneCountMax);
 			gpu = ids ? std::format("PCI {:04X}:{:04X}", ids >> 16, ids & 0xFFFF) : "no PCI ids";
@@ -818,31 +790,42 @@ namespace
 
 	template <class T> void Patch(void** vtable, size_t slot, void* hook, T& original)
 	{
-		DWORD protection;
-		VirtualProtect(&vtable[slot], sizeof(void*), PAGE_READWRITE, &protection);
 		original = reinterpret_cast<T>(vtable[slot]);
-		vtable[slot] = hook;
-		VirtualProtect(&vtable[slot], sizeof(void*), protection, &protection);
+		VtableHooks::Patch(vtable, slot, hook);
 	}
 } // namespace
+
+// Without wave matrices too: the network port learns XeFG's pipelines here and the flow upsample is replaced
+bool WaveMatrix::HookPipelines(ID3D12Device* device)
+{
+	static const bool hooked = [device]
+		{
+			xefgModule = GetModuleHandleW(XeFG::Library().path.c_str());
+
+			if (!xefgModule)
+				return false;
+
+			// ponytail: patches the shared vtable of the game's device class for good, everyone else passes through
+			auto vtable = *reinterpret_cast<void***>(device);
+			PinThisModule();
+			std::scoped_lock guard(VtableHooks::lock);
+			VtableHooks::See(vtable);
+			Patch(vtable, SlotCreateRootSignature, reinterpret_cast<void*>(&CreateRootSignature),
+				originalCreateRootSignature);
+			Patch(vtable, SlotCreateComputePipelineState, reinterpret_cast<void*>(&CreateComputePipelineState),
+				originalCreateComputePipelineState);
+			return true;
+		}();
+
+	return hooked;
+}
 
 WaveMatrix::Support WaveMatrix::Prepare(ID3D12Device* device)
 {
 	static const Support support = [device]
 		{
-			xefgModule = GetModuleHandleW(XeFG::Library().path.c_str());
-
-			if (!xefgModule)
+			if (!HookPipelines(device))
 				return Support{};
-
-			// Without wave matrices too: the network port learns XeFG's pipelines here and the flow upsample is replaced
-			// ponytail: patches the shared vtable of the game's device class for good, everyone else passes through
-			auto vtable = *reinterpret_cast<void***>(device);
-			PinThisModule();
-			Patch(vtable, SlotCreateRootSignature, reinterpret_cast<void*>(&CreateRootSignature),
-				originalCreateRootSignature);
-			Patch(vtable, SlotCreateComputePipelineState, reinterpret_cast<void*>(&CreateComputePipelineState),
-				originalCreateComputePipelineState);
 
 			const auto dots = CheckDotProducts(device);
 			dotWaveSize = dots.subgroupSize;
@@ -906,6 +889,8 @@ bool WaveMatrix::HasAmdExtension(ID3D12Device* device)
 {
 	return AmdFactory(device) != nullptr;
 }
+
+bool WaveMatrix::InScope() { return scopes != 0; }
 
 WaveMatrix::Scope::Scope(Path path, uint32_t width, uint32_t height)
 {

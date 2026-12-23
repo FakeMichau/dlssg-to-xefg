@@ -7,8 +7,7 @@ on AMD, Intel and older Nvidia cards. Inspired by Nukem9's [dlssg-to-fsr3](https
 
 - Up to 6x frame generation. XeFG normally stops at 4x, and at 2x on non-Intel cards.
 - Works in DirectX 12 and Vulkan games.
-- Optional optimizations for all GPUs, namely shared flow nets (XMX network already does that) and half-res MVs/depth
-  (read about them below).
+- Optional optimizations for all GPUs, namely shared flow nets and half-res MVs/depth (read about them below).
 - RDNA3 and RDNA4 get the biggest boost thanks to reimplementing some shaders on INT8 matrices (WMMA or LinAlg on DX12,
   cooperative matrices on Vulkan) and optimizing the kernels to take advantage of that. LinAlg can be considered WIP.
 - RDNA2 runs those kernels on INT8 dot products instead, on DX12 and on Vulkan with RADV.
@@ -48,10 +47,21 @@ After that you'll find a **dlssg-to-xefg** tab under Plugins in the OptiScaler m
 
 The tab shows whether XeFG is running and how much GPU time it takes. Settings are saved in `OptiScaler.ini`.
 
+- **Model** (Auto): which of XeFG's networks runs. It's there on Intel GPUs, and on any other GPU with the file for `16`. It
+  replaces the XMX network checkbox. Changing it recreates XeFG.
+  - `18`: the default network, for every GPU and with all the speedups below.
+  - `17`: the same network on XMX, or on Intel's own kernels on Intel GPUs without it. Intel and DX12 only.
+  - `15`: made for several fake frames per real one. Intel and DX12 only.
+  - `16`: the same as `15` for any GPU, on DX12 and Vulkan. It has none of the speedups below, so expect it to be slower. You have
+    to provide `igxess_fg.dll` from Intel's driver 101.8531 or 101.8626 yourself, no other version has it: take it from the
+    `Graphics` folder of the extracted driver installer and put it next to this dll. Without it `18` runs.
+  - Auto takes `17` on Intel GPUs that can run it and `18` on all others. Only Intel GPUs without XMX that can't run `17` take
+    `16` at 3x and up, if the file is there.
 - **Wave matrices**: the INT8 matrix speedup, WMMA or LinAlg on DX12, cooperative matrices on Vulkan, INT8 dot
   products on both. Leave it on Auto.
 - **Share flow nets between fake frames** (on): faster at 3x and 4x, but objects that left the screen between the two
-  real frames may show artifacts. Always on at 5x, 6x and in constant fps mode.
+  real frames may show artifacts. Always on at 5x, 6x and in constant fps mode. Models 17 and 18; on 17 off only makes it
+  slower, the image stays the same.
 - **Half-res MVs and depth** (off): for games running without an upscaler, or for native AA. Around 10% faster, but edges of moving
   things are a little less accurate.
 - **Sharper motion** (off): keeps the detail of moving textures that XeFG blurs, most visible on roads in racing games.

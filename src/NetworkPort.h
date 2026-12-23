@@ -53,7 +53,18 @@ namespace NetworkPort
 	// textures
 	void Begin(ID3D12GraphicsCommandList* list, WaveMatrix::Path path, float time, Pair pair = {}, bool paddedSplat = false,
 		bool sharp = false);
+	// Begin for XeFG's model 17, whose flow nets are Intel's CM kernels: they run at 0.5 for every frame, the flows are
+	// scaled to time (the generated frame's, always given) and with a key shared like above. Returns the time XeFG has to
+	// be given for it, 0 where it has to run as it is. DLSSG_TO_XEFG_FLOW_TIME=0 turns this off too
+	float BeginCm(ID3D12GraphicsCommandList* list, float time, Pair pair, bool paddedSplat);
 	void End();
+
+	// BarrierHook got a call. True: it's recorded later
+	bool TakeBarriers(ID3D12GraphicsCommandList* list, UINT count, const D3D12_RESOURCE_BARRIER* barriers);
+
+	// DLSSG_TO_XEFG_CM_FLOWS=18, for development: model 18's evaluations go through BeginCm too, which has to give the
+	// images its own scaling gives
+	bool CmFlowsOnHlsl();
 
 	// Drops everything the port holds of device (kernels, buffers, XeFG's pipelines) and waits for the worker to be
 	// done with it: for a device whose owner is about to destroy what it stands on (D3D12OnVk)

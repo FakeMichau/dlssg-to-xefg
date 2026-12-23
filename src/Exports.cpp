@@ -344,7 +344,7 @@ NGX_EXPORT NGXResult NVSDK_NGX_D3D12_ReleaseFeature(NGXHandle* handle)
 		return NGX_FAIL_INVALID_PARAMETER;
 
 	auto feature = static_cast<FeatureHandle*>(handle);
-	DeferredDestroy::Add(std::move(feature->generator));
+	FrameGenerator::Retire(std::move(feature->generator));
 	delete feature;
 
 	return NGX_SUCCESS;
@@ -461,7 +461,7 @@ NGX_EXPORT NGXResult NVSDK_NGX_D3D12_EvaluateFeature(ID3D12GraphicsCommandList* 
 	if (const bool wanted = feature->interop && OnVkd3dVulkan(*feature); wanted != feature->onVulkan && first)
 	{
 		Log::Info("vkd3d-proton: XeFG moves to its {}", wanted ? "Vulkan device" : "D3D12");
-		DeferredDestroy::Add(std::move(feature->generator));
+		FrameGenerator::Retire(std::move(feature->generator));
 		feature->generator = std::make_shared<FrameGenerator>(wanted ? vulkanDevice.Get() : feature->device.Get());
 		feature->onVulkan = wanted;
 	}
@@ -517,7 +517,7 @@ NGX_EXPORT NGXResult NVSDK_NGX_D3D12_EvaluateFeature(ID3D12GraphicsCommandList* 
 		Log::Warn("vkd3d-proton: no Vulkan command buffer for the command list ({:X}), XeFG runs on its D3D12",
 			(uint32_t)hr);
 		Plugin::vkd3dVulkanAvailable = false;
-		DeferredDestroy::Add(std::move(feature->generator));
+		FrameGenerator::Retire(std::move(feature->generator));
 		feature->generator = std::make_shared<FrameGenerator>(feature->device.Get());
 		feature->interop.Reset();
 		feature->onVulkan = false;

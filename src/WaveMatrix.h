@@ -76,8 +76,11 @@ namespace WaveMatrix
 		D3D12OnVk::DotSupport dots;
 	};
 
+	// Hooks device's root signature and compute pipeline creation, once per process: for Scope
+	bool HookPipelines(ID3D12Device* device);
+
 	// What device can, checked once per process. The first time it can do either, enables AMD's shader intrinsics on
-	// it where those work and hooks its root signature and compute pipeline creation
+	// it where those work. HookPipelines too
 	Support Prepare(ID3D12Device* device);
 
 	// The register layout the AMD intrinsics were found to have (None: not usable), after Prepare
@@ -107,4 +110,7 @@ namespace WaveMatrix
 		Scope(const Scope&) = delete;
 		Scope& operator=(const Scope&) = delete;
 	};
+
+	// A Scope is alive on any thread
+	bool InScope();
 } // namespace WaveMatrix

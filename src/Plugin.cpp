@@ -4,10 +4,15 @@
 #include "Timing.h"
 #include "Util.h"
 #include "XeFG.h"
+#include "XeFGModel16.h"
+#include "XeFGModels.h"
 #include "optiscaler_plugin.h"
 
+#include <cstdlib>
 #include <format>
+#include <iterator>
 #include <mutex>
+#include <span>
 #include <string>
 
 namespace
@@ -22,8 +27,29 @@ namespace
 	// No real frame for this long and frame generation is off
 	constexpr ULONGLONG IdleAfterMs = 1000;
 
-	// DLSSG_TO_XEFG_SHARE_FLOWS, DLSSG_TO_XEFG_HALF_INPUTS and DLSSG_TO_XEFG_SHARP, 0 or 1, set the tab's switches
-	// before OptiScaler's settings are read, for runs without the menu
+	void SetModel(int32_t model)
+	{
+		if (model == 0 || XeFGModels::Get(model).id == model)
+			Plugin::options.model = model;
+	}
+
+	// "17, XMX"
+	std::string ModelName(int32_t id)
+	{
+		const auto& model = XeFGModels::Get(id);
+		return std::format("{}, {}", model.id, Plugin::hasXmx ? model.name : model.nameNoXmx);
+	}
+
+	void SetXmxUploads(int32_t mode)
+	{
+		if (mode >= 0 && mode <= 3)
+			Plugin::options.xmxUploads = mode;
+	}
+
+	// DLSSG_TO_XEFG_SHARE_FLOWS, DLSSG_TO_XEFG_HALF_INPUTS, DLSSG_TO_XEFG_SHARP and DLSSG_TO_XEFG_CM_FLOWS, 0 or 1, set
+	// the tab's switches (and the ini's CmFlows) before OptiScaler's settings are read, for runs without the menu.
+	// DLSSG_TO_XEFG_MODEL, 0 (Auto) or 15 to 18, is the tab's Model.
+	// DLSSG_TO_XEFG_XMX_UPLOADS, 0 to 3, and DLSSG_TO_XEFG_XMX_TIME_TEST, 0 or 1, are the ini's XmxUploads and XmxTimeTest
 	const bool environmentRead = []
 		{
 			char setting[8]{};
@@ -33,6 +59,14 @@ namespace
 				Plugin::options.halfInputs = setting[0] != '0';
 			if (GetEnvironmentVariableA("DLSSG_TO_XEFG_SHARP", setting, sizeof(setting)))
 				Plugin::options.sharpBlend = setting[0] != '0';
+			if (GetEnvironmentVariableA("DLSSG_TO_XEFG_CM_FLOWS", setting, sizeof(setting)))
+				Plugin::options.cmFlows = setting[0] != '0';
+			if (GetEnvironmentVariableA("DLSSG_TO_XEFG_MODEL", setting, sizeof(setting)))
+				SetModel(atoi(setting));
+			if (GetEnvironmentVariableA("DLSSG_TO_XEFG_XMX_UPLOADS", setting, sizeof(setting)))
+				SetXmxUploads(setting[0] - '0');
+			if (GetEnvironmentVariableA("DLSSG_TO_XEFG_XMX_TIME_TEST", setting, sizeof(setting)))
+				Plugin::options.xmxTimeTest = setting[0] != '0';
 			return true;
 		}();
 
@@ -92,10 +126,13 @@ namespace
 		if (active && !current.failed)
 		{
 			// The default network, as far as the port's kernels don't run it instead of XeFG's shaders
-			const uint32_t ported = current.xmxNetwork ? 0 : NetworkPort::PortedParts();
-			line += current.xmxNetwork ? " \xC2\xB7 XMX network" : ported == NetworkPort::Parts ? " \xC2\xB7 network port"
-				: ported ? std::format(" \xC2\xB7 network port ({} of {} parts)", ported, NetworkPort::Parts)
-				: " \xC2\xB7 default network";
+			const auto& model = XeFGModels::Get(current.model);
+			const uint32_t ported = model.ownKernels ? NetworkPort::PortedParts() : 0;
+			line += std::format(" \xC2\xB7 model {}", ModelName(model.id));
+			if (ported == NetworkPort::Parts)
+				line += " \xC2\xB7 network port";
+			else if (ported)
+				line += std::format(" \xC2\xB7 network port ({} of {} parts)", ported, NetworkPort::Parts);
 			if (current.waveMatrix == WaveMatrix::Path::AmdIntrinsics)
 				line += " \xC2\xB7 WMMA (AMD)";
 			else if (current.waveMatrix == WaveMatrix::Path::LinAlg)
@@ -129,20 +166,70 @@ namespace
 	{
 		api->Section("Settings");
 
-		const bool noXmx = Plugin::xmx == Plugin::Xmx::Unsupported;
-		bool xmxNetwork = Plugin::options.xmxNetwork && !noXmx;
-
-		api->Disabled(noXmx);
-
-		if (api->Checkbox("XMX network", &xmxNetwork))
+		// The network that ran last, the settings that aren't for it are grayed
+		int32_t running;
 		{
-			Plugin::options.xmxNetwork = xmxNetwork;
-			api->SetBool(self, "XmxNetwork", xmxNetwork);
+			std::scoped_lock lock(mutex);
+			running = status.model;
 		}
+		const auto& model = XeFGModels::Get(running);
+		const std::string notForModel = std::format("Not for model {}", ModelName(model.id));
 
-		api->ItemTooltip(noXmx ? "Only for Intel GPUs with XMX, on DX12"
-							   : "XeFG's network for Intel GPUs with XMX.\nOff uses the one every other GPU gets.");
-		api->Disabled(false);
+		// OptiScaler's Disabled is one switch, not a stack: every block that sets it ends it before the next one
+		if (Plugin::intel || Plugin::model16)
+		{
+			// Other GPUs than Intel's never run the CM ones and only see this with the file for 16
+			static constexpr int32_t Intels[] = { 0, XeFGModels::Cm, XeFGModels::CmMultiFrame, XeFGModels::Hlsl,
+				XeFGModels::HlslMultiFrame };
+			static constexpr int32_t Others[] = { 0, XeFGModels::Hlsl, XeFGModels::HlslMultiFrame };
+			const std::span<const int32_t> models = Plugin::intel ? std::span<const int32_t>(Intels) : Others;
+			std::string names[std::size(Intels)];
+			const char* items[std::size(Intels)];
+			bool disabled[std::size(Intels)]{};
+			int32_t item = 0;
+
+			for (size_t i = 0; i < models.size(); i++)
+			{
+				const int32_t id = models[i];
+				names[i] = id ? ModelName(id) : "Auto";
+				items[i] = names[i].c_str();
+				disabled[i] = id && (Plugin::ModelFailed(id) || (XeFGModels::Get(id).cm && !Plugin::cmModels) ||
+					(id == XeFGModels::HlslMultiFrame && !Plugin::model16));
+				if (id == Plugin::options.model)
+					item = int32_t(i);
+			}
+
+			if (api->Combo("Model", &item, items, int32_t(models.size()), disabled))
+			{
+				Plugin::options.model = models[item];
+				api->SetInt(self, "Model", models[item]);
+				// The older checkbox, off means 18 where Model is Auto
+				if (!api->GetBool(self, "XmxNetwork", true))
+					api->SetBool(self, "XmxNetwork", true);
+			}
+
+			const bool xmx = Plugin::hasXmx;
+			std::string tooltip = !Plugin::intel
+				? "Which of XeFG's networks runs.\n"
+				  "18: the default one, with all the speedups below.\n"
+				: std::format("Which of XeFG's networks runs, 17 and 15 on {} (DX12 only).\n"
+				  "17: the network every GPU can run as 18.\n"
+				  "15: made for several fake frames per real one.\n",
+				  xmx ? "the GPU's XMX units" : "Intel's own kernels");
+			tooltip += Plugin::intel ? "16: the same as 15 for any GPU, without the speedups below.\n"
+				: "16: made for several fake frames per real one, without the speedups below.\n";
+			if (!Plugin::model16)
+				tooltip += XeFGModel16::Available()
+					? "It needs a file of Intel's that isn't here: igxess_fg.dll from Intel's driver 101.8531 or 101.8626, no\n"
+					  "other version has it. It's in the Graphics folder of the extracted driver installer. Put it next to\n"
+					  "this dll and restart the game, the log says what's wrong with one that is there.\n"
+					: "It can't run with this libxess_fg.dll, or couldn't start.\n";
+			tooltip += !Plugin::intel ? "Auto: 18.\n" : xmx ? "Auto: 17, or 18 where 17 can't run.\n"
+				: "Auto: 17 where it runs, else 18 at 2x and 16 at 3x and up, a few seconds after the multiplier changed.\n";
+			tooltip += "Changing it recreates XeFG's context at once. The grayed ones can't run here or couldn't start, see\n"
+				"the log.";
+			api->ItemTooltip(tooltip.c_str());
+		}
 
 		const bool noAmd = Plugin::amdIntrinsics == Plugin::Xmx::Unsupported;
 		const bool noLinAlg = Plugin::linAlg == Plugin::Xmx::Unsupported;
@@ -151,7 +238,6 @@ namespace
 		const bool none = noAmd && noLinAlg && noCooperative && noDot;
 		bool networkPort = Plugin::options.networkPort;
 
-		api->SameLine();
 		api->Disabled(none);
 
 		if (api->Checkbox("Network port", &networkPort))
@@ -160,7 +246,7 @@ namespace
 			api->SetBool(self, "NetworkPort", networkPort);
 		}
 
-		api->ItemTooltip(none
+		api->ItemTooltip(!model.ownKernels ? notForModel.c_str() : none
 			? "Needs int8 wave matrices or dot products, see Wave matrices"
 			: "Runs whole parts of the default network with dlssg-to-xefg's own kernels on the wave matrices\n"
 			  "picked below (the flow nets and the fusion U-Net), same output. Off: XeFG's shaders for them.");
@@ -187,7 +273,7 @@ namespace
 			api->SetInt(self, "WaveMatrices", static_cast<int32_t>(value));
 		}
 
-		api->ItemTooltip(none
+		api->ItemTooltip(!model.ownKernels ? notForModel.c_str() : none
 			? "Only for GPUs with int8 wave matrices, default network. DX12: AMD's driver extension (RDNA3, RDNA4)\n"
 			  "or Shader Model 6.10 LinAlg (needs the 1.621 Agility SDK, OptiScaler's FsrAgilitySDKUpgrade).\n"
 			  "Vulkan: VK_KHR_cooperative_matrix with VK_EXT_cooperative_matrix_maintenance1.\n"
@@ -221,6 +307,7 @@ namespace
 		}
 
 		bool shareFlows = Plugin::options.shareFlows;
+		api->Disabled(!model.scaledFlows);
 
 		if (api->Checkbox("Share flow nets between fake frames", &shareFlows))
 		{
@@ -228,8 +315,11 @@ namespace
 			api->SetBool(self, "ShareFlows", shareFlows);
 		}
 
-		api->ItemTooltip("Improves performance at 3x and 4x but may introduce artifacting with objects that left\n"
-						 "the screen between the two frames. Always active in 5x, 6x and constant fps mode.");
+		api->ItemTooltip(!model.scaledFlows ? notForModel.c_str()
+			: model.cm ? "Improves performance at 3x and 4x, same image. Always active in 5x, 6x and constant fps mode."
+			: "Improves performance at 3x and 4x but may introduce artifacting with objects that left\n"
+			  "the screen between the two frames. Always active in 5x, 6x and constant fps mode.");
+		api->Disabled(false);
 
 		// Where it can't apply nothing is halved whatever the setting says
 		const bool halfUsable = Plugin::halfInputsUsable;
@@ -242,11 +332,13 @@ namespace
 			api->SetBool(self, "HalfInputs", halfInputs);
 		}
 
-		api->ItemTooltip("Only takes effect without upscaling or with native AA.\n"
-						 "Edges of moving objects become less defined.");
+		api->ItemTooltip(!model.smallInputs ? notForModel.c_str()
+			: "Only takes effect without upscaling or with native AA.\n"
+			  "Edges of moving objects become less defined.");
 		api->Disabled(false);
 
 		bool sharpBlend = Plugin::options.sharpBlend;
+		api->Disabled(!model.sharpBlend);
 
 		if (api->Checkbox("Sharper motion", &sharpBlend))
 		{
@@ -254,8 +346,9 @@ namespace
 			api->SetBool(self, "SharpBlend", sharpBlend);
 		}
 
-		api->ItemTooltip("Keeps the detail of moving textures, such as a road at speed, that XeFG blurs.\n"
-						 "Not for the XMX network.");
+		api->ItemTooltip(!model.sharpBlend ? notForModel.c_str()
+			: "Keeps the detail of moving textures, such as a road at speed, that XeFG blurs.");
+		api->Disabled(false);
 
 		// Without a HUDless image the UI is interpolated whatever the setting says
 		const bool hudlessProvided = Plugin::hudlessProvided;
@@ -304,13 +397,19 @@ extern "C" __declspec(dllexport) bool OptiPluginInit(const OptiPluginApi* optiAp
 
 	Log::Info("OptiScaler plugin API version {}", api->version);
 
-	Plugin::options.xmxNetwork = api->GetBool(self, "XmxNetwork", Plugin::options.xmxNetwork);
 	Plugin::options.uiInterpolation = api->GetBool(self, "UiInterpolation", Plugin::options.uiInterpolation);
+	SetModel(api->GetInt(self, "Model", Plugin::options.model));
+	// XmxNetwork=false is the older checkbox: no CM model
+	if (Plugin::options.model == 0 && !api->GetBool(self, "XmxNetwork", true))
+		Plugin::options.model = XeFGModels::Hlsl;
+	Plugin::options.cmFlows = api->GetBool(self, "CmFlows", Plugin::options.cmFlows);
 	Plugin::options.networkPort = api->GetBool(self, "NetworkPort", Plugin::options.networkPort);
 	Plugin::options.shareFlows = api->GetBool(self, "ShareFlows", Plugin::options.shareFlows);
 	Plugin::options.halfInputs = api->GetBool(self, "HalfInputs", Plugin::options.halfInputs);
 	Plugin::options.sharpBlend = api->GetBool(self, "SharpBlend", Plugin::options.sharpBlend);
 	Plugin::options.vkd3dVulkan = api->GetBool(self, "Vkd3dVulkan", Plugin::options.vkd3dVulkan);
+	SetXmxUploads(api->GetInt(self, "XmxUploads", Plugin::options.xmxUploads));
+	Plugin::options.xmxTimeTest = api->GetBool(self, "XmxTimeTest", Plugin::options.xmxTimeTest);
 	// Wmma=false is the older AMD WMMA checkbox, off
 	const auto waveMatrices = api->GetInt(self, "WaveMatrices", api->GetBool(self, "Wmma", true)
 		? (int32_t)Plugin::WaveMatrices::Auto : (int32_t)Plugin::WaveMatrices::Off);

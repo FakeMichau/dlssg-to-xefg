@@ -45,6 +45,8 @@ namespace D3D12OnVk
 
 	// The PCI vendor of the device's GPU, as Vulkan reports it
 	uint32_t VendorId(ID3D12Device* device);
+	// The same vendor << 16 | the PCI device
+	uint32_t PciIds(ID3D12Device* device);
 
 	// The device takes compute shaders as SPIR-V too, for the dll's own kernels: binding N of set 0 is root parameter N
 	// of the pipeline's root signature, push constants its root constants, subgroups are of the kernel's

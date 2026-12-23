@@ -1,8 +1,10 @@
 #include "NetworkPort.h"
+#include "BarrierHook.h"
 #include "D3D12OnVk.h"
 #include "D3D12Vtables.h"
 #include "Log.h"
 #include "Util.h"
+#include "VtableHooks.h"
 #include "shaders/PortCoarse.h"
 #include "shaders/PortCoop.h"
 #include "shaders/PortCoopRdna3.h"
@@ -35,8 +37,11 @@
 #endif
 #include "shaders/PortUNetUp.h"
 #include "shaders/SharpBlend.h"
+#include "shaders/XeFGFlowScale.h"
 #include "shaders/XeFGFlowUp.h"
 #include "shaders/XeFGSplatPadded.h"
+#include "shaders/XeFGSplatPaddedCm.h"
+#include "shaders/XeFGSplatPaddedInverted.h"
 
 #include <Windows.h>
 #include <wrl/client.h>
@@ -51,6 +56,7 @@
 #include <deque>
 #include <format>
 #include <initializer_list>
+#include <list>
 #include <map>
 #include <mutex>
 #include <ranges>
@@ -145,6 +151,13 @@ namespace
 		{ 42068, 0xeb22e9f2b50412ad, Layer::StemLow, 0 },
 		{ 42068, 0x650b97d5a03a5927, Layer::StemLow, 0 },
 		{ 6108, 0x1213971ea7ad8726, Layer::Blend, 0 },
+		// Model 17's: the same but for the buffer its CM kernels take the features in
+		{ 38704, 0xe5cfb545ab35dd80, Layer::Stem, 0 },
+		{ 38884, 0x0d7fde1edd9732f1, Layer::Stem, 0 },
+		{ 41884, 0xc4b8a68d0f8a0cec, Layer::StemLow, 0 },
+		{ 41884, 0xe839142b5f2bafeb, Layer::StemLow, 0 },
+		{ 42068, 0xc13490f3679c79c9, Layer::StemLow, 0 },
+		{ 42068, 0x05c7b908bda8f49d, Layer::StemLow, 0 },
 	};
 
 	// Where XeFG's root signature puts a register: root parameter and descriptor offset in its table
@@ -227,16 +240,34 @@ namespace
 	constexpr size_t MaxSeen = 512;
 	std::atomic_bool off = false;
 
-	// XeFG's motion vector splat (4000 bytes) and the dll's padded one for the same root signature, which takes its
-	// place on a list while padSplat is set (shaders/XeFGSplatPadded.hlsl). splatLock is its own lock: the hook that
-	// reads the pairs also runs for pipelines the port sets while it holds lock
-	constexpr size_t SplatSize = 4000;
-	constexpr uint64_t SplatHash = 0xde5e3e4d72bb12dc;
+	// XeFG's motion vector splats and the dll's padded ones for the same root signatures, which take their place on a
+	// list while padSplat is set (shaders/XeFGSplatPadded.hlsl). splatLock is its own lock: the hook that reads the
+	// pairs also runs for pipelines the port sets while it holds lock
+	struct SplatShader
+	{
+		size_t size;
+		uint64_t hash;
+		std::span<const uint8_t> padded;
+		bool cmFlows; // of the network whose flows BeginCm scales
+	};
+
+	constexpr SplatShader SplatShaders[] = {
+		{ 4000, 0xde5e3e4d72bb12dc, XeFGSplatPadded, false }, // model 18
+		{ 4004, 0x93ba36c35641a467, XeFGSplatPaddedInverted, false }, // and with inverted depth
+		{ 4016, 0x038bee45bfe0ecb3, XeFGSplatPadded17, true },
+		{ 4020, 0xda46b1d8e75e9201, XeFGSplatPadded17Inverted, true },
+		{ 4008, 0x96c0a820a9ba5709, XeFGSplatPadded15, false },
+		{ 4012, 0x5665548ec1526485, XeFGSplatPadded15Inverted, false },
+	};
+
 	struct Splat
 	{
-		ComPtr<ID3D12PipelineState> xefg, padded;
+		ComPtr<ID3D12PipelineState> xefg, padded; // no padded one: it couldn't be created
+		// XeFGFlowScale.hlsl, only with a splat of the network BeginCm is for
+		ComPtr<ID3D12RootSignature> scaleRootSignature;
+		ComPtr<ID3D12PipelineState> scale;
 	};
-	auto& splats = *new std::vector<Splat>;
+	auto& splats = *new std::list<Splat>; // the entries stay where they are, a recording points to its own
 	std::mutex splatLock;
 	thread_local bool padSplat = false;
 
@@ -253,20 +284,11 @@ namespace
 	using SetConstantsFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, UINT, const void*, UINT);
 	using SetViewFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, D3D12_GPU_VIRTUAL_ADDRESS);
 	using DispatchFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, UINT, UINT);
-	using BarrierFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, const D3D12_RESOURCE_BARRIER*);
 
-	// The original methods of each command list class XeFG has recorded into, by vtable. Entries are filled before
-	// classCount covers them and never change after
+	// Of each command list class XeFG has recorded into
 	enum Method { SetPipelineState, SetRootSignature, SetTable, SetConstant, SetConstants, SetCbv, SetSrv, SetUav,
-		Dispatch, Barrier, Methods };
-	struct ListClass
-	{
-		void** vtable;
-		void* original[Methods];
-	};
-	constexpr size_t MaxListClasses = 8;
-	ListClass listClasses[MaxListClasses];
-	std::atomic_size_t classCount = 0;
+		Dispatch, Methods };
+	VtableHooks::Classes<Methods> listClasses;
 
 	// Calls a list's original method, whichever class it is of
 	template <class F, Method M> struct Original;
@@ -276,12 +298,7 @@ namespace
 		using F = R(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, Args...);
 		R operator()(ID3D12GraphicsCommandList* list, Args... args) const
 		{
-			auto vtable = *reinterpret_cast<void***>(list);
-			const size_t count = classCount;
-			size_t i = 0;
-			while (i + 1 < count && listClasses[i].vtable != vtable)
-				i++;
-			return reinterpret_cast<F>(listClasses[i].original[M])(list, args...);
+			return reinterpret_cast<F>(listClasses.Original(list, M))(list, args...);
 		}
 	};
 
@@ -294,7 +311,7 @@ namespace
 	constexpr Original<SetViewFn, SetSrv> setSrv;
 	constexpr Original<SetViewFn, SetUav> setUav;
 	constexpr Original<DispatchFn, Dispatch> dispatch;
-	constexpr Original<BarrierFn, Barrier> barrier;
+	constexpr auto barrier = BarrierHook::Record;
 
 	// What XeFG set on the list it records into, from Begin to End
 	struct Recording
@@ -321,9 +338,22 @@ namespace
 		bool sharp = false; // the blend is SharpBlend.hlsl's
 		bool blended = false; // XeFG's blend was one the sharp one can replace
 		Capture stem;       // XeFG's stem, recorded as it is: the sharp blend needs what it was bound to
+
+		// BeginCm's, see CmPairFlows
+		bool cm = false;
+		bool first = false;                         // the pair's first evaluation, with the features' pass
+		const Splat* splat = nullptr;               // the pipeline set is XeFG's splat
+		std::vector<ID3D12PipelineState*> before;   // of the dispatches before the splat
+		ID3D12Resource* written = nullptr;          // the buffer that last went from a UAV to being read
+		const Splat* passed = nullptr;              // XeFG has set up its splat
+		bool pending = false;                       // which waits for the stem, with the barriers since
+		Capture splatPass;
+		std::vector<D3D12_RESOURCE_BARRIER> held;
+		bool shareable = false;                     // the pair's other evaluations can go by this one
 	};
 
-	thread_local Recording* recording = nullptr;
+	thread_local Recording current;
+	thread_local Recording* recording = nullptr; // it, between Begin and End
 
 	Recording* On(ID3D12GraphicsCommandList* list)
 	{
@@ -1832,6 +1862,183 @@ namespace
 		}
 	}
 
+	// Model 17, where the flow nets and the flow upsample are CM kernels: XeFG makes their pipelines through Intel's
+	// driver extension, so their blobs aren't seen, and their time is in constant buffers. Only two of its passes are
+	// HLSL, the splat and the stem, and they're the only others that take the time, in root constants.
+	//
+	// So XeFG gets 0.5 as the whole frame's time (BeginCm), and the splat and the stem get the real one back here. The
+	// flows are scaled in place just before the stem reads them. The splat comes before the stem and doesn't tell the time
+	// it's for, so it waits for the stem: what the two and the flows get always belongs together.
+	//
+	// The flow nets are the passes before the splat: the features', only in a pair's first evaluation, then FlowPasses, of
+	// which the last is the flow upsample. The pair's other evaluations leave all but that one out: like model 18's it only
+	// needs the two buffers the others wrote, which nothing else writes. XeFG's barriers and uploads for the ones left out
+	// stay, each buffer just goes from written to read and back once more.
+	//
+	// Anything unexpected: the frame at hand is XeFG's own at the time it ran at, from the next one on it gets its own
+	// times again
+	constexpr size_t FlowPasses = 22;
+
+	struct CmPairFlows
+	{
+		const void* key = nullptr;
+		std::array<ID3D12PipelineState*, FlowPasses> pipelines{}; // only compared, the extension's context owns them
+	};
+	CmPairFlows cmPairFlows; // guarded by lock
+	std::atomic<bool> cmOff = false;
+	std::atomic<bool> cmShareOff = false;
+
+	void CmFail(std::string_view what)
+	{
+		if (!cmOff.exchange(true))
+			Log::Error("Flow scaling: {}, XeFG's flow nets get each frame's own time from now on", what);
+	}
+
+	// A pass's root constants, null unless there are as many as expected
+	uint32_t* CmConstants(std::map<UINT, Arg>& args, size_t count)
+	{
+		for (auto& [index, arg] : args)
+			if (arg.type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS && arg.constants.size() == count)
+				return arg.constants.data();
+		return nullptr;
+	}
+
+	// The pass before the splat was the flow upsample, and what it wrote is what the stem reads
+	bool CmScalable(const Recording& r, const uint32_t* stem)
+	{
+		if (r.before.size() != FlowPasses + (r.first ? 1 : 0) || !r.written || !r.passed->scale)
+			return false;
+
+		const auto desc = r.written->GetDesc();
+		const uint32_t width = stem[36], height = stem[37], stride = stem[46];
+		return desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) &&
+			width && height && stride >= width && desc.Width >= uint64_t(stride) * height * 8;
+	}
+
+	void CmRecordSplat(Recording& r)
+	{
+		const auto& c = r.splatPass;
+		Apply(r.list, c.rootSignature, padSplat && r.passed->padded ? r.passed->padded.Get() : c.pso, c.args);
+		dispatch(r.list, c.groups[0], c.groups[1], c.groups[2]);
+		if (!r.held.empty())
+			barrier(r.list, UINT(r.held.size()), r.held.data());
+	}
+
+	// The flows of one time as those of another
+	void CmScale(Recording& r, const uint32_t* stem, float from, float to)
+	{
+		const uint32_t width = stem[36], height = stem[37], stride = stem[46];
+		D3D12_RESOURCE_BARRIER transition{ D3D12_RESOURCE_BARRIER_TYPE_TRANSITION };
+		transition.Transition = { r.written, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS };
+		barrier(r.list, 1, &transition);
+
+		const uint32_t constants[] = { width, height, stride, std::bit_cast<uint32_t>(to / from),
+			std::bit_cast<uint32_t>((1.0f - to) / (1.0f - from)) };
+		setRootSignature(r.list, r.passed->scaleRootSignature.Get());
+		setPipelineState(r.list, r.passed->scale.Get());
+		setConstants(r.list, 0, UINT(std::size(constants)), constants, 0);
+		setUav(r.list, 1, r.written->GetGPUVirtualAddress());
+		dispatch(r.list, (width + 7) / 8, (height + 7) / 8, 1);
+
+		std::swap(transition.Transition.StateBefore, transition.Transition.StateAfter);
+		barrier(r.list, 1, &transition);
+
+		static bool logged = false;
+		if (!std::exchange(logged, true))
+			Log::Info("Flow scaling: XeFG's flow nets run at 0.5, their {}x{} flows are scaled to the frame's time", width,
+				height);
+	}
+
+	// The splat that waited, and what the stem needs before it. stem: that's the pass XeFG has set up now
+	void CmResolve(Recording& r, bool stem)
+	{
+		constexpr float Middle = 0.5f, Near = 1e-4f;
+		const auto isMiddle = [](float time) { return std::abs(time - Middle) < Near; };
+		uint32_t* const splatWords = CmConstants(r.splatPass.args, 10);
+		uint32_t* const stemWords = stem ? CmConstants(r.args, 51) : nullptr;
+		r.pending = false;
+
+		if (const float ran = stemWords ? std::bit_cast<float>(stemWords[50]) : 0.0f; splatWords && ran > 0.0f && ran < 1.0f)
+		{
+			const bool asked = isMiddle(ran), scalable = CmScalable(r, stemWords);
+			// The passes left out ran at 0.5
+			const float flows = r.left || asked ? Middle : ran;
+			const float base = asked ? Middle : ran;
+			const float time = !scalable ? flows : asked ? r.time : ran;
+
+			if (!asked)
+				CmFail(std::format("XeFG ran at {:.4f} instead of 0.5", ran));
+			else if (!scalable)
+				CmFail(std::format("the flows can't be scaled ({} passes before the splat)", r.before.size()));
+			r.shareable = asked && scalable;
+
+			if (time != ran)
+			{
+				// Scales XeFG multiplied by the way from its frame to the next one
+				for (uint32_t* words : { splatWords + 4, stemWords + 20 })
+					for (uint32_t i = 0; i < 2; i++)
+						words[i] = std::bit_cast<uint32_t>(std::bit_cast<float>(words[i]) * ((1.0f - time) / (1.0f - base)));
+				stemWords[50] = std::bit_cast<uint32_t>(time);
+			}
+
+			CmRecordSplat(r);
+			if (std::abs(time - flows) >= Near / 2)
+				CmScale(r, stemWords, flows, time);
+		}
+		else
+		{
+			CmFail("XeFG's splat and stem aren't the ones it knows");
+			CmRecordSplat(r);
+		}
+
+		// Back to the pass XeFG has set up
+		Apply(r.list, r.rootSignature, r.pso, r.args);
+	}
+
+	void CmDispatch(Recording& r, UINT x, UINT y, UINT z)
+	{
+		if (r.pending)
+			CmResolve(r, r.shader && (r.shader->layer == Layer::Stem || r.shader->layer == Layer::StemLow));
+		else if (!r.passed && r.splat)
+		{
+			r.passed = r.splat;
+			r.splatPass = { nullptr, r.rootSignature, r.pso, r.args, { x, y, z } };
+			r.pending = true;
+			return;
+		}
+		else if (!r.passed)
+		{
+			const size_t pass = r.before.size();
+			r.before.push_back(r.pso);
+
+			if (r.reuse)
+			{
+				bool same;
+				{
+					std::scoped_lock guard(lock);
+					same = pass < FlowPasses && cmPairFlows.pipelines[pass] == r.pso;
+				}
+
+				if (same && pass < FlowPasses - 1)
+				{
+					r.left = true;
+					return;
+				}
+				// What was left out so far still has the pair's results in its buffers
+				if (!same)
+				{
+					r.reuse = false;
+					if (!cmShareOff.exchange(true))
+						Log::Error("Flow scaling: XeFG recorded another pass {} than in the pair's first evaluation, every "
+							"generated frame runs the flow nets from now on", pass);
+				}
+			}
+		}
+
+		dispatch(r.list, x, y, z);
+	}
+
 	// The hooks below run for every list of the class, the game's and other mods' too. Unless XeFG records into it
 	// they only tail call the original, so hooks behind them see their caller's return address and no frame of the
 	// dll's. The recording's work is in functions of its own, which keep the hooks free of anything needing a frame
@@ -1839,19 +2046,28 @@ namespace
 	__declspec(noinline) ID3D12PipelineState* SetPipelineStateSeen(ID3D12GraphicsCommandList* list,
 		ID3D12PipelineState* pso)
 	{
-		if (auto r = On(list))
+		auto r = On(list);
+		if (r)
 		{
 			r->pso = pso;
+			r->splat = nullptr;
 			std::scoped_lock guard(lock);
 			auto it = shaders.find(pso);
 			r->shader = it == shaders.end() ? nullptr : &it->second;
 		}
-		if (padSplat)
+		if (padSplat || (r && r->cm))
 		{
 			std::scoped_lock guard(splatLock);
 			for (const auto& splat : splats)
-				if (splat.xefg.Get() == pso)
+			{
+				if (splat.xefg.Get() != pso)
+					continue;
+				if (r)
+					r->splat = &splat;
+				if (padSplat && splat.padded)
 					pso = splat.padded.Get();
+				break;
+			}
 		}
 		return pso;
 	}
@@ -1944,6 +2160,8 @@ namespace
 
 	__declspec(noinline) void DispatchSeen(ID3D12GraphicsCommandList* list, Recording* r, UINT x, UINT y, UINT z)
 	{
+		if (r->cm)
+			return CmDispatch(*r, x, y, z);
 		if (Shared(*r, x, y, z))
 			return;
 		Retime(*r);
@@ -2031,51 +2249,65 @@ namespace
 	{
 		// ponytail: patches the shared vtable of each command list class XeFG records into for good, other lists pass
 		// through
-		static std::mutex hookLock;
-		std::scoped_lock guard(hookLock);
-		auto vtable = *reinterpret_cast<void***>(list);
-		const size_t count = classCount;
-		for (size_t i = 0; i < count; i++)
-			if (listClasses[i].vtable == vtable)
-				return;
-		if (count == MaxListClasses)
-		{
-			Log::Warn("Network port: XeFG records into more than {} command list classes, not ported", MaxListClasses);
-			off = true;
-			return;
-		}
-
-		static constexpr std::pair<std::string_view, void*> hooks[Methods]{
+		static constexpr VtableHooks::Classes<Methods>::Hooks hooks{
 			{ "SetPipelineState", &HookSetPipelineState }, { "SetComputeRootSignature", &HookSetRootSignature },
 			{ "SetComputeRootDescriptorTable", &HookSetTable }, { "SetComputeRoot32BitConstant", &HookSetConstant },
 			{ "SetComputeRoot32BitConstants", &HookSetConstants }, { "SetComputeRootConstantBufferView", &HookSetCbv },
 			{ "SetComputeRootShaderResourceView", &HookSetSrv }, { "SetComputeRootUnorderedAccessView", &HookSetUav },
-			{ "Dispatch", &HookDispatch }, { "ResourceBarrier", nullptr },
+			{ "Dispatch", &HookDispatch },
 		};
-		size_t slots[Methods];
-		ListClass& entry = listClasses[count];
-		entry.vtable = vtable;
-		for (size_t m = 0; m < Methods; m++)
+		const size_t count = listClasses.Size();
+		if (!listClasses.Hook(list, D3D12Vtables::GraphicsCommandListMethods, hooks))
 		{
-			slots[m] = 0;
-			while (D3D12Vtables::GraphicsCommandListMethods[slots[m]] != hooks[m].first)
-				slots[m]++;
-			entry.original[m] = vtable[slots[m]];
+			if (!off.exchange(true))
+				Log::Warn("Network port: XeFG records into a command list class that can't be hooked ({} are), not ported", count);
 		}
-		// The originals are in place before any hook of this class can run
-		classCount = count + 1;
-		PinThisModule();
-		for (size_t m = 0; m < Methods; m++)
+		else if (count > 0 && listClasses.Size() > count)
+			Log::Info("Network port: XeFG records into another command list class ({} so far)", listClasses.Size());
+	}
+
+	// 0 in an environment variable of the dll's turns something off for good
+	bool TurnedOff(const char* variable, const char* what)
+	{
+		char setting[8]{};
+		const bool zero = GetEnvironmentVariableA(variable, setting, sizeof(setting)) && setting[0] == '0';
+		if (zero)
+			Log::Info("{} ({}=0)", what, variable);
+		return zero;
+	}
+
+	bool OwnFlowTime()
+	{
+		static const bool own = TurnedOff("DLSSG_TO_XEFG_FLOW_TIME", "Interpolation time: XeFG's flow nets get the frame's time");
+		return own;
+	}
+
+	// Until End, XeFG's splat on list is the dll's
+	void PadSplat(ID3D12GraphicsCommandList* list)
+	{
+		static const bool own = TurnedOff("DLSSG_TO_XEFG_PADDED_SPLAT", "Half-res motion vectors: XeFG's own splat");
+		if (own || !list)
+			return;
+
+		Hook(list);
+		padSplat = true;
+	}
+
+	// Pairs XeFG released its pipeline of (only this list holds it): XeFG's previous contexts'
+	void DropSplats()
+	{
+		std::scoped_lock guard(splatLock);
+		std::erase_if(splats, [](const Splat& s) { s.xefg->AddRef(); return s.xefg->Release() == 1; });
+	}
+
+	// The same of the shaders, with lock held
+	void DropShaders()
+	{
+		for (auto it = shaders.begin(); it != shaders.end();)
 		{
-			if (!hooks[m].second)
-				continue;
-			DWORD protection;
-			VirtualProtect(&vtable[slots[m]], sizeof(void*), PAGE_READWRITE, &protection);
-			vtable[slots[m]] = hooks[m].second;
-			VirtualProtect(&vtable[slots[m]], sizeof(void*), protection, &protection);
+			it->second.pso->AddRef();
+			it = it->second.pso->Release() == 1 ? shaders.erase(it) : std::next(it);
 		}
-		if (count > 0)
-			Log::Info("Network port: XeFG records into another command list class ({} so far)", count + 1);
 	}
 } // namespace
 
@@ -2086,29 +2318,41 @@ void NetworkPort::OnPipeline(ID3D12PipelineState* pso, const void* blob, size_t 
 
 	const uint64_t hash = Fnv(blob, size);
 
-	if (size == SplatSize && hash == SplatHash)
+	for (const auto& known : SplatShaders)
 	{
-		// XeFG's shaders carry their root signature
+		if (known.size != size || known.hash != hash)
+			continue;
+
 		ComPtr<ID3D12Device> device;
-		ComPtr<ID3D12RootSignature> rootSignature;
+		if (FAILED(pso->GetDevice(IID_PPV_ARGS(&device))))
+			return;
+
+		const auto create = [&device](const void* signature, size_t signatureSize, std::span<const uint8_t> shader,
+			ComPtr<ID3D12RootSignature>& rootSignature, ComPtr<ID3D12PipelineState>& pipeline)
+			{
+				D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+				desc.CS = { shader.data(), shader.size() };
+				creatingKernel = true;
+				const bool created = SUCCEEDED(device->CreateRootSignature(0, signature, signatureSize,
+					IID_PPV_ARGS(&rootSignature))) && (desc.pRootSignature = rootSignature.Get(), true) &&
+					SUCCEEDED(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pipeline)));
+				creatingKernel = false;
+				return created;
+			};
+
 		Splat splat{ pso };
-		D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
-		desc.CS = { XeFGSplatPadded, sizeof(XeFGSplatPadded) };
-		creatingKernel = true;
-		const bool created = SUCCEEDED(pso->GetDevice(IID_PPV_ARGS(&device))) &&
-			SUCCEEDED(device->CreateRootSignature(0, blob, size, IID_PPV_ARGS(&rootSignature))) &&
-			(desc.pRootSignature = rootSignature.Get(), true) &&
-			SUCCEEDED(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&splat.padded)));
-		creatingKernel = false;
+		// XeFG's shaders carry their root signature
+		ComPtr<ID3D12RootSignature> rootSignature;
 
-		if (!created)
+		if (!create(blob, size, known.padded, rootSignature, splat.padded))
 			Log::Warn("Padded motion vector splat: the pipeline couldn't be created, XeFG's own is used");
-		else
-		{
-			std::scoped_lock guard(splatLock);
-			splats.push_back(std::move(splat));
-		}
 
+		if ((known.cmFlows || CmFlowsOnHlsl()) &&
+			!create(XeFGFlowScale, sizeof(XeFGFlowScale), XeFGFlowScale, splat.scaleRootSignature, splat.scale))
+			Log::Warn("Flow scaling: the pipeline couldn't be created, XeFG's flow nets get each frame's time");
+
+		std::scoped_lock guard(splatLock);
+		splats.push_back(std::move(splat));
 		return;
 	}
 
@@ -2248,57 +2492,27 @@ void NetworkPort::ReplacementFailed()
 
 void NetworkPort::Begin(ID3D12GraphicsCommandList* list, Path path, float time, Pair pair, bool paddedSplat, bool sharp)
 {
-	static const bool ownSplat = []
-		{
-			char setting[8]{};
-			const bool zero = GetEnvironmentVariableA("DLSSG_TO_XEFG_PADDED_SPLAT", setting, sizeof(setting)) && setting[0] == '0';
-			if (zero)
-				Log::Info("Half-res motion vectors: XeFG's own splat (DLSSG_TO_XEFG_PADDED_SPLAT=0)");
-			return zero;
-		}();
-
 	for (uint32_t part = 0; part < Parts; part++)
 		if (!Ports(path, part))
 			partPorted[part] = false;
 
-	if (paddedSplat && !ownSplat && list)
-	{
-		Hook(list);
-		padSplat = true;
-
-		// Pairs XeFG released its pipeline of (only this list holds it): XeFG's previous contexts'
-		std::scoped_lock guard(splatLock);
-		std::erase_if(splats, [](const Splat& s) { s.xefg->AddRef(); return s.xefg->Release() == 1; });
-	}
+	if (paddedSplat)
+		PadSplat(list);
+	DropSplats();
 
 	{
 		// Whatever this evaluation turns out to record, a pair's first one ends the flows of the pair before
 		std::scoped_lock guard(lock);
+		DropShaders();
 		if (pair.first || !pair.key)
 			pairFlows = {};
 	}
 
-	static const bool disabled = []
-		{
-			char setting[8]{};
-			const bool zero = GetEnvironmentVariableA("DLSSG_TO_XEFG_PORT", setting, sizeof(setting)) && setting[0] == '0';
-			if (zero)
-				Log::Info("Network port: off (DLSSG_TO_XEFG_PORT=0)");
-			return zero;
-		}();
-
-	static const bool ownTime = []
-		{
-			char setting[8]{};
-			const bool zero = GetEnvironmentVariableA("DLSSG_TO_XEFG_FLOW_TIME", setting, sizeof(setting)) && setting[0] == '0';
-			if (zero)
-				Log::Info("Interpolation time: XeFG's flow nets get the frame's time (DLSSG_TO_XEFG_FLOW_TIME=0)");
-			return zero;
-		}();
+	static const bool disabled = TurnedOff("DLSSG_TO_XEFG_PORT", "Network port: off");
 
 	if (disabled)
 		path = Path::None;
-	if (ownTime)
+	if (OwnFlowTime())
 		time = 0.0f;
 
 	if (off || (path == Path::None && time <= 0.0f && !sharp) || !list)
@@ -2314,7 +2528,7 @@ void NetworkPort::Begin(ID3D12GraphicsCommandList* list, Path path, float time, 
 	if (path == Path::None && time <= 0.0f && !sharp)
 		return;
 
-	static thread_local Recording r;
+	auto& r = current;
 	r = Recording{ list, path, time };
 	r.sharp = sharp;
 	recording = &r;
@@ -2327,20 +2541,105 @@ void NetworkPort::Begin(ID3D12GraphicsCommandList* list, Path path, float time, 
 		if (!pair.first && pair.key && pairFlows.key == pair.key && pairFlows.dispatches)
 			r.reuse = true, r.retimed = 2, r.span = pairFlows.dispatches;
 	}
-	// Pipelines XeFG released (only the map holds them): XeFG's previous contexts'
-	for (auto it = shaders.begin(); it != shaders.end();)
-	{
-		it->second.pso->AddRef();
-		it = it->second.pso->Release() == 1 ? shaders.erase(it) : std::next(it);
-	}
 	// Tensors of other sizes are surely done after a while
 	if (port.retired.size() > 64)
 		port.retired.erase(port.retired.begin(), port.retired.begin() + 32);
 }
 
+bool NetworkPort::CmFlowsOnHlsl()
+{
+	static const bool on = []
+		{
+			char setting[8]{};
+			return GetEnvironmentVariableA("DLSSG_TO_XEFG_CM_FLOWS", setting, sizeof(setting)) && strcmp(setting, "18") == 0;
+		}();
+	return on;
+}
+
+float NetworkPort::BeginCm(ID3D12GraphicsCommandList* list, float time, Pair pair, bool paddedSplat)
+{
+	for (auto& ported : partPorted)
+		ported = false;
+
+	if (paddedSplat)
+		PadSplat(list);
+	DropSplats();
+
+	const auto isStem = [](const auto& s) { return s.second.layer == Layer::Stem || s.second.layer == Layer::StemLow; };
+	const auto scales = [](const Splat& s) { return s.scale != nullptr; };
+	{
+		std::scoped_lock guard(lock, splatLock);
+		DropShaders();
+		if (pair.first || !pair.key)
+			cmPairFlows = {};
+
+		// Without the two passes that need the time back XeFG keeps it
+		if (!list || time <= 0.0f || OwnFlowTime() || cmOff || std::ranges::none_of(shaders, isStem) ||
+			std::ranges::none_of(splats, scales))
+			return 0.0f;
+	}
+
+	Hook(list);
+	if (off)
+		return 0.0f;
+	BarrierHook::Install(list);
+
+	auto& r = current;
+	r = Recording{ list, Path::None, time };
+	r.cm = true;
+	r.first = pair.first;
+	recording = &r;
+
+	std::scoped_lock guard(lock);
+	if (!cmShareOff)
+	{
+		r.pair = pair.key;
+		r.reuse = !pair.first && pair.key && cmPairFlows.key == pair.key;
+	}
+	return 0.5f;
+}
+
+// XeFG makes what a pass wrote readable right after it. The splat's barriers wait with it
+bool NetworkPort::TakeBarriers(ID3D12GraphicsCommandList* list, UINT count, const D3D12_RESOURCE_BARRIER* barriers)
+{
+	auto r = On(list);
+	if (!r || !r->cm)
+		return false;
+
+	if (r->pending)
+	{
+		r->held.insert(r->held.end(), barriers, barriers + count);
+		return true;
+	}
+
+	for (UINT i = 0; i < count && !r->passed; i++)
+		if (barriers[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION &&
+			barriers[i].Transition.StateBefore == D3D12_RESOURCE_STATE_UNORDERED_ACCESS &&
+			barriers[i].Transition.StateAfter == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+			r->written = barriers[i].Transition.pResource;
+	return false;
+}
+
 void NetworkPort::End()
 {
 	padSplat = false;
+
+	if (recording && recording->cm)
+	{
+		auto& r = *std::exchange(recording, nullptr);
+		if (r.pending)
+			CmResolve(r, false);
+		if (!r.passed && !r.before.empty())
+			CmFail("XeFG's splat isn't one it knows");
+
+		std::scoped_lock guard(lock);
+		if (r.first && r.pair && r.shareable && !cmOff)
+		{
+			cmPairFlows.key = r.pair;
+			std::ranges::copy(r.before | std::views::drop(1), cmPairFlows.pipelines.begin());
+		}
+		return;
+	}
 
 	if (recording && recording->pair)
 	{

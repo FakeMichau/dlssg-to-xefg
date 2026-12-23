@@ -3,11 +3,13 @@
 #include "NGX.h"
 #include "Timing.h"
 #include "WaveMatrix.h"
+#include "XmxUploads.h"
 #include "XeFG.h"
 
 #include <wrl/client.h>
 
 #include <memory>
+#include <optional>
 
 using Microsoft::WRL::ComPtr;
 
@@ -32,6 +34,9 @@ public:
 	// After a set's first evaluation, until the next one: why something after captureList (or without one, after that
 	// evaluation's list) may still read a resource of the game's, nullptr where nothing does
 	const char* NotCaptured() const { return notCaptured; }
+
+	// Destroys generator once the GPU is done with what it recorded (DeferredDestroy)
+	static void Retire(std::shared_ptr<FrameGenerator> generator);
 
 private:
 	// What the context was created for, it's recreated when any of it changes
@@ -77,6 +82,9 @@ private:
 		// The previous and the current real frame can be interpolated
 		bool pairValid = false;
 
+		// XMX networks only: their constants' way to the GPU
+		std::unique_ptr<XmxUploads::Context> uploads;
+
 		~Context();
 	};
 
@@ -109,9 +117,11 @@ private:
 		uint32_t thickness = 0;
 	};
 
+	int32_t PickModel(uint32_t frameCount);
 	bool CreateContext();
 	void DrawProgressBar(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* target, uint32_t done, uint32_t total);
-	void CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const NGXParameter& params, bool besideLastSet);
+	void CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const NGXParameter& params, uint32_t frameCount,
+		bool besideLastSet);
 	bool HalfUsable(ID3D12Resource* depth, ID3D12Resource* mvecs, const xefgd_frame_t& data) const;
 	bool CaptureHalf(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* depth, ID3D12Resource* mvecs, bool depthInverted,
 		Frame& frame);
@@ -124,7 +134,11 @@ private:
 	Bar bar;
 	HalfPass halfPass;
 	GpuTimer timer;
+	std::shared_ptr<GpuProgress> progress = std::make_shared<GpuProgress>();
 	bool createFailed = false; // retried when the settings change
+	std::optional<bool> autoMultiFrame; // Auto takes model 16 above 2x on the device's GPU, unset until the first real frame
+	int32_t pickedModel = 0; // Plugin::options.model at the last real frame
+	uint32_t otherNetwork = 0; // real frames in a row whose frame count asked for the other network
 
 	// Fixed at a set's first evaluation for a cooperative caller: the later ones read the back buffer from the dll's
 	// copy of it, the game may be writing its own already. And what NotCaptured says
