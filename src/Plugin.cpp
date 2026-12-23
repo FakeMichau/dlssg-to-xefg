@@ -68,19 +68,31 @@ namespace
 			Plugin::options.xmxUploads = mode;
 	}
 
-	// DLSSG_TO_XEFG_SHARE_FLOWS, DLSSG_TO_XEFG_HALF_INPUTS, DLSSG_TO_XEFG_SHARP and DLSSG_TO_XEFG_CM_FLOWS, 0 or 1, set
-	// the tab's switches (and the ini's CmFlows) before OptiScaler's settings are read, for runs without the menu.
+	// The tab's Tweaks. DLSSG_TO_XEFG_SHARE_FLOWS, DLSSG_TO_XEFG_HALF_INPUTS and DLSSG_TO_XEFG_SHARP, 0 or 1, set one of
+	// them whatever the switch says, to compare them
+	void SetTweaks(bool on)
+	{
+		const auto set = [on](std::atomic_bool& tweak, const char* variable)
+			{
+				char setting[8]{};
+				tweak = GetEnvironmentVariableA(variable, setting, sizeof(setting)) ? setting[0] != '0' : on;
+			};
+
+		Plugin::options.tweaks = on;
+		set(Plugin::options.shareFlows, "DLSSG_TO_XEFG_SHARE_FLOWS");
+		set(Plugin::options.halfInputs, "DLSSG_TO_XEFG_HALF_INPUTS");
+		set(Plugin::options.sharpBlend, "DLSSG_TO_XEFG_SHARP");
+	}
+
+	// DLSSG_TO_XEFG_TWEAKS and DLSSG_TO_XEFG_CM_FLOWS, 0 or 1, set the tab's Tweaks and the ini's CmFlows before
+	// OptiScaler's settings are read, for runs without the menu.
 	// DLSSG_TO_XEFG_MODEL, 0 (Auto) or 15 to 18, is the tab's Model.
 	// DLSSG_TO_XEFG_XMX_UPLOADS, 0 to 3, and DLSSG_TO_XEFG_XMX_TIME_TEST, 0 or 1, are the ini's XmxUploads and XmxTimeTest
 	const bool environmentRead = []
 		{
 			char setting[8]{};
-			if (GetEnvironmentVariableA("DLSSG_TO_XEFG_SHARE_FLOWS", setting, sizeof(setting)))
-				Plugin::options.shareFlows = setting[0] != '0';
-			if (GetEnvironmentVariableA("DLSSG_TO_XEFG_HALF_INPUTS", setting, sizeof(setting)))
-				Plugin::options.halfInputs = setting[0] != '0';
-			if (GetEnvironmentVariableA("DLSSG_TO_XEFG_SHARP", setting, sizeof(setting)))
-				Plugin::options.sharpBlend = setting[0] != '0';
+			SetTweaks(GetEnvironmentVariableA("DLSSG_TO_XEFG_TWEAKS", setting, sizeof(setting)) ? setting[0] != '0'
+				: Plugin::options.tweaks.load());
 			if (GetEnvironmentVariableA("DLSSG_TO_XEFG_CM_FLOWS", setting, sizeof(setting)))
 				Plugin::options.cmFlows = setting[0] != '0';
 			if (GetEnvironmentVariableA("DLSSG_TO_XEFG_MODEL", setting, sizeof(setting)))
@@ -311,50 +323,27 @@ namespace
 							 "Recreates XeFG's context.");
 		}
 
-		bool shareFlows = Plugin::options.shareFlows;
-		api->Disabled(!model.scaledFlows);
+		const bool anyTweak = model.scaledFlows || model.smallInputs || model.sharpBlend;
+		bool tweaks = Plugin::options.tweaks;
+		api->Disabled(!anyTweak);
 
-		if (api->Checkbox("Share flow nets between fake frames", &shareFlows))
+		if (api->Checkbox("Tweaks", &tweaks))
 		{
-			Plugin::options.shareFlows = shareFlows;
-			api->SetBool(self, "ShareFlows", shareFlows);
+			SetTweaks(tweaks);
+			api->SetBool(self, "Tweaks", tweaks);
 		}
 
-		api->ItemTooltip(!model.scaledFlows ? notForModel.c_str()
-			: model.cm ? "Improves performance at 3x and 4x, same image. Always active in 5x, 6x and constant fps mode."
-			: "Improves performance at 3x and 4x but may introduce artifacting with objects that left\n"
-			  "the screen between the two frames. Always active in 5x, 6x and constant fps mode.");
-		api->Disabled(false);
-
-		// Where it can't apply nothing is lowered whatever the setting says
-		const bool halfUsable = Plugin::halfInputsUsable;
-		bool halfInputs = halfUsable && Plugin::options.halfInputs;
-		api->Disabled(!halfUsable);
-
-		if (api->Checkbox("Lower res MVs and depth", &halfInputs))
-		{
-			Plugin::options.halfInputs = halfInputs;
-			api->SetBool(self, "HalfInputs", halfInputs);
-		}
-
-		api->ItemTooltip(!model.smallInputs ? notForModel.c_str()
-			: "Gives XeFG motion vectors and depth at half the output resolution, for better performance.\n"
-			  "Takes effect where the game renders at up to 1.9x below the output resolution: native, native AA,\n"
-			  "and upscaler presets like Quality and Balanced. From Performance (2x) on they're already that small.\n"
-			  "Edges of moving objects become less defined.");
-		api->Disabled(false);
-
-		bool sharpBlend = Plugin::options.sharpBlend;
-		api->Disabled(!model.sharpBlend);
-
-		if (api->Checkbox("Sharper motion", &sharpBlend))
-		{
-			Plugin::options.sharpBlend = sharpBlend;
-			api->SetBool(self, "SharpBlend", sharpBlend);
-		}
-
-		api->ItemTooltip(!model.sharpBlend ? notForModel.c_str()
-			: "Keeps the detail of moving textures, such as a road at speed, that XeFG blurs.");
+		// The ones the running model has
+		std::string tweakList;
+		if (model.scaledFlows)
+			tweakList += "Shared flow nets: fake frames reuse them. Faster at 3x and 4x.\n";
+		if (model.smallInputs)
+			tweakList += "Lower res MVs and depth: half the output's, if upscaling less than 2x. Slightly faster.\n";
+		if (model.sharpBlend)
+			tweakList += "Sharper motion: keeps the detail of moving textures. Slightly slower.\n";
+		if (anyTweak)
+			tweakList.pop_back();
+		api->ItemTooltip(anyTweak ? tweakList.c_str() : notForModel.c_str());
 		api->Disabled(false);
 
 		// Without a HUDless image the UI is interpolated whatever the setting says
@@ -410,9 +399,8 @@ extern "C" __declspec(dllexport) bool OptiPluginInit(const OptiPluginApi* optiAp
 	if (Plugin::options.model == 0 && !api->GetBool(self, "XmxNetwork", true))
 		Plugin::options.model = XeFGModels::Hlsl;
 	Plugin::options.cmFlows = api->GetBool(self, "CmFlows", Plugin::options.cmFlows);
-	Plugin::options.shareFlows = api->GetBool(self, "ShareFlows", Plugin::options.shareFlows);
-	Plugin::options.halfInputs = api->GetBool(self, "HalfInputs", Plugin::options.halfInputs);
-	Plugin::options.sharpBlend = api->GetBool(self, "SharpBlend", Plugin::options.sharpBlend);
+	// The older ShareFlows, HalfInputs and SharpBlend, a switch each, aren't read anymore
+	SetTweaks(api->GetBool(self, "Tweaks", Plugin::options.tweaks));
 	Plugin::options.vkd3dVulkan = api->GetBool(self, "Vkd3dVulkan", Plugin::options.vkd3dVulkan);
 	SetXmxUploads(api->GetInt(self, "XmxUploads", Plugin::options.xmxUploads));
 	Plugin::options.xmxTimeTest = api->GetBool(self, "XmxTimeTest", Plugin::options.xmxTimeTest);

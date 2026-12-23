@@ -7,7 +7,7 @@ on AMD, Intel and older Nvidia cards. Inspired by Nukem9's [dlssg-to-fsr3](https
 
 - Up to 6x frame generation. XeFG normally stops at 4x, and at 2x on non-Intel cards.
 - Works in DirectX 12 and Vulkan games.
-- Optional optimizations for all GPUs, namely shared flow nets and lower res MVs/depth (read about them below).
+- Optional tweaks for all GPUs: shared flow nets, lower res MVs/depth and sharper motion (read about them below).
 - RDNA3 and RDNA4 get the biggest boost thanks to reimplementing some shaders on INT8 matrices (WMMA or LinAlg on DX12,
   cooperative matrices on Vulkan) and optimizing the kernels to take advantage of that. LinAlg can be considered WIP.
 - RDNA2 runs those kernels on INT8 dot products instead, on DX12 and on Vulkan with RADV.
@@ -65,14 +65,14 @@ The tab shows whether XeFG is running and how much GPU time it takes. Settings a
   - `WMMA (AMD)`, or `Coop matrix` on Vulkan: INT8 matrices, Auto's pick on RDNA3 and RDNA4.
   - `Cuda (Nvidia)`: the tensor cores of RTX cards, Auto's pick there.
   - `LinAlg (SM 6.10)`: INT8 matrices on DX12 with the 1.621 Agility SDK, Auto's pick where none of the above run.
-- **Share flow nets between fake frames** (on): faster at 3x and 4x, but objects that left the screen between the two
-  real frames may show artifacts. Always on at 5x, 6x and in constant fps mode. Models 17 and 18; on 17 off only makes it
-  slower, the image stays the same.
-- **Lower res MVs and depth** (off): gives XeFG motion vectors and depth at half the output resolution. Works where the game
-  renders at up to 1.9x below the output resolution, so native, native AA and upscaler presets like Quality and Balanced.
-  From Performance (2x) on they're already that small. Around 10% faster at native and 3% at Quality, but edges of moving
-  things are a little less accurate.
-- **Sharper motion** (off): keeps the detail of moving textures that XeFG blurs, most visible on roads in racing games.
+- **Tweaks** (on): all of these together. Overall around 10% faster at 4x, but 4-8% slower at 2x. Models 15 and 17 only have
+  some of them, 16 has none.
+  - Shared flow nets (17 and 18): the fake frames between two real ones reuse them. Faster at 3x and 4x, but on 18 objects that
+    left the screen between the two real frames may show artifacts. 5x, 6x and constant fps mode always do this.
+  - Lower res MVs and depth (15, 17 and 18): half the output resolution, where the game upscales by less than 2x (up to 1.9x).
+    Slightly faster, but edges of moving things are a little less accurate.
+  - Sharper motion (18): keeps the detail of moving textures that XeFG blurs, most visible on roads in racing games. Slightly
+    slower.
 - **UI interpolation** (on): turn it off if UI glitching is distracting to you. Only available in games that give a
   HUD-less image.
 - **Run on vkd3d-proton's Vulkan device** (on): Linux only, shows up where XeFG can run there. Leave it on.

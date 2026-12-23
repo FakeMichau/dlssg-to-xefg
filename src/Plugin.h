@@ -41,17 +41,19 @@ namespace Plugin
 		// XeFG interpolates the UI with the scene. Off lets it composite the UI from the game's HUDless color, where
 		// the game gives one
 		std::atomic_bool uiInterpolation = true;
+		// The tab's Tweaks, one switch for the three below that have no setting of their own (Plugin.cpp's SetTweaks)
+		std::atomic_bool tweaks = true;
 		// 3X and 4X: XeFG's flow nets run at 0.5 like they do above 4X and at chosen times, so that the generated
 		// frames of a pair share them (NetworkPort::Pair). Default network
 		std::atomic_bool shareFlows = true;
+		// Depth and motion vectors that come at the back buffer's size, or up to 1.9 times smaller, go to XeFG at half of
+		// it per axis (FrameGenerator::CaptureHalf)
+		std::atomic_bool halfInputs = true;
+		// The final blend is the dll's own, which samples moving textures sharper (shaders/SharpBlend.hlsl). Default network
+		std::atomic_bool sharpBlend = true;
 		// Model 17: its flow nets run at 0.5 and may be shared, as model 18's (NetworkPort::BeginCm). Not in the tab, for
 		// testers: CmFlows in the ini, DLSSG_TO_XEFG_CM_FLOWS=0
 		std::atomic_bool cmFlows = true;
-		// Depth and motion vectors that come at the back buffer's size, or up to 1.9 times smaller, go to XeFG at half of
-		// it per axis (FrameGenerator::CaptureHalf)
-		std::atomic_bool halfInputs = false;
-		// The final blend is the dll's own, which samples moving textures sharper (shaders/SharpBlend.hlsl). Default network
-		std::atomic_bool sharpBlend = false;
 		// On vkd3d-proton, where its D3D12 has int8 wave matrices or the port's dot products and its Vulkan device the
 		// network port's cooperative matrices, or where the Vulkan device runs the port's int8 dot products, or its
 		// CUDA kernels and those are picked or Auto's: XeFG runs on a D3D12OnVk device over the Vulkan device (Exports.cpp). Off:
@@ -95,8 +97,6 @@ namespace Plugin
 	inline std::atomic<Xmx> dotProducts = Xmx::Unknown;
 	// and for the CUDA kernels of NVIDIA GPUs with tensor cores (NvCuda)
 	inline std::atomic<Xmx> cuda = Xmx::Unknown;
-	// Depth and motion vectors of the last real frame are ones Options::halfInputs applies to
-	inline std::atomic_bool halfInputsUsable = false;
 	// The game gave a HUDless color with its last real frame
 	inline std::atomic_bool hudlessProvided = false;
 	// The game's device is vkd3d-proton's and Options::vkd3dVulkan decides where XeFG runs

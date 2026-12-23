@@ -936,14 +936,13 @@ void FrameGenerator::CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const 
 	bool captured = Capture(device.Get(), cmdList, backbuffer, BackbufferState, frame.backbuffer);
 
 	const bool inputPasses = XeFGModels::Get(settings.model).smallInputs;
-	const bool halfUsable = inputPasses && HalfUsable(depth, mvecs, data);
-	Plugin::halfInputsUsable = halfUsable;
 
 	// XeFG splats at the motion vectors' size where they are smaller than the output, an upscaler's as much as lowered
 	// ones, and its own splat loses edges there (shaders/XeFGSplatPadded.hlsl)
 	const bool smallInputs = data.motionVectors.size.x < data.backBuffer.size.x &&
 		data.motionVectors.size.y < data.backBuffer.size.y;
-	frame.halved = halfUsable && Plugin::options.halfInputs && CaptureHalf(cmdList, depth, mvecs, depthInverted, frame);
+	frame.halved = inputPasses && Plugin::options.halfInputs && HalfUsable(depth, mvecs, data) &&
+		CaptureHalf(cmdList, depth, mvecs, depthInverted, frame);
 	frame.padSplat = inputPasses && (frame.halved || smallInputs);
 
 	if (!frame.halved)
