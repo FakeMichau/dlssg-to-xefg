@@ -190,9 +190,9 @@ namespace
 		{ 42068, 0x650b97d5a03a5927, XeFGStemLowTenInverted, true, true },
 	};
 
-	// What Auto is on device for XeFGStem.hlsl, the motion map (XeFGMotionMap.hlsl) and PortUNetUp's QUAD kernels. The first and the
-	// last take about a fifth and a third less time than what they replace on RDNA4 (RX 9070 XT), but 18 and 40% more on
-	// RDNA2 (RX 6700M). Other GPUs keep the old ones until somebody measures them there: the tab has a setting for each
+	// What Auto is on device for XeFGStem.hlsl and PortUNetUp's QUAD kernels. They take about a fifth and a third less time than what
+	// they replace on RDNA4 (RX 9070 XT), but 18 and 40% more on RDNA2 (RX 6700M), and the whole of a fake frame 11% more on RDNA3
+	// (RX 7900 XTX). Other GPUs keep the old ones until somebody measures them there: the tab has a setting for each
 	bool IsRdna4(ID3D12Device* device)
 	{
 		// Navi 48 and 44
@@ -200,13 +200,21 @@ namespace
 		return Plugin::rdna4 = ids >> 16 == RealVendor::Amd && ((id >= 0x7550 && id <= 0x755F) || (id >= 0x7590 && id <= 0x759F));
 	}
 
-	// Whether to run them by one of those settings. variable, 0 or 1, decides for all of them, to compare
-	bool OwnShaders(int32_t option, bool rdna4, const char* variable)
+	// The same for the motion map (XeFGMotionMap.hlsl), which is 10 to 16% faster on RDNA4 and 15% on RDNA3 (RX 7900 XTX)
+	bool MotionMapByDefault(ID3D12Device* device)
+	{
+		// Navi 31, 32 and 33. The APUs with RDNA3 haven't been measured
+		const uint32_t ids = RealVendor::PciIds(device), id = ids & 0xFFFF;
+		return Plugin::motionMapAuto = IsRdna4(device) || (ids >> 16 == RealVendor::Amd && id >= 0x7440 && id <= 0x749F);
+	}
+
+	// Whether to run them by one of those settings, where Auto is byDefault. variable, 0 or 1, decides for all of them, to compare
+	bool OwnShaders(int32_t option, bool byDefault, const char* variable)
 	{
 		char setting[8]{};
 		if (GetEnvironmentVariableA(variable, setting, sizeof(setting)))
 			return setting[0] != '0';
-		return option == Plugin::Options::Auto ? rdna4 : option == Plugin::Options::On;
+		return option == Plugin::Options::Auto ? byDefault : option == Plugin::Options::On;
 	}
 
 	// Where XeFG's root signature puts a register: root parameter and descriptor offset in its table
@@ -233,7 +241,7 @@ namespace
 		// context)
 		ComPtr<ID3D12PipelineState> pso;
 		bool map = false, inverted = false; // Stem: it can go by the motion map (RecordStem), depth 1 is near
-		bool rdna4 = false;                 // and does where the setting is Auto
+		bool mapByDefault = false;          // and does where the setting is Auto
 		mutable bool blended = false;       // and the sharp blend ran after it the last time
 	};
 
@@ -2243,7 +2251,7 @@ namespace
 		ComPtr<ID3D12Device> device;
 		const auto* s = Constants(r.stem, 6);
 		if (!r.stem.shader->map || !r.stem.shader->blended || !s ||
-			!(r.bare.older || OwnShaders(Plugin::options.motionMap, r.stem.shader->rdna4, "DLSSG_TO_XEFG_MOTION_MAP")) || s->size() < 51 ||
+			!(r.bare.older || OwnShaders(Plugin::options.motionMap, r.stem.shader->mapByDefault, "DLSSG_TO_XEFG_MOTION_MAP")) || s->size() < 51 ||
 			FAILED(r.list->GetDevice(IID_PPV_ARGS(&device))) || !Prepare(device.Get()))
 			return Result::Failed;
 
@@ -3145,7 +3153,7 @@ void NetworkPort::OnPipeline(ID3D12PipelineState* pso, const void* blob, size_t 
 		if (stem.low && stem.size == size && stem.hash == hash && SUCCEEDED(pso->GetDevice(IID_PPV_ARGS(&device))))
 		{
 			shader.map = true;
-			shader.rdna4 = IsRdna4(device.Get());
+			shader.mapByDefault = MotionMapByDefault(device.Get());
 			shader.inverted = stem.inverted;
 		}
 

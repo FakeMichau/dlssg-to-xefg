@@ -51,8 +51,8 @@ namespace Plugin
 		std::atomic_bool halfInputs = true;
 		// The final blend is the dll's own, which samples moving textures sharper (shaders/SharpBlend.hlsl). Default network
 		std::atomic_bool sharpBlend = true;
-		// Shaders of the dll's that replace XeFG's or its own for the same image, measured on RDNA4 alone: Auto runs them there
-		// (NetworkPort.cpp's OwnShaders). The motion map (shaders/XeFGMotionMap.hlsl) needs sharpBlend
+		// Shaders of the dll's that replace XeFG's or its own for the same image: Auto runs them on the GPUs where they were
+		// measured to be faster (NetworkPort.cpp's OwnShaders). The motion map (shaders/XeFGMotionMap.hlsl) needs sharpBlend
 		enum : int32_t { Auto = -1, Off = 0, On = 1 };
 		std::atomic<int32_t> motionMap = Auto;
 		std::atomic<int32_t> rdna4Shaders = Auto; // XeFGStem.hlsl and PortUNetUp's QUAD kernels
@@ -106,7 +106,7 @@ namespace Plugin
 	// and for the CUDA kernels of NVIDIA GPUs with tensor cores (NvCuda)
 	inline std::atomic<Xmx> cuda = Xmx::Unknown;
 	// What Auto picks for Options::motionMap and rdna4Shaders on the GPU that XeFG ran on last
-	inline std::atomic_bool rdna4 = false;
+	inline std::atomic_bool motionMapAuto = false, rdna4 = false;
 	// The last generated frame went by the motion map
 	inline std::atomic_bool motionMapRan = false;
 	// and Cleaner UI's pass

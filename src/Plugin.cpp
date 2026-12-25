@@ -376,10 +376,10 @@ namespace
 	}
 
 	// One of the shaders that Auto only runs where they were measured
-	void OwnShadersCombo(const char* label, const char* key, std::atomic<int32_t>& option, const char* tooltip)
+	void OwnShadersCombo(const char* label, const char* key, std::atomic<int32_t>& option, bool byDefault, const char* tooltip)
 	{
 		constexpr int32_t Values[] = { Plugin::Options::Auto, Plugin::Options::On, Plugin::Options::Off };
-		const char* const items[] = { Plugin::rdna4 ? "Auto (on for this GPU)" : "Auto (off for this GPU)", "On", "Off" };
+		const char* const items[] = { byDefault ? "Auto (on for this GPU)" : "Auto (off for this GPU)", "On", "Off" };
 		constexpr bool Enabled[std::size(Values)]{};
 		auto item = int32_t(std::ranges::find(Values, option.load()) - Values);
 
@@ -408,9 +408,9 @@ namespace
 
 		const bool sharp = Plugin::options.sharpBlend;
 		api->Disabled(!sharp);
-		OwnShadersCombo("Motion map", "MotionMap", Plugin::options.motionMap, !sharp ? "Needs Tweaks"
+		OwnShadersCombo("Motion map", "MotionMap", Plugin::options.motionMap, Plugin::motionMapAuto, !sharp ? "Needs Tweaks"
 			: "Looks motion up once per motion vector instead of once per pixel, and skips XeFG's stored warps.\n"
-			  "10 to 16% faster at 4x on RDNA4, not measured on other GPUs yet: compare the GPU time above.\n"
+			  "10 to 16% faster on RDNA4 and RDNA3, not measured on other GPUs yet: compare the GPU time above.\n"
 			  "Only where the motion vectors are smaller than the output, which Tweaks makes them in most games.");
 		api->Disabled(false);
 		if (sharp)
@@ -436,8 +436,8 @@ namespace
 		if (usable && cleanUi)
 			api->TextDisabled(Plugin::cleanUiRan ? "Last fake frame: UI cleaned" : "Last fake frame: UI not cleaned");
 
-		OwnShadersCombo("RDNA4 shaders", "Rdna4Shaders", Plugin::options.rdna4Shaders,
-			"Two more shaders tuned on RDNA4. Slower on RDNA2, not measured on other GPUs yet.\n"
+		OwnShadersCombo("RDNA4 shaders", "Rdna4Shaders", Plugin::options.rdna4Shaders, Plugin::rdna4,
+			"Two more shaders tuned on RDNA4. Slower on RDNA2 and RDNA3, not measured on other GPUs yet.\n"
 			"With the motion map on they change less. Recreates XeFG's context.");
 	}
 

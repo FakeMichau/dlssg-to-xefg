@@ -80,11 +80,12 @@ The tab shows whether XeFG is running and how much GPU time it takes. Settings a
 Under **Please test**, only for model `18`. Compare the image and the GPU time at the top of the tab with each of them on and
 off, and tell me the numbers with your GPU:
 
-- **Motion map** (Auto): the image stays the same but for rounding. 10-16% faster at 4x on RDNA4, where Auto turns it on. Not
-  measured on other GPUs yet. Needs **Tweaks**.
+- **Motion map** (Auto): the image stays the same but for rounding. 10-16% faster on RDNA4 and RDNA3 cards, where Auto turns
+  it on. Not measured on other GPUs yet. Needs **Tweaks**.
 - **Cleaner UI** (off): removes the faint copies of the UI that move along with the scene in fake frames, while the UI stays
   interpolated. Only in games that give a HUD-less image. About 10% more GPU time.
-- **RDNA4 shaders** (Auto): two more shaders tuned on RDNA4, the image stays the same. Slower on RDNA2, not measured on the others.
+- **RDNA4 shaders** (Auto): two more shaders tuned on RDNA4, the image stays the same. Slower on RDNA2 and RDNA3, not measured
+  on the others.
 
 ## Something's wrong?
 
