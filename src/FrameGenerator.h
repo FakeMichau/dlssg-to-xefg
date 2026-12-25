@@ -64,6 +64,7 @@ private:
 		// The HUDless color for Cleaner UI, while the UI is interpolated and XeFG doesn't get it
 		ComPtr<ID3D12Resource> bare;
 		bool bareValid = false;
+		bool bareMade = false; // it isn't the game's: MakeBare's, where the game gives none
 		// The game's own 16-bit HDR colors where the two above are HDR10 ones, only where they're needed (CaptureColor)
 		ComPtr<ID3D12Resource> exactBackbuffer;
 		ComPtr<ID3D12Resource> exactHudless;
@@ -116,6 +117,21 @@ private:
 		bool failed = false;
 	};
 
+	// What MakeBare keeps: the back buffer's alpha where there's no interface, found by UiBare.hlsl's counts some frames
+	// after the GPU made them, and what its cells are believed
+	struct UiAlpha
+	{
+		ComPtr<ID3D12Resource> counts, countsRead, scores;
+		const volatile uint32_t* counted = nullptr; // countsRead, mapped
+		uint32_t seen[256]{};  // the counts last read
+		int32_t base = -1;     // in 8 bits. -1: not known yet, or the alpha doesn't tell
+		int32_t found = -1;    // what the last counts said, and how many in a row
+		uint32_t agreed = 0;
+		bool fresh = false;    // base has changed since the last image
+		uint32_t frame = 0;    // images made
+		uint32_t width = 0, height = 0;
+	};
+
 	// Progress of the network port's kernels in the real and generated frames, see DrawProgressBar
 	struct Bar
 	{
@@ -136,9 +152,11 @@ private:
 		bool besideLastSet, bool cooperative);
 	HRESULT CreatePass(Pass& pass, D3D12_SHADER_BYTECODE shader, uint32_t views);
 	void ConvertHdr(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* target, D3D12_RESOURCE_STATES targetState,
-		ID3D12Resource* source, D3D12_RESOURCE_STATES sourceState, xefgd_2d_t base, bool toPq);
+		ID3D12Resource* source, D3D12_RESOURCE_STATES sourceState, xefgd_2d_t base, bool toPq, bool alpha = false);
 	bool CaptureColor(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* source, D3D12_RESOURCE_STATES sourceState,
-		xefgd_2d_t base, ComPtr<ID3D12Resource>& copy, ComPtr<ID3D12Resource>& exact, bool keepExact);
+		xefgd_2d_t base, ComPtr<ID3D12Resource>& copy, ComPtr<ID3D12Resource>& exact, bool keepExact, bool alpha = false);
+	void ReadAlpha();
+	bool MakeBare(ID3D12GraphicsCommandList* cmdList, Frame& frame, const Frame& previous, bool history, const uint32_t rendered[2]);
 	bool WriteOutput(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* output, ID3D12Resource* generated);
 	Pass& InputsPass(ID3D12Resource* depth);
 	bool HalfUsable(ID3D12Resource* depth, ID3D12Resource* mvecs, const xefgd_frame_t& data);
@@ -156,6 +174,11 @@ private:
 	Pass halfUintPass{ 16 }; // for a depth of integers that are the floats' bits
 	// 16-bit HDR to HDR10 and back (shaders/HdrConvert.hlsl), up to 7 times per real frame
 	Pass hdrPass{ 128 };
+	// Cleaner UI's image without interface where the game gives none, and the count of alphas it goes by
+	// (shaders/UiBare.hlsl), once per real frame
+	Pass barePass{ 16 };
+	Pass countPass{ 16 };
+	UiAlpha uiAlpha;
 	GpuTimer timer;
 	std::shared_ptr<GpuProgress> progress = std::make_shared<GpuProgress>();
 	bool createFailed = false; // retried when the settings change

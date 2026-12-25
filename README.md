@@ -7,7 +7,7 @@ on AMD, Intel and older Nvidia cards. Inspired by Nukem9's [dlssg-to-fsr3](https
 
 - Up to 6x frame generation. XeFG normally stops at 4x, and at 2x on non-Intel cards.
 - Works in DirectX 12 and Vulkan games.
-- Optional tweaks for all GPUs: shared flow nets, lower res MVs/depth and sharper motion (read about them below).
+- Optional tweaks for all GPUs: sharper motion, a cleaner UI and lower res MVs/depth (read about them below).
 - RDNA3 and RDNA4 get the biggest boost thanks to reimplementing some shaders on INT8 matrices (WMMA or LinAlg on DX12,
   cooperative matrices on Vulkan) and optimizing the kernels to take advantage of that. LinAlg can be considered WIP.
 - RDNA2 runs those kernels on INT8 dot products instead, on DX12 and on Vulkan with RADV.
@@ -65,27 +65,35 @@ The tab shows whether XeFG is running and how much GPU time it takes. Settings a
   - `WMMA (AMD)`, or `Coop matrix` on Vulkan: INT8 matrices, Auto's pick on RDNA3 and RDNA4.
   - `Cuda (Nvidia)`: the tensor cores of RTX cards, Auto's pick there.
   - `LinAlg (SM 6.10)`: INT8 matrices on DX12 with the 1.621 Agility SDK, Auto's pick where none of the above run.
-- **Tweaks** (on): all of these together. Overall around 10% faster at 4x, but 4-8% slower at 2x. Models 15 and 17 only have
-  some of them, 16 has none.
-  - Shared flow nets (17 and 18): the fake frames between two real ones reuse them. Faster at 3x and 4x, but on 18 objects that
-    left the screen between the two real frames may show artifacts. 5x, 6x and constant fps mode always do this.
-  - Lower res MVs and depth (15, 17 and 18): half the output resolution, where the game upscales by less than 2x (up to 1.9x).
-    Slightly faster, but edges of moving things are a little less accurate.
-  - Sharper motion (18): keeps the detail of moving textures that XeFG blurs, most visible on roads in racing games. Slightly
-    slower.
+- **Quality tweaks** (on): only for model `18`.
+  - Sharper motion: keeps the detail of moving textures that XeFG blurs, most visible on roads in racing games. Slightly
+    slower on its own, but the motion map below needs it, and with that it's 1-11% faster on an RX 9070 XT.
+  - Cleaner UI: removes the faint copies of the UI that move along with the scene in fake frames, while the UI stays
+    interpolated, and numbers that change are never a mix of two. Only in games that give a HUD-less image, and only with
+    motion vectors smaller than the output, which in many games takes **Performance tweaks**. 10-18% more GPU time where it
+    runs. It turns itself off while that image is wrong or a menu covers the screen, the tooltip and the log say so.
+- **Performance tweaks** (on): lower res MVs and depth, for models `15`, `17` and `18`. Half the output resolution, where the
+  game upscales by less than 2x (up to 1.9x). 6-24% faster on an RX 9070 XT, most where the game gives them at the output's
+  size, but edges of moving things are a little less accurate.
 - **UI interpolation** (on): turn it off if UI glitching is distracting to you. Only available in games that give a
   HUD-less image.
 - **Run on vkd3d-proton's Vulkan device** (on): Linux only, shows up where XeFG can run there. Leave it on.
+
+The fake frames between two real ones also share XeFG's flow nets on models `17` and `18`, which makes 3x and up faster and has
+no setting. On `18` objects that left the screen between the two real frames may show artifacts.
 
 Under **Please test**, only for model `18`. Compare the image and the GPU time at the top of the tab with each of them on and
 off, and tell me the numbers with your GPU:
 
 - **Motion map** (Auto): the image stays the same but for rounding. 10-16% faster on RDNA4 and RDNA3 cards, where Auto turns
-  it on. Not measured on other GPUs yet. Needs **Tweaks**.
-- **Cleaner UI** (off): removes the faint copies of the UI that move along with the scene in fake frames, while the UI stays
-  interpolated. Only in games that give a HUD-less image. About 10% more GPU time.
+  it on. Not measured on other GPUs yet. Needs **Quality tweaks**.
 - **RDNA4 shaders** (Auto): two more shaders tuned on RDNA4, the image stays the same. Slower on RDNA2 and RDNA3, not measured
   on the others.
+- **UI by alpha** (off): Cleaner UI in games that give no HUD-less image. The UI is found by the back buffer's alpha, where
+  the engine leaves it there: Unreal Engine games and Crimson Desert do. The tab says when the alpha doesn't tell. About 20%
+  more GPU time at 4X. Look at the UI while the camera moves, and at anything in the scene that stops moving smoothly.
+- **Gliding UI** (on, with UI by alpha): UI that moves on its own, like a compass or a marker, is put where it is at each fake
+  frame's time. Off, it is as in the nearer real frame, or as XeFG made it. It can leave specks where it passes other UI.
 
 ## Something's wrong?
 

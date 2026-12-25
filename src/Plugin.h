@@ -41,10 +41,12 @@ namespace Plugin
 		// XeFG interpolates the UI with the scene. Off lets it composite the UI from the game's HUDless color, where
 		// the game gives one
 		std::atomic_bool uiInterpolation = true;
-		// The tab's Tweaks, one switch for the three below that have no setting of their own (Plugin.cpp's SetTweaks)
-		std::atomic_bool tweaks = true;
-		// 3X and 4X: XeFG's flow nets run at 0.5 like they do above 4X and at chosen times, so that the generated
-		// frames of a pair share them (NetworkPort::Pair). Default network
+		// The tab's two switches for tweaks that have no setting of their own: sharpBlend and cleanUi, and halfInputs
+		// (Plugin.cpp's SetQualityTweaks and SetPerformanceTweaks)
+		std::atomic_bool qualityTweaks = true;
+		std::atomic_bool performanceTweaks = true;
+		// 3X and 4X: XeFG's flow nets run at 0.5 like they do above 4X and at chosen times, so that the generated frames of
+		// a pair share them (NetworkPort::Pair). Default network. Always on, there's only a variable to compare (Plugin.cpp)
 		std::atomic_bool shareFlows = true;
 		// Depth and motion vectors that come at the back buffer's size, or up to 1.9 times smaller, go to XeFG at half of
 		// it per axis (FrameGenerator::CaptureInputs)
@@ -58,7 +60,13 @@ namespace Plugin
 		std::atomic<int32_t> rdna4Shaders = Auto; // XeFGStem.hlsl and PortUNetUp's QUAD kernels
 		// While the UI is interpolated and the game gives a HUDless color: no copies of the UI carried along with the scene, and
 		// the UI that doesn't change stays in its place (shaders/SharpBlend.hlsl's CLEAN). Goes with the motion map
-		std::atomic_bool cleanUi = false;
+		std::atomic_bool cleanUi = true;
+		// In a game that gives no HUDless color Cleaner UI finds the UI by the back buffer's alpha, where the engine leaves
+		// it there (FrameGenerator::MakeBare). The tab's UI by alpha, DLSSG_TO_XEFG_UI_ALPHA
+		std::atomic_bool uiByAlpha = false;
+		// and UI that moves on its own there, as a compass that turns, is put where it is at a fake frame's time, not shown
+		// as in the nearer real frame (shaders/XeFGUiMask.hlsl's Glides). The tab's Gliding UI, DLSSG_TO_XEFG_UI_GLIDE
+		std::atomic_bool uiGlide = true;
 		// Model 17: its flow nets run at 0.5 and may be shared, as model 18's (NetworkPort::BeginCm). Not in the tab, for
 		// testers: CmFlows in the ini, DLSSG_TO_XEFG_CM_FLOWS=0
 		std::atomic_bool cmFlows = true;
@@ -111,8 +119,14 @@ namespace Plugin
 	inline std::atomic_bool motionMapRan = false;
 	// and Cleaner UI's pass
 	inline std::atomic_bool cleanUiRan = false;
+	// It found the game's HUDless color to be of no use, and how much of what moves differs there from the shown frame, in %. -1:
+	// nothing has moved yet
+	inline std::atomic_bool hudlessRejected = false;
+	inline std::atomic<int32_t> hudlessShare = -1;
 	// The game gave a HUDless color with its last real frame
 	inline std::atomic_bool hudlessProvided = false;
+	// Without one: the back buffer's alpha where there's no UI, of 255. -1: it doesn't tell the UI, or not yet
+	inline std::atomic<int32_t> uiAlpha = -1;
 	// The game's device is vkd3d-proton's and Options::vkd3dVulkan decides where XeFG runs
 	inline std::atomic_bool vkd3dVulkanAvailable = false;
 	// and its Vulkan device runs the CUDA kernels, which XeFG moves there for while they are the pick or Auto's

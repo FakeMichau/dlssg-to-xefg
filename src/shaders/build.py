@@ -250,9 +250,12 @@ headers = {
         "SharpBlendClean": "-DHALF=0 -DMAP=1 -DWHOLE=1 -DCLEAN=1",
         "SharpBlendCleanHalf": "-DHALF=1 -DMAP=1 -DWHOLE=1 -DCLEAN=1 -enable-16bit-types",
     }),
-    "XeFGUiMask.h": ("XeFGUiMask.hlsl", "cs_6_0", "dxc", {"XeFGUiMask": "-DGROW=0", "XeFGUiMaskGrow": "-DGROW=1"}),
+    "XeFGUiMask.h": ("XeFGUiMask.hlsl", "cs_6_0", "dxc", {
+        "XeFGUiMask": "-DPASS=0", "XeFGUiMaskCheck": "-DPASS=1", "XeFGUiMaskStays": "-DPASS=2", "XeFGUiMaskNear": "-DPASS=3",
+        "XeFGUiMaskGoes": "-DPASS=4", "XeFGUiMaskSpread": "-DPASS=5"}),
     "HalfInputs.h": ("HalfInputs.hlsl", "cs_6_0", "dxc", {"HalfInputs": "", "HalfInputsUint": "-DUINT=1"}),
     "HdrConvert.h": ("HdrConvert.hlsl", "cs_6_0", "dxc", {"HdrConvert": ""}),
+    "UiBare.h": ("UiBare.hlsl", "cs_6_0", "dxc", {"UiBare": "", "UiBareCount": "-DCOUNT=1"}),
     "XeFGSplatPadded.h": ("XeFGSplatPadded.hlsl", "cs_6_0", "dxc", {"XeFGSplatPadded": ""}),
     "XeFGSplatPaddedInverted.h": ("XeFGSplatPadded.hlsl", "cs_6_0", "dxc", {"XeFGSplatPaddedInverted": "-DINVERTED=1"}),
     # Models 17 and 15

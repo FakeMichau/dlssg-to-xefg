@@ -68,35 +68,43 @@ namespace
 			Plugin::options.xmxUploads = mode;
 	}
 
-	// The tab's Tweaks. DLSSG_TO_XEFG_SHARE_FLOWS, DLSSG_TO_XEFG_HALF_INPUTS and DLSSG_TO_XEFG_SHARP, 0 or 1, set one of
-	// them whatever the switch says, to compare them
-	void SetTweaks(bool on)
+	// variable, 0 or 1, sets a tweak whatever its switch says, to compare them
+	void SetTweak(std::atomic_bool& tweak, bool on, const char* variable)
 	{
-		const auto set = [on](std::atomic_bool& tweak, const char* variable)
-			{
-				char setting[8]{};
-				tweak = GetEnvironmentVariableA(variable, setting, sizeof(setting)) ? setting[0] != '0' : on;
-			};
-
-		Plugin::options.tweaks = on;
-		set(Plugin::options.shareFlows, "DLSSG_TO_XEFG_SHARE_FLOWS");
-		set(Plugin::options.halfInputs, "DLSSG_TO_XEFG_HALF_INPUTS");
-		set(Plugin::options.sharpBlend, "DLSSG_TO_XEFG_SHARP");
+		char setting[8]{};
+		tweak = GetEnvironmentVariableA(variable, setting, sizeof(setting)) ? setting[0] != '0' : on;
 	}
 
-	// DLSSG_TO_XEFG_TWEAKS and DLSSG_TO_XEFG_CM_FLOWS, 0 or 1, set the tab's Tweaks and the ini's CmFlows before
-	// OptiScaler's settings are read, for runs without the menu.
+	// The tab's Quality tweaks
+	void SetQualityTweaks(bool on)
+	{
+		Plugin::options.qualityTweaks = on;
+		SetTweak(Plugin::options.sharpBlend, on, "DLSSG_TO_XEFG_SHARP");
+		SetTweak(Plugin::options.cleanUi, on, "DLSSG_TO_XEFG_CLEAN_UI");
+	}
+
+	// and its Performance tweaks
+	void SetPerformanceTweaks(bool on)
+	{
+		Plugin::options.performanceTweaks = on;
+		SetTweak(Plugin::options.halfInputs, on, "DLSSG_TO_XEFG_HALF_INPUTS");
+	}
+
+	// DLSSG_TO_XEFG_TWEAKS and DLSSG_TO_XEFG_CM_FLOWS, 0 or 1, set both of the tab's tweaks and the ini's CmFlows before
+	// OptiScaler's settings are read, for runs without the menu. DLSSG_TO_XEFG_SHARE_FLOWS=0 is the only way to turn that off.
 	// DLSSG_TO_XEFG_MODEL, 0 (Auto) or 15 to 18, is the tab's Model.
 	// DLSSG_TO_XEFG_XMX_UPLOADS, 0 to 3, and DLSSG_TO_XEFG_XMX_TIME_TEST, 0 or 1, are the ini's XmxUploads and XmxTimeTest
 	const bool environmentRead = []
 		{
 			char setting[8]{};
-			SetTweaks(GetEnvironmentVariableA("DLSSG_TO_XEFG_TWEAKS", setting, sizeof(setting)) ? setting[0] != '0'
-				: Plugin::options.tweaks.load());
+			const bool tweaks = !GetEnvironmentVariableA("DLSSG_TO_XEFG_TWEAKS", setting, sizeof(setting)) || setting[0] != '0';
+			SetQualityTweaks(tweaks);
+			SetPerformanceTweaks(tweaks);
+			SetTweak(Plugin::options.shareFlows, true, "DLSSG_TO_XEFG_SHARE_FLOWS");
+			SetTweak(Plugin::options.uiByAlpha, false, "DLSSG_TO_XEFG_UI_ALPHA");
+			SetTweak(Plugin::options.uiGlide, true, "DLSSG_TO_XEFG_UI_GLIDE");
 			if (GetEnvironmentVariableA("DLSSG_TO_XEFG_CM_FLOWS", setting, sizeof(setting)))
 				Plugin::options.cmFlows = setting[0] != '0';
-			if (GetEnvironmentVariableA("DLSSG_TO_XEFG_CLEAN_UI", setting, sizeof(setting)))
-				Plugin::options.cleanUi = setting[0] != '0';
 			if (GetEnvironmentVariableA("DLSSG_TO_XEFG_MODEL", setting, sizeof(setting)))
 				SetModel(atoi(setting));
 			if (GetEnvironmentVariableA("DLSSG_TO_XEFG_XMX_UPLOADS", setting, sizeof(setting)))
@@ -326,27 +334,46 @@ namespace
 							 "Recreates XeFG's context.");
 		}
 
-		const bool anyTweak = model.scaledFlows || model.smallInputs || model.sharpBlend;
-		bool tweaks = Plugin::options.tweaks;
-		api->Disabled(!anyTweak);
+		bool qualityTweaks = Plugin::options.qualityTweaks;
+		api->Disabled(!model.sharpBlend);
 
-		if (api->Checkbox("Tweaks", &tweaks))
+		if (api->Checkbox("Quality tweaks", &qualityTweaks))
 		{
-			SetTweaks(tweaks);
-			api->SetBool(self, "Tweaks", tweaks);
+			SetQualityTweaks(qualityTweaks);
+			api->SetBool(self, "QualityTweaks", qualityTweaks);
 		}
 
-		// The ones the running model has
-		std::string tweakList;
+		// Whether Cleaner UI can run is up to the game: by its HUDless image, or without one by the back buffer's alpha
+		const bool byAlpha = !Plugin::hudlessProvided && Plugin::options.uiByAlpha && Plugin::uiAlpha >= 0;
+		const std::string cleanUi = !Plugin::hudlessProvided && !Plugin::options.uiByAlpha ? "Not in this game, it gives no HUDless image to find the UI by, and UI by alpha is off."
+			: !Plugin::hudlessProvided && !byAlpha ? "Not in this game: it gives no HUDless image, and the back buffer's alpha doesn't tell the UI."
+			: !Plugin::options.uiInterpolation ? "Only for interpolated UI, turn on UI interpolation."
+			: Plugin::cleanUiRan && Plugin::hudlessShare == 0 ? "It found no UI yet: there's none now, or the game's HUDless image has it too."
+			: Plugin::cleanUiRan ? byAlpha ? "It ran in the last fake frame, the UI found by the back buffer's alpha." : "It ran in the last fake frame."
+			: Plugin::hudlessRejected ? std::format("Off for now, {}% of what moves differs from the {}: a menu, or a wrong image.", Plugin::hudlessShare.load(),
+				byAlpha ? "image made by the back buffer's alpha" : "game's HUDless image")
+			: !Plugin::options.halfInputs ? "It needs MVs smaller than the output, here that takes Performance tweaks."
+			: "It didn't run in the last fake frame.";
+		api->ItemTooltip(!model.sharpBlend ? notForModel.c_str() : std::format(
+			"Sharper motion: keeps the detail of moving textures. Slightly slower.\n"
+			"Cleaner UI: removes the faint copies of the UI that move along with the scene in fake frames. Slower.\n"
+			"  {}", cleanUi).c_str());
+		api->Disabled(false);
+
+		bool performanceTweaks = Plugin::options.performanceTweaks;
+		api->Disabled(!model.smallInputs);
+
+		if (api->Checkbox("Performance tweaks", &performanceTweaks))
+		{
+			SetPerformanceTweaks(performanceTweaks);
+			api->SetBool(self, "PerformanceTweaks", performanceTweaks);
+		}
+
+		std::string performance = "Lower res MVs and depth: half the output's, if upscaling less than 2x. Slightly faster, edges of\n"
+			"moving things are a little less accurate.";
 		if (model.scaledFlows)
-			tweakList += "Shared flow nets: fake frames reuse them. Faster at 3x and 4x.\n";
-		if (model.smallInputs)
-			tweakList += "Lower res MVs and depth: half the output's, if upscaling less than 2x. Slightly faster.\n";
-		if (model.sharpBlend)
-			tweakList += "Sharper motion: keeps the detail of moving textures. Slightly slower.\n";
-		if (anyTweak)
-			tweakList.pop_back();
-		api->ItemTooltip(anyTweak ? tweakList.c_str() : notForModel.c_str());
+			performance += "\nFake frames also share their flow nets at 3x and up, which is always on whatever this is set to.";
+		api->ItemTooltip(model.smallInputs ? performance.c_str() : notForModel.c_str());
 		api->Disabled(false);
 
 		// Without a HUDless image the UI is interpolated whatever the setting says
@@ -408,37 +435,52 @@ namespace
 
 		const bool sharp = Plugin::options.sharpBlend;
 		api->Disabled(!sharp);
-		OwnShadersCombo("Motion map", "MotionMap", Plugin::options.motionMap, Plugin::motionMapAuto, !sharp ? "Needs Tweaks"
+		OwnShadersCombo("Motion map", "MotionMap", Plugin::options.motionMap, Plugin::motionMapAuto, !sharp ? "Needs Quality tweaks"
 			: "Looks motion up once per motion vector instead of once per pixel, and skips XeFG's stored warps.\n"
 			  "10 to 16% faster on RDNA4 and RDNA3, not measured on other GPUs yet: compare the GPU time above.\n"
-			  "Only where the motion vectors are smaller than the output, which Tweaks makes them in most games.");
+			  "Only where the motion vectors are smaller than the output, which Performance tweaks makes them in\n"
+			  "most games.");
 		api->Disabled(false);
 		if (sharp)
 			api->TextDisabled(Plugin::motionMapRan ? "Last fake frame: with the motion map" : "Last fake frame: without the motion map");
 
-		// It cleans what "UI interpolation" makes, by the game's image without UI
-		const bool usable = sharp && Plugin::hudlessProvided && Plugin::options.uiInterpolation;
-		bool cleanUi = Plugin::options.cleanUi;
-		api->Disabled(!usable);
-
-		if (api->Checkbox("Cleaner UI", &cleanUi))
-		{
-			Plugin::options.cleanUi = cleanUi;
-			api->SetBool(self, "CleanUi", cleanUi);
-		}
-
-		api->ItemTooltip(!sharp ? "Needs Tweaks"
-			: !Plugin::hudlessProvided ? "This game gives no HUDless image to find the UI by"
-			: !Plugin::options.uiInterpolation ? "Only for interpolated UI, turn on UI interpolation"
-			: "Changes the image: removes the faint copies of the UI that move along with the scene in fake frames.\n"
-			  "Goes by the game's HUDless image. Runs the motion map too, whatever it's set to.");
-		api->Disabled(false);
-		if (usable && cleanUi)
-			api->TextDisabled(Plugin::cleanUiRan ? "Last fake frame: UI cleaned" : "Last fake frame: UI not cleaned");
-
 		OwnShadersCombo("RDNA4 shaders", "Rdna4Shaders", Plugin::options.rdna4Shaders, Plugin::rdna4,
 			"Two more shaders tuned on RDNA4. Slower on RDNA2 and RDNA3, not measured on other GPUs yet.\n"
 			"With the motion map on they change less. Recreates XeFG's context.");
+
+		// Cleaner UI without the game's HUDless image
+		const bool cleans = sharp && Plugin::options.cleanUi && Plugin::options.uiInterpolation && !Plugin::hudlessProvided;
+		bool uiByAlpha = Plugin::options.uiByAlpha, uiGlide = Plugin::options.uiGlide;
+		api->Disabled(!cleans);
+
+		if (api->Checkbox("UI by alpha", &uiByAlpha))
+		{
+			Plugin::options.uiByAlpha = uiByAlpha;
+			api->SetBool(self, "UiByAlpha", uiByAlpha);
+		}
+
+		api->ItemTooltip(Plugin::hudlessProvided ? "This game gives a HUDless image, Cleaner UI goes by that"
+			: !cleans ? "Needs Quality tweaks and UI interpolation"
+			: "Cleaner UI in games that give no HUDless image: the UI is found by the back buffer's alpha, where the\n"
+			  "engine leaves it there (Unreal Engine games, Crimson Desert). No faint copies of the UI moving along with\n"
+			  "the scene, and numbers that change are never a mix of two.\n"
+			  "About 20% more GPU time at 4X where it runs: compare the UI in motion and the GPU time above.");
+		if (cleans && uiByAlpha)
+			api->TextDisabled(Plugin::uiAlpha < 0 ? "The back buffer's alpha doesn't tell the UI here"
+				: Plugin::cleanUiRan ? "Last fake frame: UI found by alpha" : "Last fake frame: not used");
+
+		api->Disabled(!cleans || !uiByAlpha);
+
+		if (api->Checkbox("Gliding UI", &uiGlide))
+		{
+			Plugin::options.uiGlide = uiGlide;
+			api->SetBool(self, "UiGlide", uiGlide);
+		}
+
+		api->ItemTooltip("With UI by alpha: UI that moves on its own, like a compass or a marker, is put where it is at each\n"
+						 "fake frame's time. Off, it is as in the nearer real frame, or as XeFG made it.\n"
+						 "It can leave specks where it passes other UI: compare both.");
+		api->Disabled(false);
 	}
 
 	void DrawTab(void*)
@@ -469,12 +511,14 @@ extern "C" __declspec(dllexport) bool OptiPluginInit(const OptiPluginApi* optiAp
 	if (Plugin::options.model == 0 && !api->GetBool(self, "XmxNetwork", true))
 		Plugin::options.model = XeFGModels::Hlsl;
 	Plugin::options.cmFlows = api->GetBool(self, "CmFlows", Plugin::options.cmFlows);
-	// The older ShareFlows, HalfInputs and SharpBlend, a switch each, aren't read anymore
-	SetTweaks(api->GetBool(self, "Tweaks", Plugin::options.tweaks));
+	// Tweaks is the older switch for both. The ones before it, ShareFlows, HalfInputs and SharpBlend, and CleanUi aren't read anymore
+	SetQualityTweaks(api->GetBool(self, "QualityTweaks", api->GetBool(self, "Tweaks", Plugin::options.qualityTweaks)));
+	SetPerformanceTweaks(api->GetBool(self, "PerformanceTweaks", api->GetBool(self, "Tweaks", Plugin::options.performanceTweaks)));
 	Plugin::options.vkd3dVulkan = api->GetBool(self, "Vkd3dVulkan", Plugin::options.vkd3dVulkan);
 	Plugin::options.motionMap = std::clamp(api->GetInt(self, "MotionMap", Plugin::options.motionMap), -1, 1);
 	Plugin::options.rdna4Shaders = std::clamp(api->GetInt(self, "Rdna4Shaders", Plugin::options.rdna4Shaders), -1, 1);
-	Plugin::options.cleanUi = api->GetBool(self, "CleanUi", Plugin::options.cleanUi);
+	Plugin::options.uiByAlpha = api->GetBool(self, "UiByAlpha", Plugin::options.uiByAlpha);
+	Plugin::options.uiGlide = api->GetBool(self, "UiGlide", Plugin::options.uiGlide);
 	SetXmxUploads(api->GetInt(self, "XmxUploads", Plugin::options.xmxUploads));
 	Plugin::options.xmxTimeTest = api->GetBool(self, "XmxTimeTest", Plugin::options.xmxTimeTest);
 	// Wmma=false is the older AMD WMMA checkbox, off

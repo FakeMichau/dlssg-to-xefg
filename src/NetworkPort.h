@@ -61,6 +61,8 @@ namespace NetworkPort
 		ID3D12Resource* older = nullptr;
 		ID3D12Resource* newer = nullptr;
 		bool first = true; // of the pair's evaluations
+		bool made = false; // they aren't the game's: FrameGenerator made them of the back buffers' alpha,
+		uint32_t base = 0; // which is this where there's no interface, of 255
 	};
 	void Begin(ID3D12GraphicsCommandList* list, WaveMatrix::Path path, float time, Pair pair = {}, bool paddedSplat = false,
 		bool sharp = false, Bare bare = {});

@@ -554,6 +554,8 @@ namespace
 		Part coarse, refine, unet;
 		ComPtr<ID3D12Resource> motionMap; // XeFGMotionMap.hlsl's
 		ComPtr<ID3D12Resource> uiMask;    // XeFGUiMask.hlsl's, of the pair being recorded once uiMasked
+		ComPtr<ID3D12Resource> uiCheck, uiCheckReadback; // and whether the image without interface is of use, for all pairs
+		const volatile uint32_t* uiChecked = nullptr;    // the latter, mapped
 		bool uiMasked = false;
 		ComPtr<ID3D12DescriptorHeap> bareHeap; // the views of Recording::bare
 		uint32_t bareNext = 0;
@@ -2399,6 +2401,48 @@ namespace
 		return Result::Done;
 	}
 
+	// check in XeFGUiMask.hlsl: the third to the fifth are what ReportUiCheck reads
+	constexpr uint32_t UiCheckWords = 6;
+
+	bool CreateUiCheck()
+	{
+		if (port.uiChecked)
+			return true;
+
+		const D3D12_HEAP_PROPERTIES heap{ D3D12_HEAP_TYPE_READBACK };
+		const D3D12_RESOURCE_DESC desc{ D3D12_RESOURCE_DIMENSION_BUFFER, 0, UiCheckWords * 4, 1, 1, 1, DXGI_FORMAT_UNKNOWN, { 1, 0 },
+			D3D12_TEXTURE_LAYOUT_ROW_MAJOR };
+		void* mapped = nullptr;
+		port.uiCheck = CreateBuffer(UiCheckWords * 4);
+		if (!port.uiCheck || FAILED(port.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+			D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&port.uiCheckReadback))) ||
+			FAILED(port.uiCheckReadback->Map(0, nullptr, &mapped)))
+			return false;
+
+		port.uiChecked = static_cast<const volatile uint32_t*>(mapped);
+		return true;
+	}
+
+	// Says whether the GPU takes the game's image without interface, which it decides itself for the very pair of frames
+	// made: it's one the dll made itself, of the back buffer's alpha
+	void ReportUiCheck(bool made)
+	{
+		// A wait of one pair is a flash, or a cut: not worth a word
+		const uint32_t wait = port.uiChecked[2] > 1, share = port.uiChecked[3];
+		Plugin::hudlessShare = port.uiChecked[4] ? int32_t(share) : -1;
+		if (Plugin::hudlessRejected.exchange(wait != 0) == (wait != 0))
+			return;
+		if (wait && made)
+			Log::Info("Cleaner UI: the image made by the back buffer's alpha isn't used for now, {}% of what moves is UI by it. A menu "
+				"covers the screen, or the alpha is something else there", share);
+		else if (wait)
+			Log::Info("Cleaner UI: the game's HUDless image isn't used for now, it differs from the frame in {}% of what moves. A menu "
+				"covers the screen, or it's another frame's or from before the game's last effects", share);
+		else
+			Log::Info("Cleaner UI: the {} is used again, it differs from the frame in {}% of what moves",
+				made ? "image made by the back buffer's alpha" : "game's HUDless image", share);
+	}
+
 	// Cleaner UI: a second pass over the sharp blend's output, where there's interface (SharpBlend.hlsl's CLEAN). The
 	// views of the two images without it are in XeFG's heap (WaveMatrix::Room). On D3D12OnVk a table can point into any
 	bool RecordClean(Recording& r, const Capture& blend)
@@ -2412,7 +2456,10 @@ namespace
 
 		const bool onVk = D3D12OnVk::IsDevice(device.Get());
 		const Blob kernel = HalfFloats(device.Get()) ? B(SharpBlendCleanHalf) : B(SharpBlendClean);
-		if (!Ready(device.Get(), { B(XeFGUiMask), B(XeFGUiMaskGrow), kernel }))
+		// The dll's own images have passes of their own
+		if (!Ready(device.Get(), r.bare.made
+			? std::vector<Blob>{ B(XeFGUiMask), B(XeFGUiMaskCheck), B(XeFGUiMaskGoes), B(XeFGUiMaskSpread), B(XeFGUiMaskNear), kernel }
+			: std::vector<Blob>{ B(XeFGUiMask), B(XeFGUiMaskCheck), B(XeFGUiMaskStays), B(XeFGUiMaskNear), kernel }))
 			return false;
 
 		constexpr uint32_t Slots = WaveMatrix::RoomSize / 2;
@@ -2444,10 +2491,16 @@ namespace
 			device->CreateShaderResourceView(image, &view, cpu);
 		}
 
-		const auto constants = BlendConstants(r, blend);
+		auto constants = BlendConstants(r, blend);
+		// These passes have no use for XeFG's UI mode. Instead: 1 if the images are the dll's own, whose alpha is where the UI
+		// is, 2 if what moves on its own in them is to be found, and from the 8th bit the back buffer's alpha without UI
+		const uint32_t made = r.bare.made;
+		constants[36] = made ? 1 | (Plugin::options.uiGlide ? 2 : 0) | r.bare.base << 8 : 0;
 		const uint32_t width = constants[0], height = constants[1];
 		const uint32_t columns = (width + 7) / 8, rows = (height + 7) / 8;
-		const uint64_t size = uint64_t(columns) * rows * 2 * 4;
+		// Six words a cell: its bits, those of the cells around it too, where its interface goes, where it or that of the
+		// cells around it does, and twice what the tiles say (XeFGUiMask.hlsl)
+		const uint64_t size = uint64_t(columns) * rows * 6 * 4;
 		if (!port.uiMask || port.uiMask->GetDesc().Width < size)
 		{
 			if (port.uiMask)
@@ -2458,22 +2511,68 @@ namespace
 				return false;
 		}
 
+		if (!CreateUiCheck())
+			return false;
+
 		if (!port.uiMasked)
 		{
+			ReportUiCheck(made);
 			Use(r.list, K(XeFGUiMask));
 			setConstants(r.list, 0, 2, constants.data(), 0);
+			setConstants(r.list, 0, 1, &made, 2);
 			setTable(r.list, 1, Descriptor(r.stem, Srv, 2));
 			setTable(r.list, 2, Descriptor(r.stem, Srv, 3));
 			setTable(r.list, 3, bare[0]);
 			setTable(r.list, 4, bare[1]);
 			setUav(r.list, 5, port.uiMask->GetGPUVirtualAddress());
+			setUav(r.list, 6, port.uiCheck->GetGPUVirtualAddress());
 			dispatch(r.list, columns, rows, 1);
 			UavBarrier(r.list);
-			Use(r.list, K(XeFGUiMaskGrow));
+			Use(r.list, K(XeFGUiMaskCheck));
 			setConstants(r.list, 0, 2, constants.data(), 0);
 			setUav(r.list, 1, port.uiMask->GetGPUVirtualAddress());
+			setUav(r.list, 2, port.uiCheck->GetGPUVirtualAddress());
+			dispatch(r.list, 1, 1, 1);
+			UavBarrier(r.list);
+			// What changes in its place. In the dll's own image: what doesn't, and where it goes
+			Use(r.list, made ? K(XeFGUiMaskGoes) : K(XeFGUiMaskStays));
+			setConstants(r.list, 0, UINT(constants.size()), constants.data(), 0);
+			setTable(r.list, 1, Descriptor(r.stem, Srv, 2));
+			setTable(r.list, 2, Descriptor(r.stem, Srv, 3));
+			setTable(r.list, 3, bare[0]);
+			setTable(r.list, 4, bare[1]);
+			setTable(r.list, 5, Descriptor(r.stem, Srv, 0));
+			setUav(r.list, 6, port.uiMask->GetGPUVirtualAddress());
+			setUav(r.list, 7, port.uiCheck->GetGPUVirtualAddress());
+			setUav(r.list, 8, port.motionMap->GetGPUVirtualAddress());
+			dispatch(r.list, (width + 15) / 16, (height + 15) / 16, 1);
+
+			// and its tiles agree on that, thing by thing
+			for (uint32_t turn = 0; made && turn < 3; turn++)
+			{
+				const uint32_t spread[4] = { width, height, turn, turn == 2 };
+				UavBarrier(r.list);
+				Use(r.list, K(XeFGUiMaskSpread));
+				setConstants(r.list, 0, 4, spread, 0);
+				setUav(r.list, 1, port.uiMask->GetGPUVirtualAddress());
+				setUav(r.list, 2, port.uiCheck->GetGPUVirtualAddress());
+				dispatch(r.list, ((width + 15) / 16 + 7) / 8, ((height + 15) / 16 + 7) / 8, 1);
+			}
+			UavBarrier(r.list);
+			Use(r.list, K(XeFGUiMaskNear));
+			setConstants(r.list, 0, 2, constants.data(), 0);
+			setUav(r.list, 1, port.uiMask->GetGPUVirtualAddress());
+			setUav(r.list, 2, port.uiCheck->GetGPUVirtualAddress());
 			dispatch(r.list, (columns + 7) / 8, (rows + 7) / 8, 1);
 			port.uiMasked = true;
+
+			// For ReportUiCheck, some frames later
+			D3D12_RESOURCE_BARRIER b{ D3D12_RESOURCE_BARRIER_TYPE_TRANSITION };
+			b.Transition = { port.uiCheck.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE };
+			barrier(r.list, 1, &b);
+			r.list->CopyBufferRegion(port.uiCheckReadback.Get(), 0, port.uiCheck.Get(), 0, UiCheckWords * 4);
+			std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+			barrier(r.list, 1, &b);
 		}
 		UavBarrier(r.list);
 
@@ -2487,7 +2586,7 @@ namespace
 		setUav(r.list, 13, port.motionMap->GetGPUVirtualAddress());
 		setUav(r.list, 14, port.uiMask->GetGPUVirtualAddress());
 		dispatch(r.list, (width + 15) / 16, (height + 15) / 16, 1);
-		return true;
+		return !Plugin::hudlessRejected;
 	}
 
 	// True for a dispatch of the flow nets that is left out. In the evaluation that runs them it only counts them

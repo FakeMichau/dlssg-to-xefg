@@ -33,8 +33,13 @@
 // CLEAN 1: "Cleaner UI", MAP and WHOLE, a second pass over the blend's output for games that give an image without interface
 // (the HUD-less color) while the interface is interpolated with the scene. previous and next are those images: where there's
 // interface in reach the scene is blended again without it, so that none is carried along, and the interface that is the same
-// in both real frames goes over it in its place. What changes or moves stays as the network made it. The idea and how the
-// interface is taken off what shows through it are from Valarck's fork
+// in both real frames goes over it in its place. What changes in its place, as a number, is as in the nearer real frame, since
+// both would make another number (XeFGUiMask.hlsl's Stays). What moves stays as the network made it. The idea and how the
+// interface is taken off what shows through it are from Valarck's fork.
+// Where the game gives no such image the dll makes one (UiBare.hlsl, made): its alpha says where the interface is, all of
+// it fixed to the screen and opaque. So nothing shows through, and whatever isn't the same in both frames is as in the nearer
+// one. But for what goes somewhere on its own, a compass turning over a scene that goes another way: that is put where it is
+// at the frame's time, each frame's taken along its way there (XeFGUiMask.hlsl's Glides)
 
 #ifndef MAP
 #define MAP 0
@@ -72,7 +77,12 @@ cbuffer Constants : register(b0)
 	uint sameSize;      // the motion vectors have the output's size
 	int2 backBase, uiBase;
 	int2 hudlessBase;
+#if CLEAN
+	uint made;          // previous and next are UiBare.hlsl's, not the game's: their alpha says where the interface is. From its
+	                    // 8th bit: the shown frames' alpha where there's none, of 255
+#else
 	uint uiMode;
+#endif
 #if MAP
 	uint flowWidth;     // in this order none of the pairs lies across two of the buffer's vectors, where HLSL would pad
 	uint2 flowSize, flowOutput;
@@ -336,13 +346,25 @@ uint UiNear(float2 position)
 	return mask.Load((cells.x * (cells.y + cell.y) + cell.x) << 2);
 }
 
+static const uint Stays = 8;  // XeFGUiMask.hlsl's: what differs changes in its place
+static const uint Moves = 32; // in the dll's own image: or goes with the scene, here or next to it, and is the network's
+
+// Where the interface of a cell, or of one next to it, goes on its own from the previous frame to the next. 0: nowhere
+uint Goes(float2 position)
+{
+	const uint2 cells = (size + 7) / 8, cell = uint2(clamp(int2(position), 0, int2(size) - 1)) / 8;
+	return mask.Load((cells.x * (3 * cells.y + cell.y) + cell.x) << 2);
+}
+
+float2 GlideWay(uint code) { return float2(int2(uint2(code << 20, code << 8)) >> 20) / 8.0; }
+
 // Whether what a warp finds in a frame at position is interface that goes along with the scene, a name over a car: the other
 // frame has none there. bit: the other frame's
 bool Follows(Texture2D<float4> shown, Texture2D<float4> bare, float2 position, float2 frameTexel, uint bit)
 {
 	// Clearly, or what hardly differs would come and go from quad to quad
 	return Most(abs(shown.SampleLevel(linearClamp, position * frameTexel, 0).rgb - bare.SampleLevel(linearClamp, position * frameTexel, 0).rgb)) > 0.05 &&
-		!(UiNear(position) & bit);
+		!(UiNear(position) & (bit | Stays));
 }
 
 // The most of the scene that can show through the interface: what it adds is neither less than nothing nor more than it hides
@@ -362,6 +384,20 @@ float3 Over(float3 shownA, float3 bareA, float3 shownB, float3 bareB, float3 sce
 	const float3 farA = scene - bareA, farB = scene - bareB;
 	const float a = dot(farA, farA) + 1e-5, b = dot(farB, farB) + 1e-5;
 	return saturate(lerp(overA, overB, a / (a + b)) + through * scene);
+}
+
+// How much of what is behind shows through the interface of one frame, by the detail of a quad: how much of what changes from a
+// pixel to the next does so in the shown frame too
+float ThroughOne(float3 shown[4], float3 bare[4], float top)
+{
+	const float3 meanShown = (shown[0] + shown[1] + shown[2] + shown[3]) / 4.0, meanBare = (bare[0] + bare[1] + bare[2] + bare[3]) / 4.0;
+	float product = 0, square = 0;
+	[unroll] for (uint i = 0; i < 4; i++)
+	{
+		product += dot(shown[i] - meanShown, bare[i] - meanBare);
+		square += dot(bare[i] - meanBare, bare[i] - meanBare);
+	}
+	return clamp((top * 0.0004 + product) / (0.0004 + square), 0.0, top);
 }
 #endif
 
@@ -581,29 +617,37 @@ void main(uint3 id : SV_DispatchThreadID)
 	}
 
 #if CLEAN
-	const bool follows = Follows(shown0, previous, took.xy, previousTexel, 2) || Follows(shown1, next, took.zw, nextTexel, 1) ||
+	// In the dll's own image the tiles say so
+	const bool follows = made ? (uiHere & Moves) != 0 : Follows(shown0, previous, took.xy, previousTexel, 2) ||
+		Follows(shown1, next, took.zw, nextTexel, 1) ||
 		(flowUsed && (Follows(shown0, previous, tookFlow.xy, previousTexel, 2) || Follows(shown1, next, tookFlow.zw, nextTexel, 1)));
 
 	// How much shows through the interface: by what the shown pixels change and what the scene behind them does, over the quad.
 	// If that hardly changes, the most that can
 	float3 bareA[4], bareB[4], shownA[4], shownB[4];
-	bool hasA[4], hasB[4];
+	bool hasA[4], hasB[4], veiled[4];
 	float top[4], products = 0, squares = 0, tops = 0, both = 0;
+	// More alpha than this is something over the scene. UiBare.hlsl doesn't take all of that for interface: a panel that
+	// only dims the scene stays in its image, as do things that go with the scene
+	const float veil = made ? float(made >> 8) / 255.0 + 0.002 : 2.0;
 
 	[unroll] for (i = 0; i < 4; i++)
 	{
 		const int3 p = int3(min(corner + int2(i & 1, i >> 1), int2(size) - 1), 0);
-		bareA[i] = previous.Load(p).rgb;
-		bareB[i] = next.Load(p).rgb;
-		shownA[i] = shown0.Load(p).rgb;
-		shownB[i] = shown1.Load(p).rgb;
+		const float4 a = previous.Load(p), b = next.Load(p), sa = shown0.Load(p), sb = shown1.Load(p);
+		bareA[i] = a.rgb;
+		bareB[i] = b.rgb;
+		shownA[i] = sa.rgb;
+		shownB[i] = sb.rgb;
+		hasA[i] = Covered(sa, a, made);
+		hasB[i] = Covered(sb, b, made);
+		veiled[i] = sa.a > veil || sb.a > veil;
 	}
 
 	[unroll] for (i = 0; i < 4; i++)
 	{
-		hasA[i] = Apart(shownA[i], bareA[i]);
-		hasB[i] = Apart(shownB[i], bareB[i]);
-		top[i] = saturate(min(Through(shownA[i], bareA[i]), Through(shownB[i], bareB[i])));
+		// UiBare.hlsl's interface lets nothing through
+		top[i] = made ? 0.0 : saturate(min(Through(shownA[i], bareA[i]), Through(shownB[i], bareB[i])));
 
 		if (hasA[i] && hasB[i])
 		{
@@ -616,6 +660,78 @@ void main(uint3 id : SV_DispatchThreadID)
 	}
 
 	const float through = (tops * 0.0004 + products) / (both * 0.0004 + squares + 1e-9);
+	// In the dll's own image all that differs between the frames changes in its place, as in the nearer one, but what the
+	// network moves
+	const uint word = mask.Load((uint(corner.y) / 8 * ((size.x + 7) / 8) + uint(corner.x) / 8) << 2);
+	const bool stays = made ? !(word & Moves) : (word & Stays) != 0;
+
+	// But for what goes somewhere on its own. A pixel has what the two frames have on the way that ends here at this time,
+	// and not what left it or is yet to come
+	const uint goes = Goes(float2(corner));
+	bool placed[4] = { false, false, false, false };
+	float3 put[4];
+
+	[branch] if (goes)
+	{
+		const float2 way = GlideWay(goes);
+
+		[unroll] for (i = 0; i < 4; i++)
+		{
+			const float2 here = float2(corner + int2(i & 1, i >> 1)) + 0.5;
+			const float2 fromA = (here - time * way) * previousTexel, fromB = (here + (1.0 - time) * way) * nextTexel;
+			const float inA = previous.SampleLevel(linearClamp, fromA, 0).a, inB = next.SampleLevel(linearClamp, fromB, 0).a;
+			put[i] = color[i];
+
+			[branch] if (inA > 0.0 || inB > 0.0)
+			{
+				// What a frame has in the same place as the other went nowhere. An edge is the same whatever shows through
+				const float3 a = shown0.SampleLevel(linearClamp, fromA, 0).rgb, b = shown1.SampleLevel(linearClamp, fromB, 0).rgb;
+				const bool stillA = inA <= 0.0 || (next.SampleLevel(linearClamp, fromA, 0).a > 0.0 &&
+					(abs(inA - 2.0 / 3.0) < 0.17 || Most(abs(a - shown1.SampleLevel(linearClamp, fromA, 0).rgb)) < 0.03));
+				const bool stillB = inB <= 0.0 || (previous.SampleLevel(linearClamp, fromB, 0).a > 0.0 &&
+					(abs(inB - 2.0 / 3.0) < 0.17 || Most(abs(b - shown0.SampleLevel(linearClamp, fromB, 0).rgb)) < 0.03));
+
+				// It is as the nearer frame has it, which may have it turned another way, and where the two are the same,
+				// both. Where the nearer one's went nowhere only if that is because all of it is one color
+				const bool alike = inA > 0.0 && inB > 0.0 && Most(abs(a - b)) < 0.2;
+				if ((time < 0.5 ? inA : inB) > 0.0 && (!(time < 0.5 ? stillA : stillB) || (alike && !(stillA && stillB))))
+				{
+					placed[i] = true;
+					put[i] = alike ? lerp(a, b, time) : time < 0.5 ? a : b;
+					continue;
+				}
+			}
+
+			if (Most(abs(shownA[i] - shownB[i])) < 0.03)
+				continue;
+
+			// What a frame has here that the other has at the end of the way has left, or is yet to come: the pixel is as
+			// the other frame has it, if that has interface which stays, and the scene's otherwise
+			bool leaves = false, comes = false;
+			[unroll] for (uint tap = 0; tap < 9; tap++)
+			{
+				// About there: it may have turned on its way
+				static const float2 Taps[9] = { float2(0, 0), float2(3, 0), float2(-3, 0), float2(0, 3), float2(0, -3), float2(7, 0),
+					float2(-7, 0), float2(0, 7), float2(0, -7) };
+				leaves = leaves || (hasA[i] && next.SampleLevel(linearClamp, (here + way + Taps[tap]) * nextTexel, 0).a > 0.0);
+				comes = comes || (hasB[i] && previous.SampleLevel(linearClamp, (here - way + Taps[tap]) * previousTexel, 0).a > 0.0);
+			}
+
+			if (leaves != comes)
+			{
+				placed[i] = true;
+				if (leaves ? hasB[i] : hasA[i])
+					put[i] = leaves ? shownB[i] : shownA[i];
+			}
+		}
+	}
+
+	[unroll] for (i = 0; i < 4; i++)
+	{
+		const int2 p = corner + int2(i & 1, i >> 1);
+		if (placed[i] && all(uint2(p) < size))
+			output[p + outBase] = float4(put[i], 1.0);
+	}
 
 	[unroll] for (i = 0; i < 4; i++)
 	{
@@ -623,18 +739,35 @@ void main(uint3 id : SV_DispatchThreadID)
 		if (any(uint2(p) >= size))
 			continue;
 
+		if (placed[i])
+			continue;
+
+		// The scene again, without what went along. Not where something of the dll's own image that isn't its interface is
+		// over it: that would be taken along as scene, and the network keeps it in its place
 		if (!hasA[i] && !hasB[i])
 		{
-			if (!follows)
+			if (!follows && !veiled[i])
 				output[p + outBase] = float4(color[i], 1.0);
+			continue;
 		}
-		else if (hasA[i] && hasB[i])
+
+		float alike = 0;
+		float3 over = 0;
+		if (hasA[i] && hasB[i])
+			over = Over(shownA[i], bareA[i], shownB[i], bareB[i], color[i], clamp(through, 0.0, top[i]), alike);
+
+		[branch] if (stays && alike < 1.0)
 		{
-			float alike;
-			const float3 over = Over(shownA[i], bareA[i], shownB[i], bareB[i], color[i], clamp(through, 0.0, top[i]), alike);
-			if (alike > 0.0)
-				output[p + outBase] = float4(over, 1.0);
+			// The scene with each frame's interface. What hardly differs goes from one to the other, as what fades
+			const float throughA = made ? 0.0 : ThroughOne(shownA, bareA, saturate(Through(shownA[i], bareA[i])));
+			const float throughB = made ? 0.0 : ThroughOne(shownB, bareB, saturate(Through(shownB[i], bareB[i])));
+			const float3 withA = hasA[i] ? saturate(shownA[i] + throughA * (color[i] - bareA[i])) : float3(color[i]);
+			const float3 withB = hasB[i] ? saturate(shownB[i] + throughB * (color[i] - bareB[i])) : float3(color[i]);
+			const float nearer = lerp(time, step(0.5, time), Linear(0.1, 0.25, Most(abs(withB - withA))));
+			output[p + outBase] = float4(lerp(lerp(withA, withB, nearer), over, alike), 1.0);
 		}
+		else if (alike > 0.0)
+			output[p + outBase] = float4(over, 1.0);
 	}
 #else
 	[unroll] for (i = 0; i < 4; i++)
