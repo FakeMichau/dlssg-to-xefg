@@ -95,6 +95,8 @@ namespace
 				: Plugin::options.tweaks.load());
 			if (GetEnvironmentVariableA("DLSSG_TO_XEFG_CM_FLOWS", setting, sizeof(setting)))
 				Plugin::options.cmFlows = setting[0] != '0';
+			if (GetEnvironmentVariableA("DLSSG_TO_XEFG_CLEAN_UI", setting, sizeof(setting)))
+				Plugin::options.cleanUi = setting[0] != '0';
 			if (GetEnvironmentVariableA("DLSSG_TO_XEFG_MODEL", setting, sizeof(setting)))
 				SetModel(atoi(setting));
 			if (GetEnvironmentVariableA("DLSSG_TO_XEFG_XMX_UPLOADS", setting, sizeof(setting)))
@@ -373,10 +375,77 @@ namespace
 		api->ItemTooltip("XeFG draws debug lines into the frames it generated. Not saved.");
 	}
 
+	// One of the shaders that Auto only runs where they were measured
+	void OwnShadersCombo(const char* label, const char* key, std::atomic<int32_t>& option, const char* tooltip)
+	{
+		constexpr int32_t Values[] = { Plugin::Options::Auto, Plugin::Options::On, Plugin::Options::Off };
+		const char* const items[] = { Plugin::rdna4 ? "Auto (on for this GPU)" : "Auto (off for this GPU)", "On", "Off" };
+		constexpr bool Enabled[std::size(Values)]{};
+		auto item = int32_t(std::ranges::find(Values, option.load()) - Values);
+
+		if (api->Combo(label, &item, items, int32_t(std::size(items)), Enabled))
+		{
+			option = Values[item];
+			api->SetInt(self, key, Values[item]);
+		}
+
+		api->ItemTooltip(tooltip);
+	}
+
+	// What needs trying on more GPUs and games
+	void DrawTesting()
+	{
+		int32_t running;
+		{
+			std::scoped_lock lock(mutex);
+			running = status.model;
+		}
+		if (!XeFGModels::Get(running).sharpBlend)
+			return;
+
+		api->Section("Please test");
+		api->Text("Compare the GPU time above, and the image");
+
+		const bool sharp = Plugin::options.sharpBlend;
+		api->Disabled(!sharp);
+		OwnShadersCombo("Motion map", "MotionMap", Plugin::options.motionMap, !sharp ? "Needs Tweaks"
+			: "Looks motion up once per motion vector instead of once per pixel, and skips XeFG's stored warps.\n"
+			  "10 to 16% faster at 4x on RDNA4, not measured on other GPUs yet: compare the GPU time above.\n"
+			  "Only where the motion vectors are smaller than the output, which Tweaks makes them in most games.");
+		api->Disabled(false);
+		if (sharp)
+			api->TextDisabled(Plugin::motionMapRan ? "Last fake frame: with the motion map" : "Last fake frame: without the motion map");
+
+		// It cleans what "UI interpolation" makes, by the game's image without UI
+		const bool usable = sharp && Plugin::hudlessProvided && Plugin::options.uiInterpolation;
+		bool cleanUi = Plugin::options.cleanUi;
+		api->Disabled(!usable);
+
+		if (api->Checkbox("Cleaner UI", &cleanUi))
+		{
+			Plugin::options.cleanUi = cleanUi;
+			api->SetBool(self, "CleanUi", cleanUi);
+		}
+
+		api->ItemTooltip(!sharp ? "Needs Tweaks"
+			: !Plugin::hudlessProvided ? "This game gives no HUDless image to find the UI by"
+			: !Plugin::options.uiInterpolation ? "Only for interpolated UI, turn on UI interpolation"
+			: "Changes the image: removes the faint copies of the UI that move along with the scene in fake frames.\n"
+			  "Goes by the game's HUDless image. Runs the motion map too, whatever it's set to.");
+		api->Disabled(false);
+		if (usable && cleanUi)
+			api->TextDisabled(Plugin::cleanUiRan ? "Last fake frame: UI cleaned" : "Last fake frame: UI not cleaned");
+
+		OwnShadersCombo("RDNA4 shaders", "Rdna4Shaders", Plugin::options.rdna4Shaders,
+			"Two more shaders tuned on RDNA4. Slower on RDNA2, not measured on other GPUs yet.\n"
+			"With the motion map on they change less. Recreates XeFG's context.");
+	}
+
 	void DrawTab(void*)
 	{
 		DrawStatus();
 		DrawSettings();
+		DrawTesting();
 	}
 } // namespace
 
@@ -403,6 +472,9 @@ extern "C" __declspec(dllexport) bool OptiPluginInit(const OptiPluginApi* optiAp
 	// The older ShareFlows, HalfInputs and SharpBlend, a switch each, aren't read anymore
 	SetTweaks(api->GetBool(self, "Tweaks", Plugin::options.tweaks));
 	Plugin::options.vkd3dVulkan = api->GetBool(self, "Vkd3dVulkan", Plugin::options.vkd3dVulkan);
+	Plugin::options.motionMap = std::clamp(api->GetInt(self, "MotionMap", Plugin::options.motionMap), -1, 1);
+	Plugin::options.rdna4Shaders = std::clamp(api->GetInt(self, "Rdna4Shaders", Plugin::options.rdna4Shaders), -1, 1);
+	Plugin::options.cleanUi = api->GetBool(self, "CleanUi", Plugin::options.cleanUi);
 	SetXmxUploads(api->GetInt(self, "XmxUploads", Plugin::options.xmxUploads));
 	Plugin::options.xmxTimeTest = api->GetBool(self, "XmxTimeTest", Plugin::options.xmxTimeTest);
 	// Wmma=false is the older AMD WMMA checkbox, off

@@ -49,6 +49,7 @@ private:
 		uint32_t uiMode = XEFGD_UI_MODE_AUTO;
 		int32_t model = 0;
 		WaveMatrix::Path waveMatrix = WaveMatrix::Path::None; // int8 wave matrices for the default network
+		int32_t rdna4Shaders = -1; // the setting: the stem is picked when XeFG creates its pipelines
 
 		bool operator==(const Settings&) const = default;
 	};
@@ -60,12 +61,15 @@ private:
 		ComPtr<ID3D12Resource> hudless;
 		ComPtr<ID3D12Resource> depth;
 		ComPtr<ID3D12Resource> mvecs;
+		// The HUDless color for Cleaner UI, while the UI is interpolated and XeFG doesn't get it
+		ComPtr<ID3D12Resource> bare;
+		bool bareValid = false;
 		// The game's own 16-bit HDR colors where the two above are HDR10 ones, only where they're needed (CaptureColor)
 		ComPtr<ID3D12Resource> exactBackbuffer;
 		ComPtr<ID3D12Resource> exactHudless;
 		xefgd_frame_t data{};
 		bool valid = false;
-		bool halved = false;    // depth and mvecs are ones of half the output's size CaptureHalf wrote
+		bool resized = false;   // depth and mvecs are ones CaptureInputs wrote
 		bool padSplat = false;  // XeFG's motion vector splat is recorded as the dll's padded one
 	};
 
@@ -136,9 +140,10 @@ private:
 	bool CaptureColor(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* source, D3D12_RESOURCE_STATES sourceState,
 		xefgd_2d_t base, ComPtr<ID3D12Resource>& copy, ComPtr<ID3D12Resource>& exact, bool keepExact);
 	bool WriteOutput(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* output, ID3D12Resource* generated);
-	bool HalfUsable(ID3D12Resource* depth, ID3D12Resource* mvecs, const xefgd_frame_t& data) const;
-	bool CaptureHalf(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* depth, ID3D12Resource* mvecs, bool depthInverted,
-		Frame& frame);
+	Pass& InputsPass(ID3D12Resource* depth);
+	bool HalfUsable(ID3D12Resource* depth, ID3D12Resource* mvecs, const xefgd_frame_t& data);
+	bool CaptureInputs(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* depth, ID3D12Resource* mvecs, bool depthInverted,
+		xefgd_2d_t size, Frame& frame);
 	InterpolateResult Interpolate(ID3D12GraphicsCommandList* cmdList, D3D12_RESOURCE_DESC outputDesc,
 		uint32_t frameIndex, uint32_t frameCount, float time);
 
@@ -148,6 +153,7 @@ private:
 	Bar bar;
 	// Depth and motion vectors to half the output's size (shaders/HalfInputs.hlsl), once per real frame
 	Pass halfPass{ 16 };
+	Pass halfUintPass{ 16 }; // for a depth of integers that are the floats' bits
 	// 16-bit HDR to HDR10 and back (shaders/HdrConvert.hlsl), up to 7 times per real frame
 	Pass hdrPass{ 128 };
 	GpuTimer timer;

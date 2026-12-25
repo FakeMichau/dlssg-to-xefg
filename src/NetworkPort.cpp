@@ -1,4 +1,5 @@
 #include "NetworkPort.h"
+#include "Plugin.h"
 #include "BarrierHook.h"
 #include "D3D12OnVk.h"
 #include "D3D12Vtables.h"
@@ -46,7 +47,10 @@
 #include "shaders/XeFGSplatPadded.h"
 #include "shaders/XeFGSplatPaddedCm.h"
 #include "shaders/XeFGSplatPaddedInverted.h"
+#include "shaders/XeFGMotionMap.h"
 #include "shaders/XeFGStem.h"
+#include "shaders/XeFGStemMap.h"
+#include "shaders/XeFGUiMask.h"
 
 #include <Windows.h>
 #include <wrl/client.h>
@@ -55,6 +59,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cmath>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -172,30 +177,36 @@ namespace
 		size_t size;
 		uint64_t hash;
 		std::span<const uint8_t> own;
+		bool low = false, inverted = false; // depth and motion vectors smaller than the output, depth 1 is near
 	};
 
 	constexpr StemShader StemShaders[] = {
 		{ 38704, 0x3a472f124f694e8a, XeFGStem },
 		{ 38888, 0x237a19e6b6f21bfc, XeFGStemTen }, // for 10-bit outputs
 		// For depth and motion vectors smaller than the output, by the depth's direction
-		{ 41888, 0x34de9edabd9d6241, XeFGStemLow },
-		{ 41888, 0x0e500914f10bb805, XeFGStemLowInverted },
-		{ 42068, 0xeb22e9f2b50412ad, XeFGStemLowTen },
-		{ 42068, 0x650b97d5a03a5927, XeFGStemLowTenInverted },
+		{ 41888, 0x34de9edabd9d6241, XeFGStemLow, true },
+		{ 41888, 0x0e500914f10bb805, XeFGStemLowInverted, true, true },
+		{ 42068, 0xeb22e9f2b50412ad, XeFGStemLowTen, true },
+		{ 42068, 0x650b97d5a03a5927, XeFGStemLowTenInverted, true, true },
 	};
 
-	// Whether device runs XeFGStem.hlsl and PortUNetUp's QUAD kernels. They take about a fifth and a third less time than
-	// what they replace on RDNA4 (RX 9070 XT), but 18 and 40% more on RDNA2 (RX 6700M). Other GPUs keep the old ones until
-	// somebody measures them there. variable, 0 or 1, decides for any GPU
-	bool ForRdna4(ID3D12Device* device, const char* variable)
+	// What Auto is on device for XeFGStem.hlsl, the motion map (XeFGMotionMap.hlsl) and PortUNetUp's QUAD kernels. The first and the
+	// last take about a fifth and a third less time than what they replace on RDNA4 (RX 9070 XT), but 18 and 40% more on
+	// RDNA2 (RX 6700M). Other GPUs keep the old ones until somebody measures them there: the tab has a setting for each
+	bool IsRdna4(ID3D12Device* device)
+	{
+		// Navi 48 and 44
+		const uint32_t ids = RealVendor::PciIds(device), id = ids & 0xFFFF;
+		return Plugin::rdna4 = ids >> 16 == RealVendor::Amd && ((id >= 0x7550 && id <= 0x755F) || (id >= 0x7590 && id <= 0x759F));
+	}
+
+	// Whether to run them by one of those settings. variable, 0 or 1, decides for all of them, to compare
+	bool OwnShaders(int32_t option, bool rdna4, const char* variable)
 	{
 		char setting[8]{};
 		if (GetEnvironmentVariableA(variable, setting, sizeof(setting)))
 			return setting[0] != '0';
-
-		// Navi 48 and 44
-		const uint32_t ids = RealVendor::PciIds(device), id = ids & 0xFFFF;
-		return ids >> 16 == RealVendor::Amd && ((id >= 0x7550 && id <= 0x755F) || (id >= 0x7590 && id <= 0x759F));
+		return option == Plugin::Options::Auto ? rdna4 : option == Plugin::Options::On;
 	}
 
 	// Where XeFG's root signature puts a register: root parameter and descriptor offset in its table
@@ -221,6 +232,9 @@ namespace
 		// Held so that no other pipeline gets its address while it's known (XeFG recreates its pipelines with its
 		// context)
 		ComPtr<ID3D12PipelineState> pso;
+		bool map = false, inverted = false; // Stem: it can go by the motion map (RecordStem), depth 1 is near
+		bool rdna4 = false;                 // and does where the setting is Auto
+		mutable bool blended = false;       // and the sharp blend ran after it the last time
 	};
 
 	// A root argument as XeFG set it
@@ -375,7 +389,9 @@ namespace
 
 		bool sharp = false; // the blend is SharpBlend.hlsl's
 		bool blended = false; // XeFG's blend was one the sharp one can replace
-		Capture stem;       // XeFG's stem, recorded as it is: the sharp blend needs what it was bound to
+		Capture stem;       // XeFG's stem: the sharp blend needs what it was bound to
+		NetworkPort::Bare bare; // Cleaner UI's
+		bool mapped = false; // it went by the motion map (RecordStem) and stored no warps
 
 		// BeginCm's, see CmPairFlows
 		bool cm = false;
@@ -512,7 +528,7 @@ namespace
 		UINT increment = 0;
 		std::map<const uint8_t*, Kernel> kernels; // the created ones, by blob
 		ComPtr<ID3D12Resource> magic;             // the AMD intrinsics' UAV
-		int quadUps = -1;                         // the up passes are PortUNetUp's QUAD ones (ForRdna4), -1: not asked yet
+		int rdna4 = -1;                           // IsRdna4, -1: not asked yet
 		ComPtr<ID3D12Resource> matrixTestOut;     // the self-test's answer, mapped
 		MatrixTest matrixTest = MatrixTest::NotRun;
 		MatrixLayout matrixLayout = MatrixLayout::Rdna4;
@@ -528,6 +544,11 @@ namespace
 		// list in case it doesn't
 		std::deque<std::array<uint64_t, 9>> cudaArguments;
 		Part coarse, refine, unet;
+		ComPtr<ID3D12Resource> motionMap; // XeFGMotionMap.hlsl's
+		ComPtr<ID3D12Resource> uiMask;    // XeFGUiMask.hlsl's, of the pair being recorded once uiMasked
+		bool uiMasked = false;
+		ComPtr<ID3D12DescriptorHeap> bareHeap; // the views of Recording::bare
+		uint32_t bareNext = 0;
 		std::vector<ComPtr<ID3D12Resource>> retired; // tensors of other sizes, maybe still in flight
 		bool failed = false;
 	};
@@ -1935,9 +1956,9 @@ namespace
 
 		// The SPIR-V paths' up pass is PortUNetUp.comp
 		const bool vulkan = r.path == Path::CooperativeMatrix || (dot && !port.dxilDots);
-		if (port.quadUps < 0)
-			port.quadUps = ForRdna4(device.Get(), "DLSSG_TO_XEFG_QUAD_UPS");
-		const bool quads = port.quadUps != 0;
+		if (port.rdna4 < 0)
+			port.rdna4 = IsRdna4(device.Get());
+		const bool quads = OwnShaders(Plugin::options.rdna4Shaders, port.rdna4 != 0, "DLSSG_TO_XEFG_QUAD_UPS");
 		const Blob upKernel = vulkan ? quads ? B(PortUNetUpQuadCoop) : B(PortUNetUpCoop)
 			: quads ? B(PortUNetUpQuad) : B(PortUNetUp);
 		const Blob upTexKernel = vulkan ? quads ? B(PortUNetUpTexQuadCoop) : B(PortUNetUpTexCoop)
@@ -2192,6 +2213,123 @@ namespace
 			options.Native16BitShaderOpsSupported;
 	}
 
+	// The sharp blend for stem s, by its constants: mapped, it warps by the motion map
+	Blob SharpBlendFor(ID3D12Device* device, bool mapped, bool whole)
+	{
+		const bool half = HalfFloats(device);
+		if (!mapped)
+			return half ? B(SharpBlendHalf) : B(SharpBlend);
+		if (whole)
+			return half ? B(SharpBlendMapWholeHalf) : B(SharpBlendMapWhole);
+		return half ? B(SharpBlendMapHalf) : B(SharpBlendMap);
+	}
+
+	// The two real frames are all of their textures, by the stem's constants
+	bool WholeFrames(const std::vector<uint32_t>& s)
+	{
+		const auto whole = [&s](size_t rect, size_t texel)
+			{
+				return !s[rect] && !s[rect + 1] && std::abs(std::bit_cast<float>(s[texel]) * float(s[rect + 2]) - 1.0f) < 1e-4f &&
+					std::abs(std::bit_cast<float>(s[texel + 1]) * float(s[rect + 3]) - 1.0f) < 1e-4f;
+			};
+		return whole(0, 42) && whole(4, 44);
+	}
+
+	// XeFG's stem by a motion map (shaders/XeFGMotionMap.hlsl), without the textures it stores its four warps in: the sharp
+	// blend samples the ones it reads itself. XeFG's own blend couldn't run after it, so only once the sharp one ran after
+	// this stem, which says that all it takes is there. Done: r has XeFG's state no more. Else nothing was recorded
+	Result RecordStem(Recording& r)
+	{
+		ComPtr<ID3D12Device> device;
+		const auto* s = Constants(r.stem, 6);
+		if (!r.stem.shader->map || !r.stem.shader->blended || !s ||
+			!(r.bare.older || OwnShaders(Plugin::options.motionMap, r.stem.shader->rdna4, "DLSSG_TO_XEFG_MOTION_MAP")) || s->size() < 51 ||
+			FAILED(r.list->GetDevice(IID_PPV_ARGS(&device))) || !Prepare(device.Get()))
+			return Result::Failed;
+
+		const auto value = [s](size_t i) { return std::bit_cast<float>((*s)[i]); };
+		const uint32_t width = (*s)[12], height = (*s)[13];
+		// The splat has a cell for every motion vector, and the jitter takes no pixel past the map's border
+		if (!width || !height || (*s)[16] != width || (*s)[17] != height || !(std::abs(value(22)) < 1.0f) ||
+			!(std::abs(value(23)) < 1.0f) || !(value(50) > 0.0f && value(50) < 1.0f))
+			return Result::Failed;
+
+		const bool whole = WholeFrames(*s);
+		const Blob map = r.stem.shader->inverted ? B(XeFGMotionMapInverted) : B(XeFGMotionMap);
+		const Blob stem = whole ? B(XeFGStemMapWhole) : B(XeFGStemMap);
+		if (!Ready(device.Get(), { map, stem, SharpBlendFor(device.Get(), true, whole) }))
+			return Result::NotReady;
+
+		constexpr auto Cbv = D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
+		const D3D12_GPU_DESCRIPTOR_HANDLE mapInputs[] = { Descriptor(r.stem, Srv, 4), Descriptor(r.stem, Srv, 5),
+			Descriptor(r.stem, Srv, 8) };
+		const D3D12_GPU_DESCRIPTOR_HANDLE inputs[] = { Descriptor(r.stem, Srv, 0), Descriptor(r.stem, Srv, 2),
+			Descriptor(r.stem, Srv, 3), Descriptor(r.stem, Srv, 4), Descriptor(r.stem, Srv, 6), Descriptor(r.stem, Cbv, 2),
+			Descriptor(r.stem, Cbv, 3), Descriptor(r.stem, Cbv, 4), Descriptor(r.stem, Uav, 0) };
+		const auto missing = [](const auto& d) { return !d.ptr; };
+		if (std::ranges::any_of(mapInputs, missing) || std::ranges::any_of(inputs, missing))
+			return Result::Failed;
+
+		// Four words a cell, and one of border on each side
+		const uint64_t size = uint64_t(width + 2) * (height + 2) * 16;
+		if (!port.motionMap || port.motionMap->GetDesc().Width < size)
+		{
+			if (port.motionMap)
+				port.retired.push_back(std::move(port.motionMap));
+			port.motionMap = CreateBuffer(size);
+			if (!port.motionMap)
+				return Result::Failed;
+		}
+
+		static bool logged = false;
+		if (!std::exchange(logged, true))
+			Log::Info("Stem: by a motion map of {}x{}, the sharp blend warps the frames itself", width, height);
+
+		Use(r.list, K(map.data));
+		setConstants(r.list, 0, 51, s->data(), 0);
+		for (UINT i = 0; i < std::size(mapInputs); i++)
+			setTable(r.list, 1 + i, mapInputs[i]);
+		setUav(r.list, 1 + UINT(std::size(mapInputs)), port.motionMap->GetGPUVirtualAddress());
+		// 8x8 threads of 2x2 cells
+		dispatch(r.list, (width + 2 + 15) / 16, (height + 2 + 15) / 16, 1);
+		UavBarrier(r.list);
+
+		Use(r.list, K(stem.data));
+		setConstants(r.list, 0, 51, s->data(), 0);
+		for (UINT i = 0; i < std::size(inputs); i++)
+			setTable(r.list, 1 + i, inputs[i]);
+		setUav(r.list, 1 + UINT(std::size(inputs)), port.motionMap->GetGPUVirtualAddress());
+		dispatch(r.list, r.stem.groups[0], r.stem.groups[1], r.stem.groups[2]);
+		return Result::Done;
+	}
+
+	// The root constants of SharpBlend.hlsl, by the stem's and the blend's
+	std::vector<uint32_t> BlendConstants(const Recording& r, const Capture& blend)
+	{
+		const auto *s = Constants(r.stem, 6), *b = Constants(blend);
+		const float t = std::bit_cast<float>((*s)[50]);
+		std::vector<uint32_t> constants{
+			(*b)[12], (*b)[13], (*b)[8], (*b)[9],   // the output's size and base
+			(*s)[0], (*s)[1], (*s)[4], (*s)[5],     // the two real frames' bases
+			(*s)[2], (*s)[3], (*s)[6], (*s)[7],     // and sizes
+			(*s)[42], (*s)[43], (*s)[44], (*s)[45], // 1 / their textures' sizes
+			(*s)[12], (*s)[13], (*s)[32], (*s)[33], // the motion vectors' size and base
+			(*s)[16], (*s)[17], (*s)[20], (*s)[21], // the splat's size, the vectors' scale to it
+			(*s)[26], (*s)[27], (*s)[22], (*s)[23], // a cell in output pixels, their offset
+			std::bit_cast<uint32_t>(t / (1.0f - t)), r.stem.shader->layer == Layer::Stem ? 1u : 0u,
+			(*b)[0], (*b)[1], (*b)[2], (*b)[3],     // the back buffer's and the UI's base
+			(*b)[4], (*b)[5], (*b)[14] };           // the HUD-less color's, the UI mode
+		if (r.mapped)
+			constants.insert(constants.end(), {
+				(*s)[46],                               // the flow's row
+				(*s)[36], (*s)[37], (*s)[38], (*s)[39], // its size and the output's that belongs to it
+				(*s)[10], (*s)[11],                     // 1 / the output's size
+				(*s)[47], (*s)[50] });                  // the flow's scale, the time
+		else
+			constants.push_back(blend.shader->separate ? 1u : 0u);
+		return constants;
+	}
+
 	// XeFG's blend as the dll's sharp one (shaders/SharpBlend.hlsl), which warps with the motion vectors again. Failed:
 	// XeFG's has to run
 	Result RecordBlend(Recording& r, const Capture& blend)
@@ -2202,11 +2340,11 @@ namespace
 
 		const auto* s = Constants(r.stem, 6);
 		const auto* b = Constants(blend);
-		// The blend's word 15 is XeFG's debug lines
-		if (!s || !b || s->size() < 51 || b->size() < 16 || (*b)[15] != 0)
+		// The blend's word 15 is XeFG's debug lines, which only its own blend draws. After a mapped stem they start with the next frame
+		if (!s || !b || s->size() < 51 || b->size() < 16 || ((*b)[15] != 0 && !r.mapped))
 			return Result::Failed;
 
-		const Blob kernel = HalfFloats(device.Get()) ? B(SharpBlendHalf) : B(SharpBlend);
+		const Blob kernel = SharpBlendFor(device.Get(), r.mapped, r.mapped && WholeFrames(*s));
 		if (!Ready(device.Get(), { kernel }))
 			return Result::NotReady;
 
@@ -2216,12 +2354,17 @@ namespace
 			return Result::Failed;
 
 		// The stem's inputs, then the blend's, in the order of the shader's registers
-		const D3D12_GPU_DESCRIPTOR_HANDLE inputs[] = {
-			Descriptor(r.stem, Srv, 2), Descriptor(r.stem, Srv, 3), Descriptor(r.stem, Srv, 4), Descriptor(r.stem, Srv, 6),
-			Descriptor(r.stem, Srv, 8), Descriptor(blend, Srv, 0), Descriptor(blend, Srv, 1), Descriptor(blend, Srv, 2),
-			Descriptor(blend, Srv, 3), Descriptor(blend, Srv, 5), Descriptor(blend, Srv, 6), Descriptor(blend, Srv, 7),
-			Descriptor(blend, Srv, 8), Descriptor(blend, Srv, 9), Descriptor(blend, Srv, 10),
-			fourth.ptr ? fourth : Descriptor(blend, Srv, 3) };
+		std::vector<D3D12_GPU_DESCRIPTOR_HANDLE> inputs{ Descriptor(r.stem, Srv, 2), Descriptor(r.stem, Srv, 3),
+			Descriptor(r.stem, Srv, 4), Descriptor(r.stem, Srv, 6) };
+		if (r.mapped)
+			inputs.insert(inputs.end(), { Descriptor(blend, Srv, 0), Descriptor(r.stem, Srv, 0) });
+		else
+			inputs.insert(inputs.end(), { Descriptor(r.stem, Srv, 8), Descriptor(blend, Srv, 0), Descriptor(blend, Srv, 1),
+				Descriptor(blend, Srv, 2), Descriptor(blend, Srv, 3) });
+		for (UINT i = 5; i <= 10; i++)
+			inputs.push_back(Descriptor(blend, Srv, i));
+		if (!r.mapped)
+			inputs.push_back(fourth.ptr ? fourth : Descriptor(blend, Srv, 3));
 		const auto output = Descriptor(blend, Uav, 0);
 		if (!output.ptr || std::ranges::any_of(inputs, [](const auto& d) { return !d.ptr; }))
 			return Result::Failed;
@@ -2230,32 +2373,113 @@ namespace
 		if (!(t > 0.0f && t < 1.0f))
 			return Result::Failed;
 
-		const uint32_t constants[] = {
-			(*b)[12], (*b)[13], (*b)[8], (*b)[9],   // the output's size and base
-			(*s)[0], (*s)[1], (*s)[4], (*s)[5],     // the two real frames' bases
-			(*s)[2], (*s)[3], (*s)[6], (*s)[7],     // and sizes
-			(*s)[42], (*s)[43], (*s)[44], (*s)[45], // 1 / their textures' sizes
-			(*s)[12], (*s)[13], (*s)[32], (*s)[33], // the motion vectors' size and base
-			(*s)[16], (*s)[17], (*s)[20], (*s)[21], // the splat's size, the vectors' scale to it
-			(*s)[26], (*s)[27], (*s)[22], (*s)[23], // a cell in output pixels, their offset
-			std::bit_cast<uint32_t>(t / (1.0f - t)), r.stem.shader->layer == Layer::Stem ? 1u : 0u,
-			(*b)[0], (*b)[1], (*b)[2], (*b)[3],     // the back buffer's and the UI's base
-			(*b)[4], (*b)[5], (*b)[14],             // the HUD-less color's, the UI mode
-			blend.shader->separate ? 1u : 0u };
-
+		const auto constants = BlendConstants(r, blend);
 		static bool logged = false;
 		if (!std::exchange(logged, true))
 			Log::Info("Sharp blend: {}x{}, motion vectors {}x{}, {} bit floats", constants[0], constants[1], constants[16],
-				constants[17], kernel.data == SharpBlendHalf ? 16 : 32);
+				constants[17], HalfFloats(device.Get()) ? 16 : 32);
 
 		Use(r.list, K(kernel.data));
-		setConstants(r.list, 0, UINT(std::size(constants)), constants, 0);
-		for (UINT i = 0; i < std::size(inputs); i++)
+		setConstants(r.list, 0, UINT(constants.size()), constants.data(), 0);
+		for (UINT i = 0; i < inputs.size(); i++)
 			setTable(r.list, 1 + i, inputs[i]);
-		setTable(r.list, 1 + UINT(std::size(inputs)), output);
+		setTable(r.list, 1 + UINT(inputs.size()), output);
+		if (r.mapped)
+			setUav(r.list, 2 + UINT(inputs.size()), port.motionMap->GetGPUVirtualAddress());
 		// 8x8 threads of 2x2 pixels
 		dispatch(r.list, (constants[0] + 15) / 16, (constants[1] + 15) / 16, 1);
 		return Result::Done;
+	}
+
+	// Cleaner UI: a second pass over the sharp blend's output, where there's interface (SharpBlend.hlsl's CLEAN). The
+	// views of the two images without it are in XeFG's heap (WaveMatrix::Room). On D3D12OnVk a table can point into any
+	bool RecordClean(Recording& r, const Capture& blend)
+	{
+		ComPtr<ID3D12Device> device;
+		const auto* s = Constants(r.stem, 6);
+		if (r.bare.first)
+			port.uiMasked = false;
+		if (!r.bare.older || !r.bare.newer || !r.mapped || !s || !WholeFrames(*s) || FAILED(r.list->GetDevice(IID_PPV_ARGS(&device))))
+			return false;
+
+		const bool onVk = D3D12OnVk::IsDevice(device.Get());
+		const Blob kernel = HalfFloats(device.Get()) ? B(SharpBlendCleanHalf) : B(SharpBlendClean);
+		if (!Ready(device.Get(), { B(XeFGUiMask), B(XeFGUiMaskGrow), kernel }))
+			return false;
+
+		constexpr uint32_t Slots = WaveMatrix::RoomSize / 2;
+		if (onVk && !port.bareHeap)
+		{
+			const D3D12_DESCRIPTOR_HEAP_DESC desc{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, Slots * 2,
+				D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE };
+			if (FAILED(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&port.bareHeap))))
+				return false;
+		}
+		const uint32_t slot = port.bareNext++ % Slots;
+		D3D12_GPU_DESCRIPTOR_HANDLE bare[2];
+		for (uint32_t i = 0; i < 2; i++)
+		{
+			ID3D12Resource* image = i ? r.bare.newer : r.bare.older;
+			D3D12_SHADER_RESOURCE_VIEW_DESC view{ image->GetDesc().Format, D3D12_SRV_DIMENSION_TEXTURE2D,
+				D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING };
+			view.Texture2D.MipLevels = 1;
+			const uint32_t index = slot * 2 + i;
+			D3D12_CPU_DESCRIPTOR_HANDLE cpu{};
+			if (onVk)
+			{
+				const uint64_t offset = uint64_t(index) * port.increment;
+				cpu = { port.bareHeap->GetCPUDescriptorHandleForHeapStart().ptr + SIZE_T(offset) };
+				bare[i] = { port.bareHeap->GetGPUDescriptorHandleForHeapStart().ptr + offset };
+			}
+			else if (!WaveMatrix::Room(Descriptor(r.stem, Srv, 2), index, cpu, bare[i]))
+				return false;
+			device->CreateShaderResourceView(image, &view, cpu);
+		}
+
+		const auto constants = BlendConstants(r, blend);
+		const uint32_t width = constants[0], height = constants[1];
+		const uint32_t columns = (width + 7) / 8, rows = (height + 7) / 8;
+		const uint64_t size = uint64_t(columns) * rows * 2 * 4;
+		if (!port.uiMask || port.uiMask->GetDesc().Width < size)
+		{
+			if (port.uiMask)
+				port.retired.push_back(std::move(port.uiMask));
+			port.uiMask = CreateBuffer(size);
+			port.uiMasked = false;
+			if (!port.uiMask)
+				return false;
+		}
+
+		if (!port.uiMasked)
+		{
+			Use(r.list, K(XeFGUiMask));
+			setConstants(r.list, 0, 2, constants.data(), 0);
+			setTable(r.list, 1, Descriptor(r.stem, Srv, 2));
+			setTable(r.list, 2, Descriptor(r.stem, Srv, 3));
+			setTable(r.list, 3, bare[0]);
+			setTable(r.list, 4, bare[1]);
+			setUav(r.list, 5, port.uiMask->GetGPUVirtualAddress());
+			dispatch(r.list, columns, rows, 1);
+			UavBarrier(r.list);
+			Use(r.list, K(XeFGUiMaskGrow));
+			setConstants(r.list, 0, 2, constants.data(), 0);
+			setUav(r.list, 1, port.uiMask->GetGPUVirtualAddress());
+			dispatch(r.list, (columns + 7) / 8, (rows + 7) / 8, 1);
+			port.uiMasked = true;
+		}
+		UavBarrier(r.list);
+
+		Use(r.list, K(kernel.data));
+		setConstants(r.list, 0, UINT(constants.size()), constants.data(), 0);
+		const D3D12_GPU_DESCRIPTOR_HANDLE inputs[] = { bare[0], bare[1], Descriptor(r.stem, Srv, 4), Descriptor(r.stem, Srv, 6),
+			Descriptor(blend, Srv, 0), Descriptor(r.stem, Srv, 0), Descriptor(blend, Srv, 5), Descriptor(blend, Srv, 6),
+			Descriptor(blend, Srv, 7), Descriptor(r.stem, Srv, 2), Descriptor(r.stem, Srv, 3), Descriptor(blend, Uav, 0) };
+		for (UINT i = 0; i < std::size(inputs); i++)
+			setTable(r.list, 1 + i, inputs[i]);
+		setUav(r.list, 13, port.motionMap->GetGPUVirtualAddress());
+		setUav(r.list, 14, port.uiMask->GetGPUVirtualAddress());
+		dispatch(r.list, (width + 15) / 16, (height + 15) / 16, 1);
+		return true;
 	}
 
 	// True for a dispatch of the flow nets that is left out. In the evaluation that runs them it only counts them
@@ -2665,13 +2889,31 @@ namespace
 		{
 			const Layer layer = r->shader->layer;
 			if (layer == Layer::Stem || layer == Layer::StemLow)
+			{
 				r->stem = { r->shader, r->rootSignature, r->pso, r->args, { x, y, z } };
+				{
+					std::scoped_lock guard(lock);
+					r->mapped = !port.failed && RecordStem(*r) == Result::Done;
+				}
+				Plugin::motionMapRan = r->mapped;
+				if (!r->mapped)
+					return dispatch(list, x, y, z);
+				// XeFG's state as it left it
+				return Apply(list, r->rootSignature, r->pso, r->args);
+			}
 			else if (layer == Layer::Blend)
 			{
 				Result result;
 				{
+					const Capture blend{ r->shader, r->rootSignature, r->pso, r->args, { x, y, z } };
+					const auto* words = Constants(blend);
 					std::scoped_lock guard(lock);
-					result = port.failed ? Result::Failed : RecordBlend(*r, { r->shader, r->rootSignature, r->pso, r->args, { x, y, z } });
+					// A mapped stem's kernels are all there, whatever failed since
+					result = port.failed && !r->mapped ? Result::Failed : RecordBlend(*r, blend);
+					if (result == Result::Done && !port.failed)
+						Plugin::cleanUiRan = RecordClean(*r, blend);
+					if (r->stem.shader)
+						r->stem.shader->blended = result == Result::Done && words && (*words)[15] == 0;
 				}
 				if (result == Result::Failed)
 				{
@@ -2898,6 +3140,15 @@ void NetworkPort::OnPipeline(ID3D12PipelineState* pso, const void* blob, size_t 
 		shader.params.push_back(std::move(param));
 	}
 
+	ComPtr<ID3D12Device> device;
+	for (const auto& stem : StemShaders)
+		if (stem.low && stem.size == size && stem.hash == hash && SUCCEEDED(pso->GetDevice(IID_PPV_ARGS(&device))))
+		{
+			shader.map = true;
+			shader.rdna4 = IsRdna4(device.Get());
+			shader.inverted = stem.inverted;
+		}
+
 	std::scoped_lock guard(lock);
 	shaders[pso] = std::move(shader);
 }
@@ -2984,9 +3235,9 @@ std::span<const uint8_t> NetworkPort::Replacement(ID3D12Device* device, const vo
 		if (stem.size != size || Fnv(blob, size) != stem.hash)
 			continue;
 
-		const bool own = !stemOff && ForRdna4(device, "DLSSG_TO_XEFG_STEM");
-		static bool logged = false;
-		if (!std::exchange(logged, true))
+		const bool own = !stemOff && OwnShaders(Plugin::options.rdna4Shaders, IsRdna4(device), "DLSSG_TO_XEFG_STEM");
+		static int logged = -1;
+		if (std::exchange(logged, int(own)) != int(own))
 			Log::Info("Stem: {} shader", own ? "the dll's" : "XeFG's own");
 		return own ? stem.own : std::span<const uint8_t>{};
 	}
@@ -3006,7 +3257,8 @@ void NetworkPort::ReplacementFailed(std::span<const uint8_t> replacement, const 
 	(flow ? flowUnscaled : stemOff) = true;
 }
 
-void NetworkPort::Begin(ID3D12GraphicsCommandList* list, Path path, float time, Pair pair, bool paddedSplat, bool sharp)
+void NetworkPort::Begin(ID3D12GraphicsCommandList* list, Path path, float time, Pair pair, bool paddedSplat, bool sharp,
+	Bare bare)
 {
 	for (uint32_t part = 0; part < Parts; part++)
 		if (!Ports(path, part))
@@ -3053,6 +3305,8 @@ void NetworkPort::Begin(ID3D12GraphicsCommandList* list, Path path, float time, 
 	auto& r = current;
 	r = Recording{ list, path, time };
 	r.sharp = sharp;
+	r.bare = bare;
+	Plugin::cleanUiRan = false;
 	recording = &r;
 
 	std::scoped_lock guard(lock);

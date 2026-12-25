@@ -54,8 +54,16 @@ namespace NetworkPort
 	//
 	// sharp: the generated frame's final blend is the dll's (shaders/SharpBlend.hlsl), which keeps the detail of moving
 	// textures
+	//
+	// bare: the two real frames without interface, for Cleaner UI
+	struct Bare
+	{
+		ID3D12Resource* older = nullptr;
+		ID3D12Resource* newer = nullptr;
+		bool first = true; // of the pair's evaluations
+	};
 	void Begin(ID3D12GraphicsCommandList* list, WaveMatrix::Path path, float time, Pair pair = {}, bool paddedSplat = false,
-		bool sharp = false);
+		bool sharp = false, Bare bare = {});
 	// Begin for XeFG's model 17, whose flow nets are Intel's CM kernels: they run at 0.5 for every frame, the flows are
 	// scaled to time (the generated frame's, always given) and with a key shared like above. Returns the time XeFG has to
 	// be given for it, 0 where it has to run as it is. DLSSG_TO_XEFG_FLOW_TIME=0 turns this off too

@@ -99,6 +99,11 @@ static void MakeReadableDepth(D3D12_RESOURCE_DESC& desc)
 		desc.Format = TypedFormat(desc.Format);
 		desc.Flags &= ~D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
 		break;
+	// Streamline's copy of the game's depth (kBufferTypeDepth, as in Cyberpunk 2077): the floats' bits. XeFG would read them
+	// through a view of integers
+	case DXGI_FORMAT_R32_UINT:
+		desc.Format = DXGI_FORMAT_R32_FLOAT;
+		break;
 	default:
 		break;
 	}
@@ -181,6 +186,8 @@ static DXGI_FORMAT DepthViewFormat(DXGI_FORMAT format)
 	case DXGI_FORMAT_D32_FLOAT:
 	case DXGI_FORMAT_R32_FLOAT:
 		return DXGI_FORMAT_R32_FLOAT;
+	case DXGI_FORMAT_R32_UINT: // the floats' bits, see MakeReadableDepth
+		return DXGI_FORMAT_R32_UINT;
 	case DXGI_FORMAT_R16_TYPELESS:
 	case DXGI_FORMAT_D16_UNORM:
 	case DXGI_FORMAT_R16_UNORM:
@@ -211,23 +218,10 @@ static DXGI_FORMAT VectorViewFormat(DXGI_FORMAT format)
 	}
 }
 
-// Whether CaptureHalf can lower this depth and these motion vectors, their regions in data, to half the back buffer's
-// size: plain 2D textures that a shader can read as they are, each between the back buffer's size and 1.9 times smaller
-// per axis. At 2 there is nothing left to lower, and just below it too little to pay for the pass.
+// Whether CaptureInputs' pass can read this depth and these motion vectors: plain 2D textures of formats with a view
 // ponytail: on Vulkan the game's images are taken to allow sampling, a Vulkan image can't be asked for its usage
-bool FrameGenerator::HalfUsable(ID3D12Resource* depth, ID3D12Resource* mvecs, const xefgd_frame_t& data) const
+static bool InputsReadable(ID3D12Resource* depth, ID3D12Resource* mvecs)
 {
-	const auto size = data.backBuffer.size;
-	// Output / input is between 1.0 and 1.9
-	const auto inRange = [](uint32_t input, uint32_t output)
-		{
-			return input <= output && uint64_t(output) * 10 <= uint64_t(input) * 19;
-		};
-	const auto lowerable = [&](xefgd_2d_t input) { return inRange(input.x, size.x) && inRange(input.y, size.y); };
-
-	if (halfPass.failed || !lowerable(data.depth.size) || !lowerable(data.motionVectors.size) || size.x < 2 || size.y < 2)
-		return false;
-
 	const auto depthDesc = depth->GetDesc(), vectorDesc = mvecs->GetDesc();
 	const auto readable = [](const D3D12_RESOURCE_DESC& desc)
 		{
@@ -237,6 +231,39 @@ bool FrameGenerator::HalfUsable(ID3D12Resource* depth, ID3D12Resource* mvecs, co
 
 	return readable(depthDesc) && readable(vectorDesc) && DepthViewFormat(depthDesc.Format) != DXGI_FORMAT_UNKNOWN &&
 		VectorViewFormat(vectorDesc.Format) != DXGI_FORMAT_UNKNOWN;
+}
+
+// Whether CaptureInputs can lower this depth and these motion vectors, their regions in data, to half the back buffer's
+// size: ones it can read, each between the back buffer's size and 1.9 times smaller per axis. At 2 there is nothing left to
+// lower, and just below it too little to pay for the pass.
+bool FrameGenerator::HalfUsable(ID3D12Resource* depth, ID3D12Resource* mvecs, const xefgd_frame_t& data)
+{
+	const auto size = data.backBuffer.size;
+	// Output / input is between 1.0 and 1.9
+	const auto inRange = [](uint32_t input, uint32_t output)
+		{
+			return input <= output && uint64_t(output) * 10 <= uint64_t(input) * 19;
+		};
+	const auto lowerable = [&](xefgd_2d_t input) { return inRange(input.x, size.x) && inRange(input.y, size.y); };
+
+	if (InputsPass(depth).failed || !lowerable(data.depth.size) || !lowerable(data.motionVectors.size) || size.x < 2 || size.y < 2)
+		return false;
+
+	const bool usable = InputsReadable(depth, mvecs);
+	static bool logged = false;
+	if (!usable && !std::exchange(logged, true))
+	{
+		const auto d = depth->GetDesc(), v = mvecs->GetDesc();
+		Log::Info("Lower res MVs and depth: not here, a shader can't read depth {} (flags {:X}) or motion vectors {} (flags {:X})",
+			(uint32_t)d.Format, (uint32_t)d.Flags, (uint32_t)v.Format, (uint32_t)v.Flags);
+	}
+	return usable;
+}
+
+// A view can't make floats of a texture of integers, the shader does then
+FrameGenerator::Pass& FrameGenerator::InputsPass(ID3D12Resource* depth)
+{
+	return depth->GetDesc().Format == DXGI_FORMAT_R32_UINT ? halfUintPass : halfPass;
 }
 
 // Creates pass from a shader with its root signature in it, for sets of so many views
@@ -387,30 +414,34 @@ bool FrameGenerator::WriteOutput(ID3D12GraphicsCommandList* cmdList, ID3D12Resou
 	return true;
 }
 
-// Gives frame depth and motion vectors of half the back buffer's size per axis, written by a pass that reads the game's
-// own (shaders/HalfInputs.hlsl), and their regions in frame.data. XeFG's motion vector splat is the costliest of its
-// passes at the output's size, and it runs over the motion vectors' pixels.
+// Gives frame depth and motion vectors of a size, from half the depth's per axis to all of it, written by a pass that reads
+// the game's own (shaders/HalfInputs.hlsl), and their regions in frame.data. For two reasons:
+// - XeFG's motion vector splat is the costliest of its passes at the output's size, and it runs over the motion vectors'
+//   pixels: half the back buffer's size, for inputs HalfUsable accepts;
+// - XeFG turns down depth and motion vectors of different sizes.
 //
-// For inputs HalfUsable accepts. False when the pass or its textures can't be created: the caller copies them
-bool FrameGenerator::CaptureHalf(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* depth, ID3D12Resource* mvecs,
-	bool depthInverted, Frame& frame)
+// False when the pass or its textures can't be created: the caller copies them
+bool FrameGenerator::CaptureInputs(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* depth, ID3D12Resource* mvecs,
+	bool depthInverted, xefgd_2d_t size, Frame& frame)
 {
 	auto& data = frame.data;
-	const auto size = data.backBuffer.size, depthSize = data.depth.size, vectorSize = data.motionVectors.size;
+	auto& pass = InputsPass(depth);
+	const D3D12_SHADER_BYTECODE shader = &pass == &halfUintPass ? D3D12_SHADER_BYTECODE{ HalfInputsUint, sizeof(HalfInputsUint) }
+		: D3D12_SHADER_BYTECODE{ HalfInputs, sizeof(HalfInputs) };
+	const auto depthSize = data.depth.size, vectorSize = data.motionVectors.size;
 	const DXGI_FORMAT depthFormat = DepthViewFormat(depth->GetDesc().Format);
 	const DXGI_FORMAT vectorFormat = VectorViewFormat(mvecs->GetDesc().Format);
 
-	if (!halfPass.pipeline)
+	if (!pass.pipeline)
 	{
-		if (HRESULT hr = CreatePass(halfPass, { HalfInputs, sizeof(HalfInputs) }, 4); FAILED(hr))
+		if (HRESULT hr = CreatePass(pass, shader, 4); FAILED(hr))
 		{
-			Log::Warn("Half-size depth and motion vectors: the pass couldn't be created ({:X}), copying them", (uint32_t)hr);
+			Log::Warn("Resized depth and motion vectors: the pass couldn't be created ({:X}), copying them", (uint32_t)hr);
 			return false;
 		}
 	}
 
-	const xefgd_2d_t half{ (size.x + 1) / 2, (size.y + 1) / 2 };
-	D3D12_RESOURCE_DESC halfDesc{ D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, half.x, half.y, 1, 1, DXGI_FORMAT_R32_FLOAT, { 1, 0 },
+	D3D12_RESOURCE_DESC halfDesc{ D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, size.x, size.y, 1, 1, DXGI_FORMAT_R32_FLOAT, { 1, 0 },
 		D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS };
 
 	if (!Ensure(device.Get(), frame.depth, halfDesc))
@@ -423,9 +454,9 @@ bool FrameGenerator::CaptureHalf(ID3D12GraphicsCommandList* cmdList, ID3D12Resou
 		return false;
 
 	const uint32_t increment = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-	const uint32_t first = (halfPass.next++ % halfPass.sets) * 4;
-	auto cpu = halfPass.heap->GetCPUDescriptorHandleForHeapStart();
-	auto gpu = halfPass.heap->GetGPUDescriptorHandleForHeapStart();
+	const uint32_t first = (pass.next++ % pass.sets) * 4;
+	auto cpu = pass.heap->GetCPUDescriptorHandleForHeapStart();
+	auto gpu = pass.heap->GetGPUDescriptorHandleForHeapStart();
 	cpu.ptr += size_t(first) * increment;
 	gpu.ptr += uint64_t(first) * increment;
 
@@ -453,29 +484,29 @@ bool FrameGenerator::CaptureHalf(ID3D12GraphicsCommandList* cmdList, ID3D12Resou
 	view(frame.mvecs.Get(), DXGI_FORMAT_R16G16_FLOAT, true);
 
 	const uint32_t constants[11] = { data.depth.base.x, data.depth.base.y, data.motionVectors.base.x,
-		data.motionVectors.base.y, depthSize.x, depthSize.y, vectorSize.x, vectorSize.y, half.x, half.y, depthInverted };
-	ID3D12DescriptorHeap* heaps[] = { halfPass.heap.Get() };
+		data.motionVectors.base.y, depthSize.x, depthSize.y, vectorSize.x, vectorSize.y, size.x, size.y, depthInverted };
+	ID3D12DescriptorHeap* heaps[] = { pass.heap.Get() };
 
 	Barrier(cmdList, depth, InputState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 	Barrier(cmdList, mvecs, InputState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 	Barrier(cmdList, frame.depth.Get(), XeFGInputState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 	Barrier(cmdList, frame.mvecs.Get(), XeFGInputState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 	cmdList->SetDescriptorHeaps(1, heaps);
-	cmdList->SetComputeRootSignature(halfPass.rootSignature.Get());
-	cmdList->SetPipelineState(halfPass.pipeline.Get());
+	cmdList->SetComputeRootSignature(pass.rootSignature.Get());
+	cmdList->SetPipelineState(pass.pipeline.Get());
 	cmdList->SetComputeRoot32BitConstants(0, (UINT)std::size(constants), constants, 0);
 	cmdList->SetComputeRootDescriptorTable(1, gpu);
-	cmdList->Dispatch((half.x + 7) / 8, (half.y + 7) / 8, 1);
+	cmdList->Dispatch((size.x + 7) / 8, (size.y + 7) / 8, 1);
 	Barrier(cmdList, depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, InputState);
 	Barrier(cmdList, mvecs, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, InputState);
 	Barrier(cmdList, frame.depth.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, XeFGInputState);
 	Barrier(cmdList, frame.mvecs.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, XeFGInputState);
 
 	// The vectors are still in pixels of their source
-	data.motionVectorScale[0] *= (float)half.x / (float)vectorSize.x;
-	data.motionVectorScale[1] *= (float)half.y / (float)vectorSize.y;
-	data.depth = { nullptr, {}, half };
-	data.motionVectors = { nullptr, {}, half };
+	data.motionVectorScale[0] *= (float)size.x / (float)vectorSize.x;
+	data.motionVectorScale[1] *= (float)size.y / (float)vectorSize.y;
+	data.depth = { nullptr, {}, size };
+	data.motionVectors = { nullptr, {}, size };
 	return true;
 }
 
@@ -990,6 +1021,10 @@ void FrameGenerator::CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const 
 	auto hudless = params.GetOr<ID3D12Resource*>("DLSSG.HUDLess", nullptr);
 	Plugin::hudlessProvided = hudless != nullptr;
 
+	// XeFG doesn't get it while it interpolates the UI, but Cleaner UI finds the UI by it
+	const auto bare = Plugin::options.uiInterpolation && Plugin::options.cleanUi && Plugin::options.sharpBlend &&
+		hudless != backbuffer ? hudless : nullptr;
+
 	if (Plugin::options.uiInterpolation)
 		hudless = nullptr;
 
@@ -1019,6 +1054,7 @@ void FrameGenerator::CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const 
 	wanted.uiMode = hudless ? XEFGD_UI_MODE_BACKBUFFER_HUDLESS : XEFGD_UI_MODE_AUTO;
 	wanted.model = PickModel(frameCount);
 	wanted.waveMatrix = PickWaveMatrix(device.Get(), wanted.model);
+	wanted.rdna4Shaders = Plugin::options.rdna4Shaders;
 
 	if (wanted != settings)
 	{
@@ -1093,15 +1129,48 @@ void FrameGenerator::CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const 
 
 	const bool inputPasses = XeFGModels::Get(settings.model).smallInputs;
 
+	const auto sameSize = [&data]
+		{
+			return data.depth.size.x == data.motionVectors.size.x && data.depth.size.y == data.motionVectors.size.y;
+		};
+
+	if (!sameSize())
+	{
+		// One of them may be said to be larger than its texture
+		const auto clamp = [](xefgd_resource_t& region, const D3D12_RESOURCE_DESC& desc)
+			{
+				if (region.base.x < desc.Width && region.base.y < desc.Height)
+					region.size = { (std::min)(region.size.x, (uint32_t)desc.Width - region.base.x),
+						(std::min)(region.size.y, desc.Height - region.base.y) };
+			};
+		clamp(data.depth, depth->GetDesc());
+		clamp(data.motionVectors, mvecs->GetDesc());
+	}
+
+	const auto outputSize = data.backBuffer.size;
+	frame.resized = inputPasses && Plugin::options.halfInputs && HalfUsable(depth, mvecs, data) &&
+		CaptureInputs(cmdList, depth, mvecs, depthInverted, { (outputSize.x + 1) / 2, (outputSize.y + 1) / 2 }, frame);
+
+	// XeFG turns down a frame with depth and motion vectors of different sizes, like an upscaler's depth with motion vectors
+	// of the output's size: both at the smaller one per axis, as far as the pass lowers the depth
+	if (!frame.resized && !sameSize())
+	{
+		const auto d = data.depth.size, v = data.motionVectors.size;
+		const xefgd_2d_t common{ (std::max)((std::min)(d.x, v.x), (d.x + 1) / 2), (std::max)((std::min)(d.y, v.y), (d.y + 1) / 2) };
+		frame.resized = !InputsPass(depth).failed && InputsReadable(depth, mvecs) &&
+			CaptureInputs(cmdList, depth, mvecs, depthInverted, common, frame);
+
+		static bool logged = false;
+		if (!std::exchange(logged, true))
+			Log::Info("Depth {}x{} and motion vectors {}x{}: {}", d.x, d.y, v.x, v.y, frame.resized
+				? std::format("both get {}x{}", common.x, common.y) : "they can't be given the same size, XeFG doesn't take them");
+	}
+
 	// XeFG splats at the motion vectors' size where they are smaller than the output, an upscaler's as much as lowered
 	// ones, and its own splat loses edges there (shaders/XeFGSplatPadded.hlsl)
-	const bool smallInputs = data.motionVectors.size.x < data.backBuffer.size.x &&
-		data.motionVectors.size.y < data.backBuffer.size.y;
-	frame.halved = inputPasses && Plugin::options.halfInputs && HalfUsable(depth, mvecs, data) &&
-		CaptureHalf(cmdList, depth, mvecs, depthInverted, frame);
-	frame.padSplat = inputPasses && (frame.halved || smallInputs);
+	frame.padSplat = inputPasses && data.motionVectors.size.x < outputSize.x && data.motionVectors.size.y < outputSize.y;
 
-	if (!frame.halved)
+	if (!frame.resized)
 	{
 		captured &= Capture(device.Get(), cmdList, depth, InputState, frame.depth, true);
 		captured &= Capture(device.Get(), cmdList, mvecs, InputState, frame.mvecs);
@@ -1111,6 +1180,18 @@ void FrameGenerator::CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const 
 		data.hudlessColor = Subrect(params, "HUDLess", hudless);
 
 	CaptureColor(cmdList, hudless, InputState, data.hudlessColor.base, frame.hudless, frame.exactHudless, false);
+
+	// Only a whole one of the output's size, whose pixels are the shown ones'
+	frame.bareValid = false;
+	if (bare && !data.backBuffer.base.x && !data.backBuffer.base.y && data.backBuffer.size.x == settings.width &&
+		data.backBuffer.size.y == settings.height)
+	{
+		const auto region = Subrect(params, "HUDLess", bare);
+		const auto desc = bare->GetDesc();
+		if (desc.Width == settings.width && desc.Height == settings.height && !region.base.x && !region.base.y &&
+			region.size.x == settings.width && region.size.y == settings.height)
+			frame.bareValid = CaptureColor(cmdList, bare, InputState, {}, frame.bare, frame.exactHudless, false);
+	}
 
 	if (!captured)
 		data.backBuffer = data.depth = data.motionVectors = data.hudlessColor = {};
@@ -1127,11 +1208,11 @@ void FrameGenerator::CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const 
 	data.jitterOffset[0] = params.GetOr("DLSSG.JitterOffsetX", 0.0f);
 	data.jitterOffset[1] = params.GetOr("DLSSG.JitterOffsetY", 0.0f);
 
-	const bool reset = params.GetOr<uint32_t>("DLSSG.Reset", 0) != 0;
+	const bool reset = !previous.valid || params.GetOr<uint32_t>("DLSSG.Reset", 0) != 0;
 	data.resetHistory = reset;
 
 	// XeFG needs both frames to have hudless or neither
-	context->pairValid = captured && previous.valid && !reset && (frame.hudless != nullptr) == (previous.hudless != nullptr);
+	context->pairValid = captured && !reset && (frame.hudless != nullptr) == (previous.hudless != nullptr);
 	frame.valid = captured;
 }
 
@@ -1171,6 +1252,7 @@ FrameGenerator::InterpolateResult FrameGenerator::Interpolate(ID3D12GraphicsComm
 		};
 
 	xefgd_exec_params_t params{};
+	const auto &older = context->frames[context->previous], &newer = context->frames[context->current];
 	fill(context->frames[context->previous], params.prev);
 	fill(context->frames[context->current], params.next);
 
@@ -1219,7 +1301,9 @@ FrameGenerator::InterpolateResult FrameGenerator::Interpolate(ID3D12GraphicsComm
 	{
 		NetworkPort::Begin(cmdList, settings.waveMatrix,
 			scaleFlows ? flowTime : 0.0f, { scaleFlows && frameCount > 1 ? context.get() : nullptr, frameIndex == 1 },
-			context->frames[context->current].padSplat, model.sharpBlend && Plugin::options.sharpBlend);
+			context->frames[context->current].padSplat, model.sharpBlend && Plugin::options.sharpBlend,
+			older.bareValid && newer.bareValid ? NetworkPort::Bare{ older.bare.Get(), newer.bare.Get(), frameIndex == 1 } :
+			NetworkPort::Bare{});
 	}
 
 	const auto result = [&]
@@ -1373,6 +1457,10 @@ NGXResult FrameGenerator::Evaluate(ID3D12GraphicsCommandList* cmdList, const NGX
 
 	if (outputReal && !realAfterCapture)
 		writeReal(cmdList);
+
+	// A real frame that isn't captured: the next one that is has no pair with the one from before it
+	if (context && first && (!interpolation || !inputs))
+		context->frames[context->current].valid = false;
 
 	if (!interpolation)
 	{

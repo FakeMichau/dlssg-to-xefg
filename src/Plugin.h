@@ -47,10 +47,18 @@ namespace Plugin
 		// frames of a pair share them (NetworkPort::Pair). Default network
 		std::atomic_bool shareFlows = true;
 		// Depth and motion vectors that come at the back buffer's size, or up to 1.9 times smaller, go to XeFG at half of
-		// it per axis (FrameGenerator::CaptureHalf)
+		// it per axis (FrameGenerator::CaptureInputs)
 		std::atomic_bool halfInputs = true;
 		// The final blend is the dll's own, which samples moving textures sharper (shaders/SharpBlend.hlsl). Default network
 		std::atomic_bool sharpBlend = true;
+		// Shaders of the dll's that replace XeFG's or its own for the same image, measured on RDNA4 alone: Auto runs them there
+		// (NetworkPort.cpp's OwnShaders). The motion map (shaders/XeFGMotionMap.hlsl) needs sharpBlend
+		enum : int32_t { Auto = -1, Off = 0, On = 1 };
+		std::atomic<int32_t> motionMap = Auto;
+		std::atomic<int32_t> rdna4Shaders = Auto; // XeFGStem.hlsl and PortUNetUp's QUAD kernels
+		// While the UI is interpolated and the game gives a HUDless color: no copies of the UI carried along with the scene, and
+		// the UI that doesn't change stays in its place (shaders/SharpBlend.hlsl's CLEAN). Goes with the motion map
+		std::atomic_bool cleanUi = false;
 		// Model 17: its flow nets run at 0.5 and may be shared, as model 18's (NetworkPort::BeginCm). Not in the tab, for
 		// testers: CmFlows in the ini, DLSSG_TO_XEFG_CM_FLOWS=0
 		std::atomic_bool cmFlows = true;
@@ -97,6 +105,12 @@ namespace Plugin
 	inline std::atomic<Xmx> dotProducts = Xmx::Unknown;
 	// and for the CUDA kernels of NVIDIA GPUs with tensor cores (NvCuda)
 	inline std::atomic<Xmx> cuda = Xmx::Unknown;
+	// What Auto picks for Options::motionMap and rdna4Shaders on the GPU that XeFG ran on last
+	inline std::atomic_bool rdna4 = false;
+	// The last generated frame went by the motion map
+	inline std::atomic_bool motionMapRan = false;
+	// and Cleaner UI's pass
+	inline std::atomic_bool cleanUiRan = false;
 	// The game gave a HUDless color with its last real frame
 	inline std::atomic_bool hudlessProvided = false;
 	// The game's device is vkd3d-proton's and Options::vkd3dVulkan decides where XeFG runs

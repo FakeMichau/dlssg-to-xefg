@@ -13,15 +13,38 @@
 // pixel that really lands here. Where they fit each other better than the other pairs do, and show the same picture but
 // for the detail, they take over the others' shares. The network's weights and flows stay what they are.
 //
+// They don't where the network all but refuses the vectors' or the two frames show something else: that is a HUD's letters,
+// a light or an edge over what moves behind it, and taking over left specks there (both from Valarck's fork).
+//
 // It runs in place of XeFG's pass and has to stay cheap:
 // - a thread is a 2x2 quad, with one vector, one comparison and one read of the features (which are half size);
 // - Catmull-Rom is a bilinear sample b plus f(1 - f) times what it differs from the mean of its neighbours a pixel to
 //   each side, per axis. With one vector the quad's pixels share those: 12 samples instead of 20. They are also what
 //   the two frames are compared by;
+// - the vectors' colors come first and are blended to one per pixel, then the flow's and the unwarped go into that: few
+//   registers, so many threads at once;
 // - what the network gives no share isn't read, and quads that don't move, or have something next to them that moves
 //   differently, are blended from XeFG's own warps: its choice of vectors is made for edges.
 //
 // HALF 1: colors in 16-bit floats, cheaper
+// MAP 1: XeFG's own warps aren't in textures (XeFGStemMap.hlsl), it takes the ones it reads from the two frames, along the
+// flow and the vectors of the motion map (XeFGMotionMap.hlsl)
+// WHOLE 1: MAP, and the two frames are all of their textures: the sampler clamps
+// CLEAN 1: "Cleaner UI", MAP and WHOLE, a second pass over the blend's output for games that give an image without interface
+// (the HUD-less color) while the interface is interpolated with the scene. previous and next are those images: where there's
+// interface in reach the scene is blended again without it, so that none is carried along, and the interface that is the same
+// in both real frames goes over it in its place. What changes or moves stays as the network made it. The idea and how the
+// interface is taken off what shows through it are from Valarck's fork
+
+#ifndef MAP
+#define MAP 0
+#endif
+#ifndef WHOLE
+#define WHOLE 0
+#endif
+#ifndef CLEAN
+#define CLEAN 0
+#endif
 
 #if HALF
 #define real half
@@ -50,7 +73,15 @@ cbuffer Constants : register(b0)
 	int2 backBase, uiBase;
 	int2 hudlessBase;
 	uint uiMode;
+#if MAP
+	uint flowWidth;     // in this order none of the pairs lies across two of the buffer's vectors, where HLSL would pad
+	uint2 flowSize, flowOutput;
+	float2 texel;       // 1 / the output's size, XeFG's
+	float flowScale;
+	float time;
+#else
 	uint separate;      // next along the vectors is in warped3 (10-bit outputs), not in the others' alphas
+#endif
 };
 
 SamplerState linearClamp : register(s0);
@@ -58,50 +89,115 @@ Texture2D<float4> previous : register(t0);
 Texture2D<float4> next : register(t1);
 Texture2D<float2> vectors : register(t2);
 Texture2D<float> dither : register(t3);
-ByteAddressBuffer splat : register(t4); // XeFG's: the vector that lands on a cell, x of all cells and then y, 0: none
 Texture2D<uint4> features : register(t5);
+#if MAP
+ByteAddressBuffer flows : register(t6); // to the previous frame and to the next, half floats
+RWByteAddressBuffer map : register(u1);
+#else
+ByteAddressBuffer splat : register(t4); // XeFG's: the vector that lands on a cell, x of all cells and then y, 0: none
 Texture2D<float4> warped0 : register(t6);     // previous along the flow, alpha: red of next along the vectors
 Texture2D<float4> warped1 : register(t7);     // next along the flow, alpha: green
 Texture2D<float4> warped2 : register(t8);     // previous along the vectors, alpha: blue
+Texture2D<float4> warped3 : register(t15);
+#endif
 StructuredBuffer<uint4> weights : register(t9);
 StructuredBuffer<float4> scales : register(t10);
 StructuredBuffer<float4> biases : register(t11);
+#if CLEAN
+Texture2D<float4> shown0 : register(t12); // the two real frames as they are shown
+Texture2D<float4> shown1 : register(t13);
+RWByteAddressBuffer mask : register(u2);  // XeFGUiMask.hlsl's
+#else
 Texture2D<float4> hudless : register(t12);
 Texture2D<float4> ui : register(t13);
 Texture2D<float4> back : register(t14);
-Texture2D<float4> warped3 : register(t15);
+#endif
 RWTexture2D<float4> output : register(u0);
 
 #define TABLE(r) "DescriptorTable(SRV(" #r ")), "
+#define SAMPLER "StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, " \
+	"addressV=TEXTURE_ADDRESS_CLAMP, addressW=TEXTURE_ADDRESS_CLAMP)"
+#if CLEAN
+#define RS "RootConstants(num32BitConstants=46, b0), " TABLE(t0) TABLE(t1) TABLE(t2) TABLE(t3) TABLE(t5) TABLE(t6) \
+	TABLE(t9) TABLE(t10) TABLE(t11) TABLE(t12) TABLE(t13) "DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), " SAMPLER
+#elif MAP
+#define RS "RootConstants(num32BitConstants=46, b0), " TABLE(t0) TABLE(t1) TABLE(t2) TABLE(t3) TABLE(t5) TABLE(t6) \
+	TABLE(t9) TABLE(t10) TABLE(t11) TABLE(t12) TABLE(t13) TABLE(t14) "DescriptorTable(UAV(u0)), UAV(u1), " SAMPLER
+#else
 #define RS "RootConstants(num32BitConstants=38, b0), " TABLE(t0) TABLE(t1) TABLE(t2) TABLE(t3) TABLE(t4) TABLE(t5) \
 	TABLE(t6) TABLE(t7) TABLE(t8) TABLE(t9) TABLE(t10) TABLE(t11) TABLE(t12) TABLE(t13) TABLE(t14) TABLE(t15) \
-	"DescriptorTable(UAV(u0)), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, " \
-	"addressV=TEXTURE_ADDRESS_CLAMP, addressW=TEXTURE_ADDRESS_CLAMP)"
+	"DescriptorTable(UAV(u0)), " SAMPLER
+#endif
 
 // The blend's weights, in the order of XeFG's: previous among the vectors' warps, the vectors' among all warps, previous
 // among the flow's, previous among the unwarped, the warps among everything
-enum { VectorsPrevious, Vectors, FlowPrevious, StillPrevious, Warps, Shares };
+enum { VectorsPrevious, Vectors, FlowPrevious, StillPrevious, Warps };
 
 static const float Sharpness = 1.5;        // times f(1 - f), 1 is Catmull-Rom
 static const float Still = 0.25;           // output pixels between the real frames up to which nothing moves
 static const real Used = 0.95;             // a share from which on the rest isn't read
 static const float Noise = 12.0 / 65025.0; // squared difference of two pixels that are the same
 static const float Coarse = 16.0 / 255.0;  // difference of two pairs' means up to which only their detail differs
+static const float RefusedLow = 0.05, RefusedHigh = 0.2; // the vectors' share from and by which they can take over
+static const float ApartLow = 0.15, ApartHigh = 0.3;     // the frames' largest difference up to which they do
 static const float3 Luma = float3(0.299, 0.587, 0.114);
 
-// How far the motion of a cell next to one that moves like this can be from it on the same surface, in output pixels. A
-// road in perspective changes by about half a pixel from cell to cell, whatever the resolution
-float Alike(float2 motion) { return min(0.5 + 0.08 * length(motion), 1.5); }
+#include "Alike.hlsli"
+
+#if MAP
+#define toOutput cellSize
+#include "XeFGWarps.hlsli"
+#else
+// XeFG's textures: previous (0) and next (1) along the flow, and along the vectors
+void AlongFlow(uint2 corner, out float3 flow0[4], out float3 flow1[4])
+{
+	[unroll] for (uint i = 0; i < 4; i++)
+	{
+		const int3 p = int3(corner | uint2(i & 1, i >> 1), 0);
+		flow0[i] = warped0.Load(p).rgb;
+		flow1[i] = warped1.Load(p).rgb;
+	}
+}
+
+void AlongVectors(uint2 corner, out float3 moved0[4], out float3 moved1[4])
+{
+	[unroll] for (uint i = 0; i < 4; i++)
+	{
+		const int3 p = int3(corner | uint2(i & 1, i >> 1), 0);
+		const float4 c = warped2.Load(p);
+		moved0[i] = c.rgb;
+
+		[branch] if (separate)
+			moved1[i] = warped3.Load(p).rgb;
+		else
+			moved1[i] = float3(warped0.Load(p).a, warped1.Load(p).a, c.a);
+	}
+}
 
 float2 Cell(uint x, uint y) { return float2(f16tof32(x), f16tof32(y)); }
+#endif
 
 // The quad's motion to the next frame in splat cells. edge: something that moves differently is next to it, or nothing
 // lands here
 float2 Motion(int2 corner, out bool edge)
 {
-	const float2 texel = 1.0 / float2(size), middle = float2(corner) + 1.0;
+#if !MAP
+	const float2 texel = 1.0 / float2(size);
+#endif
+	const float2 middle = float2(corner) + 1.0;
 	const float2 position = middle * texel * float2(vectorSize) + cellOffset;
 	const int2 cell = clamp(int2(floor(position)), 0, vectorSize - 1);
+#if MAP
+	const uint own = map.Load((MapPlane() + MapAt(cell)) << 2);
+	edge = own == Edge;
+
+	// Its pixels go by the vectors XeFG picks
+	[branch] if (edge)
+		return 0;
+
+	float2 motion = Unpacked(own);
+	bool hole = false;
+#else
 	const uint plane = splatWidth * splatHeight;
 	uint x, y;
 
@@ -128,13 +224,12 @@ float2 Motion(int2 corner, out bool edge)
 			splat.Load(around.w << 2));
 		const uint4 ys = uint4(splat.Load((around.x + plane) << 2), splat.Load((around.y + plane) << 2),
 			splat.Load((around.z + plane) << 2), splat.Load((around.w + plane) << 2));
-		const float4 dx = (f16tof32(xs) - f16tof32(x)) * cellSize.x, dy = (f16tof32(ys) - f16tof32(y)) * cellSize.y;
-		const float limit = Alike(Cell(x, y) * cellSize);
-		edge = x == 0 || any(xs == 0) || any(dx * dx + dy * dy > limit * limit);
+		edge = x == 0 || any(xs == 0) || Unlike(xs, ys, Cell(x, y), cellSize);
 	}
 
 	float2 motion = Cell(x, y);
 	bool hole = x == 0;
+#endif
 
 	if (!hole)
 	{
@@ -184,8 +279,11 @@ Quad Warp(Texture2D<float4> frame, float2 position, int2 base, int2 extent, floa
 {
 	const float2 low = (float2(base) + 0.5001) * texel, high = (float2(base + extent) - 0.5001) * texel;
 	const float2 uv = position * texel, f = frac(position - 0.5);
-	const float4 x = clamp(uv.x + float4(-1, 0, 1, 2) * texel.x, low.x, high.x);
-	const float4 y = clamp(uv.y + float4(-1, 0, 1, 2) * texel.y, low.y, high.y);
+	float4 x = uv.x + float4(-1, 0, 1, 2) * texel.x, y = uv.y + float4(-1, 0, 1, 2) * texel.y;
+#if !WHOLE
+	x = clamp(x, low.x, high.x);
+	y = clamp(y, low.y, high.y);
+#endif
 
 	Quad quad;
 	quad.sharpen = real2(Sharpness * f * (1.0 - f));
@@ -213,8 +311,61 @@ real3 Sharp(Quad quad, uint x, uint y, out real3 mean)
 		high + margin);
 }
 
+// The network's last layer: weight k of the quad's pixel i
+real Weight(uint4 feature, uint i, uint k)
+{
+	const uint4 g = weights[i + 4 * k];
+	const int sum = dot4add_i8packed(feature.w, g.w, dot4add_i8packed(feature.z, g.z,
+		dot4add_i8packed(feature.y, g.y, dot4add_i8packed(feature.x, g.x, 0))));
+	return real(1.0 / (1.0 + exp(-(float(sum) * scales[k][i] + biases[k][i]))));
+}
+
 float Smooth(float x) { x = saturate(x); return x * x * (3.0 - 2.0 * x); }
 
+#if CLEAN
+#include "UiApart.hlsli"
+
+float Most(float3 v) { return max(max(v.x, v.y), v.z); }
+float Least(float3 v) { return min(min(v.x, v.y), v.z); }
+float Linear(float from, float to, float x) { return saturate((x - from) / (to - from)); }
+
+// The bits of the cells within 8 pixels of position, a word
+uint UiNear(float2 position)
+{
+	const uint2 cells = (size + 7) / 8, cell = uint2(clamp(int2(position), 0, int2(size) - 1)) / 8;
+	return mask.Load((cells.x * (cells.y + cell.y) + cell.x) << 2);
+}
+
+// Whether what a warp finds in a frame at position is interface that goes along with the scene, a name over a car: the other
+// frame has none there. bit: the other frame's
+bool Follows(Texture2D<float4> shown, Texture2D<float4> bare, float2 position, float2 frameTexel, uint bit)
+{
+	// Clearly, or what hardly differs would come and go from quad to quad
+	return Most(abs(shown.SampleLevel(linearClamp, position * frameTexel, 0).rgb - bare.SampleLevel(linearClamp, position * frameTexel, 0).rgb)) > 0.05 &&
+		!(UiNear(position) & bit);
+}
+
+// The most of the scene that can show through the interface: what it adds is neither less than nothing nor more than it hides
+float Through(float3 shown, float3 bare)
+{
+	return min(Least(shown / max(bare, 0.002)), Least((1.0 - shown) / max(1.0 - bare, 0.002)));
+}
+
+// Interface that both frames have at a pixel over the scene of the generated one, through: how much of what is behind shows.
+// alike: how far it's the same in both
+float3 Over(float3 shownA, float3 bareA, float3 shownB, float3 bareB, float3 scene, float through, out float alike)
+{
+	const float3 overA = shownA - through * bareA, overB = shownB - through * bareB;
+	const float off = lerp(0.15, 1.0, Linear(0.0, 0.06, Most(abs(bareB - bareA))));
+	alike = Linear(0.12 * off, 0.04 * off, Most(abs(overA - overB)));
+	// As it is in the frame whose scene is more like this one there
+	const float3 farA = scene - bareA, farB = scene - bareB;
+	const float a = dot(farA, farA) + 1e-5, b = dot(farB, farB) + 1e-5;
+	return saturate(lerp(overA, overB, a / (a + b)) + through * scene);
+}
+#endif
+
+#if !CLEAN
 // XeFG's UI modes
 float3 WithUi(float3 color, int2 p)
 {
@@ -244,6 +395,7 @@ float3 WithUi(float3 color, int2 p)
 
 	return color;
 }
+#endif
 
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
@@ -254,72 +406,69 @@ void main(uint3 id : SV_DispatchThreadID)
 	if (any(uint2(corner) >= size))
 		return;
 
+#if CLEAN
+	// Most quads have no interface in reach of what the blend took
+	// by its middle's motion and the nearest texel of the flow
+	const float2 at = float2(corner) + 1.0;
+	const uint cell = MapAt(clamp(int2(floor(texel * at * float2(vectorSize) + cellOffset)), -1, vectorSize));
+	const uint code = map.Load(cell << 2);
+	float2 picked = Unpacked(code);
+
+	[branch] if (int(code) >= int(Hole))
+	{
+		const uint2 more = map.Load2((2 * (MapPlane() + cell)) << 2);
+		picked = code == Hole ? asfloat(more) : Unpacked(more.x);
+	}
+
+	const uint2 texelOf = min(uint2(float2(flowSize - 1) / float2(flowOutput - 1) * at), flowSize - 1);
+	const float4 took = float4(at + toPrevious * picked * toOutput, at - picked * toOutput);
+	const float4 tookFlow = at.xyxy + flowScale * Flow(texelOf.x, texelOf.y);
+	const uint uiHere = UiNear(at);
+
+	[branch] if (!(uiHere | UiNear(took.xy) | UiNear(took.zw) | UiNear(tookFlow.xy) | UiNear(tookFlow.zw)))
+		return;
+#endif
 	bool edge;
 	const float2 motion = Motion(corner, edge) * cellSize;
 	// Whether to warp again
 	const bool moves = dot(motion, motion) * (1.0 + toPrevious) * (1.0 + toPrevious) > Still * Still && !edge;
 
-	// The network's last layer
 	const uint4 feature = features.Load(int3(id.xy, 0));
-	real w[4][Shares];
+	real w[4][3]; // VectorsPrevious, Vectors, Warps
 	uint i, k;
 
 	[unroll] for (i = 0; i < 4; i++)
-		[unroll] for (k = 0; k < Shares; k++)
-		{
-			const uint4 g = weights[i + 4 * k];
-			const int sum = dot4add_i8packed(feature.w, g.w, dot4add_i8packed(feature.z, g.z,
-				dot4add_i8packed(feature.y, g.y, dot4add_i8packed(feature.x, g.x, 0))));
-			w[i][k] = real(1.0 / (1.0 + exp(-(float(sum) * scales[k][i] + biases[k][i]))));
-		}
-
-	const bool flowUsed = !moves ||
-		min(min(w[0][Vectors], w[1][Vectors]), min(w[2][Vectors], w[3][Vectors])) < Used;
-	const bool stillUsed = !moves || min(min(w[0][Warps], w[1][Warps]), min(w[2][Warps], w[3][Warps])) < Used;
-
-	// Previous (0) and next (1) along the flow, along the vectors and as they are
-	real3 flow0[4], flow1[4], moved0[4], moved1[4], still0[4], still1[4], detail[4];
-
-	[unroll] for (i = 0; i < 4; i++)
-		flow0[i] = flow1[i] = moved0[i] = moved1[i] = still0[i] = still1[i] = detail[i] = real3(0, 0, 0);
-
-	[branch] if (flowUsed)
 	{
-		[unroll] for (i = 0; i < 4; i++)
-		{
-			const int3 p = int3(corner + int2(i & 1, i >> 1), 0);
-			const float4 a = warped0.Load(p), b = warped1.Load(p);
-			flow0[i] = real3(a.rgb);
-			flow1[i] = real3(b.rgb);
-			moved1[i] = real3(a.a, b.a, 0);
-		}
+		w[i][0] = Weight(feature, i, VectorsPrevious);
+		w[i][1] = Weight(feature, i, Vectors);
+		w[i][2] = Weight(feature, i, Warps);
 	}
 
-	[branch] if (stillUsed)
-	{
-		[unroll] for (i = 0; i < 4; i++)
-		{
-			const int2 p = corner + int2(i & 1, i >> 1);
-			still0[i] = real3(previous.Load(int3(p + previousBase, 0)).rgb);
-			still1[i] = real3(next.Load(int3(p + nextBase, 0)).rgb);
-		}
-	}
+	const bool flowUsed = !moves || min(min(w[0][1], w[1][1]), min(w[2][1], w[3][1])) < Used;
+	const bool stillUsed = !moves || min(min(w[0][2], w[1][2]), min(w[2][2], w[3][2])) < Used;
 
-	// What goes from the flow's warps to the vectors', and from the unwarped frames to the warps
-	float toVectors = 0, toWarps = 0;
-	// The share of previous in the detail, and how far it counts
-	float sharper = 0, alike = 0;
+	// The pixels' colors, first of the vectors' warps alone
+	real3 color[4];
+	float3 movedMean = 0;
+	// The difference between the vectors' two, mean of the squares and the largest
+	float movedError = 0, largest = 0;
 
 	[branch] if (!moves)
 	{
+		float3 moved0[4], moved1[4];
+#if MAP
+		float2 motions[4];
+		Picked(corner, motions);
+		AlongVectors(corner, motions, moved0, moved1);
+#else
+		AlongVectors(corner, moved0, moved1);
+#endif
 		[unroll] for (i = 0; i < 4; i++)
 		{
-			const int3 p = int3(corner + int2(i & 1, i >> 1), 0);
-			const float4 c = warped2.Load(p);
-			moved0[i] = real3(c.rgb);
-			moved1[i].b = real(c.a);
-			if (separate)
-				moved1[i] = real3(warped3.Load(p).rgb);
+			color[i] = lerp(real3(moved1[i]), real3(moved0[i]), w[i][0]);
+#if CLEAN
+			movedError += dot(moved0[i] - moved1[i], moved0[i] - moved1[i]) / 4.0;
+#endif
 		}
 	}
 	else
@@ -327,23 +476,6 @@ void main(uint3 id : SV_DispatchThreadID)
 		const Quad quad0 = Warp(previous, float2(corner + previousBase) + 0.5 + motion * toPrevious, previousBase,
 			previousSize, previousTexel);
 		const Quad quad1 = Warp(next, float2(corner + nextBase) + 0.5 - motion, nextBase, nextSize, nextTexel);
-		float flowError = 0, stillError = 0, movedError = 0;
-		float3 flowMean = 0, movedMean = 0;
-
-		[unroll] for (i = 0; i < 4; i++)
-		{
-			real3 mean0, mean1;
-			moved0[i] = Sharp(quad0, i & 1, i >> 1, mean0);
-			moved1[i] = Sharp(quad1, i & 1, i >> 1, mean1);
-			detail[i] = (moved0[i] - mean0) - (moved1[i] - mean1);
-
-			const real3 flowDifference = flow0[i] - flow1[i], stillDifference = still0[i] - still1[i];
-			flowError += dot(flowDifference, flowDifference) / 4.0;
-			stillError += dot(stillDifference, stillDifference) / 4.0;
-			flowMean += lerp(flow1[i], flow0[i], w[i][FlowPrevious]) / 4.0;
-			movedMean += lerp(mean1, mean0, w[i][VectorsPrevious]) / 4.0;
-		}
-
 		// In 32 bits, the sums of squares are small
 		float sum0 = 0, sum1 = 0, square0 = 0, square1 = 0, product = 0;
 
@@ -351,9 +483,7 @@ void main(uint3 id : SV_DispatchThreadID)
 			[unroll] for (k = 0; k < 4; k++)
 				if (!Corner(k, i))
 				{
-					const real3 difference = quad0.samples[i][k] - quad1.samples[i][k];
 					const real luma0 = dot(quad0.samples[i][k], real3(Luma)), luma1 = dot(quad1.samples[i][k], real3(Luma));
-					movedError += dot(difference, difference) / 12.0;
 					sum0 += luma0;
 					sum1 += luma1;
 					square0 += luma0 * luma0;
@@ -361,36 +491,158 @@ void main(uint3 id : SV_DispatchThreadID)
 					product += luma0 * luma1;
 				}
 
-		// The vectors' pair fits better, and shows the same but for the detail
-		const float3 apart = flowMean - movedMean;
-		toVectors = !flowUsed ? 1.0 : smoothstep(1.0, 1.6, (flowError + Noise) / (movedError + Noise)) *
-			(1.0 - smoothstep(Coarse * Coarse, 4.0 * Coarse * Coarse, dot(apart, apart) / 3.0));
-		toWarps = !stillUsed ? 1.0 : smoothstep(1.0, 1.6, (stillError + Noise) / (movedError + Noise));
+		[branch] if (flowUsed || stillUsed)
+			[unroll] for (i = 0; i < 4; i++)
+				[unroll] for (k = 0; k < 4; k++)
+					if (!Corner(k, i))
+					{
+						const real3 difference = quad0.samples[i][k] - quad1.samples[i][k];
+						movedError += dot(difference, difference) / 12.0;
+						largest = max(largest, abs(dot(difference, real3(Luma))));
+					}
 
 		// Detail comes from the frame that has more of it, where both have the same: a surface that comes closer is
 		// sharper in the next one
 		const float variance0 = max(square0 - sum0 * sum0 / 12.0, 0.0), variance1 = max(square1 - sum1 * sum1 / 12.0, 0.0);
-		sharper = variance0 * variance0 / (variance0 * variance0 + variance1 * variance1 + 1e-10);
-		alike = smoothstep(0.4, 0.7, (product - sum0 * sum1 / 12.0) / sqrt(variance0 * variance1 + 1e-9));
+		const float sharper = variance0 * variance0 / (variance0 * variance0 + variance1 * variance1 + 1e-10);
+		const float alike = smoothstep(0.4, 0.7, (product - sum0 * sum1 / 12.0) / sqrt(variance0 * variance1 + 1e-9));
+
+		[unroll] for (i = 0; i < 4; i++)
+		{
+			real3 mean0, mean1;
+			const real3 a = Sharp(quad0, i & 1, i >> 1, mean0), b = Sharp(quad1, i & 1, i >> 1, mean1);
+			movedMean += lerp(mean1, mean0, w[i][0]) / 4.0;
+			// Not against the network where it wants one of the two: the other has something in it that isn't there, like a
+			// HUD that moved along with the scene
+			const float undecided = saturate(4.0 * min(w[i][0], 1.0 - w[i][0]));
+			color[i] = lerp(b, a, w[i][0]) + real(alike * undecided * (sharper - w[i][0])) * ((a - mean0) - (b - mean1));
+		}
+	}
+
+	[branch] if (flowUsed)
+	{
+		float3 flow0[4], flow1[4];
+		AlongFlow(corner, flow0, flow1);
+		real3 flow[4];
+		float error = 0;
+		float3 mean = 0;
+
+		[unroll] for (i = 0; i < 4; i++)
+		{
+			const real3 difference = real3(flow0[i]) - real3(flow1[i]);
+			error += dot(difference, difference) / 4.0;
+			flow[i] = lerp(real3(flow1[i]), real3(flow0[i]), Weight(feature, i, FlowPrevious));
+			mean += flow[i] / 4.0;
+		}
+
+		// How far the vectors' take over the flow's share: they fit better, and show the same but for the detail
+		const float3 apart = mean - movedMean;
+		const float toVectors = !moves ? 0.0 : smoothstep(1.0, 1.6, (error + Noise) / (movedError + Noise)) *
+			(1.0 - smoothstep(Coarse * Coarse, 4.0 * Coarse * Coarse, dot(apart, apart) / 3.0)) *
+			(1.0 - smoothstep(ApartLow, ApartHigh, largest));
+
+		[unroll] for (i = 0; i < 4; i++)
+			color[i] = lerp(flow[i], color[i], real(lerp(w[i][1], 1.0, toVectors * smoothstep(RefusedLow, RefusedHigh, w[i][1]))));
+	}
+
+	[branch] if (stillUsed)
+	{
+		real3 still0[4], still1[4];
+		float error = 0;
+
+		[unroll] for (i = 0; i < 4; i++)
+		{
+			const int2 p = corner + int2(i & 1, i >> 1);
+			still0[i] = real3(previous.Load(int3(p + previousBase, 0)).rgb);
+			still1[i] = real3(next.Load(int3(p + nextBase, 0)).rgb);
+		}
+
+		[unroll] for (i = 0; i < 4; i++)
+		{
+			const real3 difference = still0[i] - still1[i];
+			error += dot(difference, difference) / 4.0;
+		}
+
+#if CLEAN
+		// The network saw the interface, which doesn't move, and gives the unwarped frames a large share under and next to it.
+		// They only get it where the scene doesn't move either: they fit much better, by more than a surface's grain
+		const float unmoved = Linear(1.0, 0.5, (sqrt(error) + 0.03) / (sqrt(movedError) + 0.03));
+
+		[unroll] for (i = 0; i < 4; i++)
+			color[i] = lerp(color[i], lerp(still1[i], still0[i], Weight(feature, i, StillPrevious)), real(unmoved * (1.0 - w[i][2])));
+#else
+		// And the warps the unwarped frames'
+		const float toWarps = !moves ? 0.0 : smoothstep(1.0, 1.6, (error + Noise) / (movedError + Noise));
+
+		[unroll] for (i = 0; i < 4; i++)
+			color[i] = lerp(lerp(still1[i], still0[i], Weight(feature, i, StillPrevious)), color[i],
+				real(lerp(w[i][2], 1.0, toWarps * smoothstep(0.3, 0.7, w[i][2]))));
+#endif
+	}
+
+#if CLEAN
+	const bool follows = Follows(shown0, previous, took.xy, previousTexel, 2) || Follows(shown1, next, took.zw, nextTexel, 1) ||
+		(flowUsed && (Follows(shown0, previous, tookFlow.xy, previousTexel, 2) || Follows(shown1, next, tookFlow.zw, nextTexel, 1)));
+
+	// How much shows through the interface: by what the shown pixels change and what the scene behind them does, over the quad.
+	// If that hardly changes, the most that can
+	float3 bareA[4], bareB[4], shownA[4], shownB[4];
+	bool hasA[4], hasB[4];
+	float top[4], products = 0, squares = 0, tops = 0, both = 0;
+
+	[unroll] for (i = 0; i < 4; i++)
+	{
+		const int3 p = int3(min(corner + int2(i & 1, i >> 1), int2(size) - 1), 0);
+		bareA[i] = previous.Load(p).rgb;
+		bareB[i] = next.Load(p).rgb;
+		shownA[i] = shown0.Load(p).rgb;
+		shownB[i] = shown1.Load(p).rgb;
 	}
 
 	[unroll] for (i = 0; i < 4; i++)
 	{
-		const int2 p = corner + int2(i & 1, i >> 1);
+		hasA[i] = Apart(shownA[i], bareA[i]);
+		hasB[i] = Apart(shownB[i], bareB[i]);
+		top[i] = saturate(min(Through(shownA[i], bareA[i]), Through(shownB[i], bareB[i])));
 
+		if (hasA[i] && hasB[i])
+		{
+			const float3 changes = bareB[i] - bareA[i];
+			products += dot(shownB[i] - shownA[i], changes);
+			squares += dot(changes, changes);
+			tops += top[i];
+			both++;
+		}
+	}
+
+	const float through = (tops * 0.0004 + products) / (both * 0.0004 + squares + 1e-9);
+
+	[unroll] for (i = 0; i < 4; i++)
+	{
+		const int2 p = corner + int2(i & 1, i >> 1);
 		if (any(uint2(p) >= size))
 			continue;
 
-		// Not against the network where it wants one of the two: the other has something in it that isn't there, like a
-		// HUD that moved along with the scene
-		const float undecided = saturate(4.0 * min(w[i][VectorsPrevious], 1.0 - w[i][VectorsPrevious]));
-		const float3 moved = lerp(moved1[i], moved0[i], w[i][VectorsPrevious]) +
-			alike * undecided * (sharper - w[i][VectorsPrevious]) * detail[i];
-		const float3 flow = lerp(flow1[i], flow0[i], w[i][FlowPrevious]);
-		const float3 still = lerp(still1[i], still0[i], w[i][StillPrevious]);
-		const float3 warps = lerp(flow, moved, lerp(w[i][Vectors], 1.0, toVectors));
-		const float3 color = lerp(still, warps, lerp(w[i][Warps], 1.0, toWarps * smoothstep(0.3, 0.7, w[i][Warps])));
-
-		output[p + outBase] = float4(WithUi(color, p), 1.0);
+		if (!hasA[i] && !hasB[i])
+		{
+			if (!follows)
+				output[p + outBase] = float4(color[i], 1.0);
+		}
+		else if (hasA[i] && hasB[i])
+		{
+			float alike;
+			const float3 over = Over(shownA[i], bareA[i], shownB[i], bareB[i], color[i], clamp(through, 0.0, top[i]), alike);
+			if (alike > 0.0)
+				output[p + outBase] = float4(over, 1.0);
+		}
 	}
+#else
+	[unroll] for (i = 0; i < 4; i++)
+	{
+		const int2 p = corner + int2(i & 1, i >> 1);
+
+		if (all(uint2(p) < size))
+			output[p + outBase] = float4(WithUi(color[i], p), 1.0);
+	}
+#endif
 }

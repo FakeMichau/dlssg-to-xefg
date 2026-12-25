@@ -22,6 +22,7 @@
 #include <cstring>
 #include <format>
 #include <mutex>
+#include <vector>
 #include <string>
 
 using Microsoft::WRL::ComPtr;
@@ -184,6 +185,48 @@ namespace
 			return CreateXeFGPipeline(self, desc, riid, pipelineState);
 
 		return originalCreateComputePipelineState(self, desc, riid, pipelineState);
+	}
+
+	constexpr size_t SlotCreateDescriptorHeap = 14;
+
+	using CreateDescriptorHeapFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**);
+	CreateDescriptorHeapFn originalCreateDescriptorHeap = nullptr;
+
+	// XeFG's shader visible heaps, with room for the dll's views after XeFG's own descriptors
+	struct Grown
+	{
+		ComPtr<ID3D12DescriptorHeap> heap;
+		uint64_t gpu;
+		SIZE_T cpu;
+		uint32_t count, increment; // XeFG's
+	};
+	std::mutex grownLock;
+	std::vector<Grown> grown;
+
+	__declspec(noinline) HRESULT CreateXeFGHeap(ID3D12Device* self, const D3D12_DESCRIPTOR_HEAP_DESC* desc, REFIID riid, void** out)
+	{
+		auto larger = *desc;
+		larger.NumDescriptors += WaveMatrix::RoomSize;
+		ComPtr<ID3D12DescriptorHeap> heap;
+		if (FAILED(originalCreateDescriptorHeap(self, &larger, IID_PPV_ARGS(&heap))))
+			return originalCreateDescriptorHeap(self, desc, riid, out);
+
+		std::scoped_lock guard(grownLock);
+		// The ones XeFG released, which only this list holds
+		std::erase_if(grown, [](const Grown& g) { g.heap->AddRef(); return g.heap->Release() == 1; });
+		grown.push_back({ heap, heap->GetGPUDescriptorHandleForHeapStart().ptr, heap->GetCPUDescriptorHandleForHeapStart().ptr,
+			desc->NumDescriptors, self->GetDescriptorHandleIncrementSize(desc->Type) });
+		return heap->QueryInterface(riid, out);
+	}
+
+	// Leaves no frame of the dll's behind for others' calls either, see CreateComputePipelineState
+	HRESULT STDMETHODCALLTYPE CreateDescriptorHeap(ID3D12Device* self, const D3D12_DESCRIPTOR_HEAP_DESC* desc, REFIID riid, void** out)
+	{
+		if (desc && out && desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && (desc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) &&
+			FromXeFG(_ReturnAddress()))
+			return CreateXeFGHeap(self, desc, riid, out);
+
+		return originalCreateDescriptorHeap(self, desc, riid, out);
 	}
 
 	// AMD's driver extension factory of device, null on any other GPU or driver
@@ -684,6 +727,7 @@ bool WaveMatrix::HookPipelines(ID3D12Device* device)
 			VtableHooks::See(vtable);
 			Patch(vtable, SlotCreateComputePipelineState, reinterpret_cast<void*>(&CreateComputePipelineState),
 				originalCreateComputePipelineState);
+			Patch(vtable, SlotCreateDescriptorHeap, reinterpret_cast<void*>(&CreateDescriptorHeap), originalCreateDescriptorHeap);
 			return true;
 		}();
 
@@ -761,6 +805,20 @@ bool WaveMatrix::HasAmdExtension(ID3D12Device* device)
 }
 
 bool WaveMatrix::InScope() { return scopes != 0; }
+
+bool WaveMatrix::Room(D3D12_GPU_DESCRIPTOR_HANDLE table, uint32_t index, D3D12_CPU_DESCRIPTOR_HANDLE& cpu, D3D12_GPU_DESCRIPTOR_HANDLE& gpu)
+{
+	std::scoped_lock guard(grownLock);
+	for (const auto& g : grown)
+		if (table.ptr >= g.gpu && table.ptr < g.gpu + uint64_t(g.count) * g.increment && index < RoomSize)
+		{
+			const uint64_t offset = uint64_t(g.count + index) * g.increment;
+			cpu = { g.cpu + SIZE_T(offset) };
+			gpu = { g.gpu + offset };
+			return true;
+		}
+	return false;
+}
 
 WaveMatrix::Scope::Scope()
 {
