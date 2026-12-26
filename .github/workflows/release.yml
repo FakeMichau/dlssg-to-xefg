@@ -66,12 +66,21 @@ jobs:
           $us = [char]0x1f
 
           # Works with any reachable tag naming scheme and skips the current tag on reruns
-          $prev = git describe --tags --abbrev=0 --exclude="$tag" HEAD 2>$null
-          if ($LASTEXITCODE -ne 0) { $prev = $null }
+          $prev = $null
+          try {
+            $found = git describe --tags --abbrev=0 --exclude="$tag" HEAD 2>$null
+            if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($found)) {
+              $prev = $found.Trim()
+            }
+          } catch {
+            $prev = $null
+          }
           $range = if ($prev) { @("$prev..HEAD") } else { @("-n", "1") }
 
           function Get-FirstSentences([string]$text, [int]$max = 2) {
-            $sents = [regex]::Split($text.Trim(), '(?<=[.!?])\s+(?=[A-Z0-9"`])')
+            $trimmed = $text.Trim()
+            if (-not $trimmed) { return '' }
+            $sents = @([regex]::Split($trimmed, '(?<=[.!?])\s+(?=[A-Z0-9"`])'))
             $take = [Math]::Min($max, $sents.Count)
             return ($sents[0..($take - 1)] -join ' ').Trim()
           }
@@ -149,7 +158,7 @@ jobs:
             foreach ($unit in $allUnits) {
               foreach ($s in [regex]::Split($unit, '(?<=[.!?])\s+(?=[A-Z0-9"`])')) {
                 $st = $s.Trim()
-                if (-not $stockNote -and $st.Length -le 200 -and $st -notmatch '^(?i)Without ' -and $st -match "(?i)(XeFG's (splat|own|Init|shaders|blend|stem)|XeFG (blurs|normally|only|stops|turns down)|stock XeFG)") {
+                if (-not $stockNote -and $st.Length -le 200 -and $st -notmatch '^(?i)(Without |So |A self-test )' -and $st -match "(?i)(XeFG's (splat|own|Init|blend|stem)|XeFG (blurs|normally|only|stops|turns down)|stock XeFG)") {
                   $stockNote = $st
                 }
               }
@@ -168,7 +177,7 @@ jobs:
             } elseif ($isStockLimit) {
               $parts += '**Scope:** Improvement over stock XeFG'
             }
-            if ($stockNote -and ($opening -notlike "*$stockNote*")) {
+            if ($stockNote -and (-not $opening.Contains($stockNote))) {
               $parts += ('**vs. stock XeFG:** ' + $stockNote)
             }
 
