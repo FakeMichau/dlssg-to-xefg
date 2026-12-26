@@ -88,7 +88,7 @@ jobs:
               }
             }
             while ($clean.Count -gt 0 -and [string]::IsNullOrWhiteSpace($clean[-1])) {
-              $clean = if ($clean.Count -gt 1) { $clean[0..($clean.Count - 2)] } else { @() }
+              $clean = if ($clean.Count -gt 1) { @($clean[0..($clean.Count - 2)]) } else { @() }
             }
 
             $blocks = @()
@@ -126,7 +126,52 @@ jobs:
             }
             . $flush
 
+            # Keep stock XeFG comparison sentences (when the commit mentions them) and flag clear mod fixes
+            $stockNote = $null
+            $allUnits = @()
+            foreach ($blk in $blocks) {
+              if ($blk.Type -eq 'para') {
+                $allUnits += (($blk.Lines | ForEach-Object { $_.Trim() }) -join ' ').Trim()
+              } elseif ($blk.Type -eq 'list') {
+                $cur = @()
+                foreach ($ln in $blk.Lines) {
+                  if ($ln -match '^\s*[-*]\s+') {
+                    if ($cur.Count -gt 0) { $allUnits += ($cur -join ' ').Trim() }
+                    $cur = @($ln -replace '^\s*[-*]\s+', '')
+                  } else {
+                    $cur += $ln.Trim()
+                  }
+                }
+                if ($cur.Count -gt 0) { $allUnits += ($cur -join ' ').Trim() }
+              }
+            }
+
+            foreach ($unit in $allUnits) {
+              foreach ($s in [regex]::Split($unit, '(?<=[.!?])\s+(?=[A-Z0-9"`])')) {
+                $st = $s.Trim()
+                if (-not $stockNote -and $st.Length -le 200 -and $st -notmatch '^(?i)Without ' -and $st -match "(?i)(XeFG's (splat|own|Init|shaders|blend|stem)|XeFG (blurs|normally|only|stops|turns down)|stock XeFG)") {
+                  $stockNote = $st
+                }
+              }
+            }
+
+            $allText = ($allUnits -join ' ')
+            $isModFix = $allText -match '(?i)(Since build \d+|broke|did nothing|failed to|no longer (leaves|shows|mixes|turns|runs)|regression)'
+            $isStockLimit = $allText -match "(?i)(XeFG (blurs|normally|only|stops|turns down|takes)|XeFG's Init takes)"
+            $opening = if ($blocks.Count -gt 0 -and $blocks[0].Type -eq 'para') {
+              Get-FirstSentences ((($blocks[0].Lines | ForEach-Object { $_.Trim() }) -join ' ').Trim()) 2
+            } else { '' }
+
             $parts = @('### ' + $subject + ' (`' + $csha + '`)')
+            if ($isModFix -and -not $isStockLimit) {
+              $parts += '**Scope:** Fix in this mod'
+            } elseif ($isStockLimit) {
+              $parts += '**Scope:** Improvement over stock XeFG'
+            }
+            if ($stockNote -and ($opening -notlike "*$stockNote*")) {
+              $parts += ('**vs. stock XeFG:** ' + $stockNote)
+            }
+
             $hasSummary = $false
             $hasTest = $false
 
