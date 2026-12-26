@@ -17,6 +17,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: true
+          fetch-depth: 0
 
       # dxil-spirv's libs only change with its commit or the CMake flags in the vcxproj, so they're built once per
       # change of either and restored from the cache after
@@ -58,8 +59,159 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          $tag = "build-${{ github.run_number }}"
           $sha = "${{ github.sha }}".Substring(0, 7)
-          gh release create "build-${{ github.run_number }}" $env:ZIP `
+          $rs = [char]0x1e
+          $us = [char]0x1f
+
+          # Works with any reachable tag naming scheme and skips the current tag on reruns
+          $prev = git describe --tags --abbrev=0 --exclude="$tag" HEAD 2>$null
+          if ($LASTEXITCODE -ne 0) { $prev = $null }
+          $range = if ($prev) { @("$prev..HEAD") } else { @("-n", "1") }
+
+          function Get-FirstSentences([string]$text, [int]$max = 2) {
+            $sents = [regex]::Split($text.Trim(), '(?<=[.!?])\s+(?=[A-Z0-9"`])')
+            $take = [Math]::Min($max, $sents.Count)
+            return ($sents[0..($take - 1)] -join ' ').Trim()
+          }
+
+          function Format-CommitSection([string]$subject, [string]$csha, [string]$body) {
+            $rawLines = ($body -replace "`r`n", "`n") -split "`n"
+            $coauthors = @()
+            $clean = @()
+            foreach ($ln in $rawLines) {
+              if ($ln -match '^(?i)Co-authored-by:\s*(.+?)(?:\s*<.*>)?\s*$') {
+                $coauthors += $Matches[1].Trim()
+              } else {
+                $clean += $ln
+              }
+            }
+            while ($clean.Count -gt 0 -and [string]::IsNullOrWhiteSpace($clean[-1])) {
+              $clean = if ($clean.Count -gt 1) { $clean[0..($clean.Count - 2)] } else { @() }
+            }
+
+            $blocks = @()
+            $buf = @()
+            $btype = $null
+            $flush = {
+              if ($buf.Count -gt 0) {
+                $blocks += [pscustomobject]@{ Type = $btype; Lines = $buf }
+                $buf = @()
+                $btype = $null
+              }
+            }
+
+            foreach ($ln in $clean) {
+              $isBlank = [string]::IsNullOrWhiteSpace($ln)
+              $isBullet = $ln -match '^\s*[-*]\s+'
+              $isTable = ($ln -match '^ {2,}\S.*\s{2,}\S') -or ($btype -eq 'table' -and $ln -match '^ {2,}\S' -and -not $isBullet)
+
+              if ($isBlank) {
+                . $flush
+                continue
+              }
+              if ($isTable -and $btype -ne 'list') {
+                if ($btype -ne 'table') { . $flush; $btype = 'table' }
+                $buf += $ln
+              } elseif ($isBullet) {
+                if ($btype -ne 'list') { . $flush; $btype = 'list' }
+                $buf += $ln
+              } elseif ($btype -eq 'list' -and $ln -match '^ {2,}\S') {
+                $buf += $ln
+              } else {
+                if ($btype -ne 'para') { . $flush; $btype = 'para' }
+                $buf += $ln
+              }
+            }
+            . $flush
+
+            $parts = @('### ' + $subject + ' (`' + $csha + '`)')
+            $hasSummary = $false
+            $hasTest = $false
+
+            for ($i = 0; $i -lt $blocks.Count; $i++) {
+              $blk = $blocks[$i]
+              if ($blk.Type -eq 'table') {
+                $parts += ('```text' + "`n" + ($blk.Lines -join "`n") + "`n" + '```')
+                continue
+              }
+              if ($blk.Type -eq 'list') {
+                $items = @()
+                $cur = @()
+                foreach ($ln in $blk.Lines) {
+                  if ($ln -match '^\s*[-*]\s+') {
+                    if ($cur.Count -gt 0) { $items += ($cur -join ' ').Trim() }
+                    $cur = @($ln -replace '^\s*[-*]\s+', '')
+                  } else {
+                    $cur += $ln.Trim()
+                  }
+                }
+                if ($cur.Count -gt 0) { $items += ($cur -join ' ').Trim() }
+                $bulletMd = $items | ForEach-Object { '- ' + (Get-FirstSentences $_ 2) }
+                $parts += ($bulletMd -join "`n")
+                continue
+              }
+
+              $joined = (($blk.Lines | ForEach-Object { $_.Trim() }) -join ' ').Trim()
+              $isTest = $joined -match '^(?i)(Tested|Checked|Not run|Only run)\b'
+              $isMetric = $joined -match '(?i)(GPU time|PSNR|per (generated|real) frame|\b\d+(\.\d+)?\s*(->|to)\s*\d+(\.\d+)?\s*(ms|us|dB|%)|\b[+-]\d+%\b)'
+              $nextIsTable = ($i + 1 -lt $blocks.Count) -and ($blocks[$i + 1].Type -eq 'table')
+
+              if ($isTest -and -not $hasTest) {
+                $parts += ('**Testing:** ' + (Get-FirstSentences $joined 2))
+                $hasTest = $true
+              } elseif (-not $hasSummary -and $i -eq 0) {
+                $parts += (Get-FirstSentences $joined 2)
+                $hasSummary = $true
+              } elseif ($nextIsTable) {
+                $parts += $joined
+              } elseif ($isMetric) {
+                $parts += (Get-FirstSentences $joined 2)
+              } elseif (-not $hasSummary) {
+                $parts += (Get-FirstSentences $joined 2)
+                $hasSummary = $true
+              } elseif ($joined -match '^(?i)(The .* is now|Now |Fix(ed|es)? |Added |This )') {
+                $parts += (Get-FirstSentences $joined 2)
+              }
+            }
+
+            return [pscustomobject]@{
+              Markdown = ($parts -join "`n`n")
+              Coauthors = $coauthors
+            }
+          }
+
+          $raw = (git log @range --format="%h%x1f%s%x1f%b%x1e") -join "`n"
+          $entries = @($raw -split $rs | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+
+          $notes = @('Built from `' + $sha + '`.', '', '## Changes')
+          $allCoauthors = @()
+          foreach ($entry in $entries) {
+            $p = $entry -split $us, 3
+            $csha = $p[0]
+            $subj = $p[1]
+            $body = if ($p.Count -ge 3) { $p[2] } else { '' }
+            $sec = Format-CommitSection $subj $csha $body
+            $notes += ''
+            $notes += $sec.Markdown
+            $allCoauthors += $sec.Coauthors
+          }
+
+          $uniqueCoauthors = @($allCoauthors | Select-Object -Unique)
+          if ($uniqueCoauthors.Count -gt 0) {
+            $notes += ''
+            $notes += ('_Co-authored with ' + ($uniqueCoauthors -join ', ') + '._')
+          }
+
+          if ($prev) {
+            $notes += ''
+            $notes += '---'
+            $notes += '**Full Changelog**: https://github.com/${{ github.repository }}/compare/' + "$prev...$tag"
+          }
+
+          $notes -join "`n" | Set-Content -Path release-notes.md -Encoding utf8NoBOM
+          gh release create $tag $env:ZIP `
             --target "${{ github.sha }}" `
             --title "Build ${{ github.run_number }} ($sha)" `
-            --notes "Built from $sha."
+            --notes-file release-notes.md
