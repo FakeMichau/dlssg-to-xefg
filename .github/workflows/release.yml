@@ -90,7 +90,7 @@ jobs:
             $coauthors = @()
             $clean = @()
             foreach ($ln in $rawLines) {
-              if ($ln -match '^(?i)Co-authored-by:\s*(.+?)(?:\s*<.*>)?\s*$') {
+              if ($ln -match '(?i)^Co-authored-by:\s*(.+?)(?:\s*<.*>)?\s*$') {
                 $coauthors += $Matches[1].Trim()
               } else {
                 $clean += $ln
@@ -158,7 +158,7 @@ jobs:
             foreach ($unit in $allUnits) {
               foreach ($s in [regex]::Split($unit, '(?<=[.!?])\s+(?=[A-Z0-9"`])')) {
                 $st = $s.Trim()
-                if (-not $stockNote -and $st.Length -le 200 -and $st -notmatch '^(?i)(Without |So |A self-test )' -and $st -match "(?i)(XeFG's (splat|own|Init|blend|stem)|XeFG (blurs|normally|only|stops|turns down)|stock XeFG)") {
+                if (-not $stockNote -and $st.Length -le 200 -and $st -notmatch '(?i)^(Without |So |A self-test )' -and $st -match "(?i)(XeFG's (splat|own|Init|blend|stem)|XeFG (blurs|normally|only|stops|turns down)|stock XeFG)") {
                   $stockNote = $st
                 }
               }
@@ -208,7 +208,7 @@ jobs:
               }
 
               $joined = (($blk.Lines | ForEach-Object { $_.Trim() }) -join ' ').Trim()
-              $isTest = $joined -match '^(?i)(Tested|Checked|Not run|Only run)\b'
+              $isTest = $joined -match '(?i)^(Tested|Checked|Not run|Only run)\b'
               $isMetric = $joined -match '(?i)(GPU time|PSNR|per (generated|real) frame|\b\d+(\.\d+)?\s*(->|to)\s*\d+(\.\d+)?\s*(ms|us|dB|%)|\b[+-]\d+%\b)'
               $nextIsTable = ($i + 1 -lt $blocks.Count) -and ($blocks[$i + 1].Type -eq 'table')
 
@@ -225,7 +225,7 @@ jobs:
               } elseif (-not $hasSummary) {
                 $parts += (Get-FirstSentences $joined 2)
                 $hasSummary = $true
-              } elseif ($joined -match '^(?i)(The .* is now|Now |Fix(ed|es)? |Added |This )') {
+              } elseif ($joined -match '(?i)^(The .* is now|Now |Fix(ed|es)? |Added |This )') {
                 $parts += (Get-FirstSentences $joined 2)
               }
             }
@@ -261,7 +261,7 @@ jobs:
           if ($prev) {
             $notes += ''
             $notes += '---'
-            $notes += '**Full Changelog**: https://github.com/${{ github.repository }}/compare/' + "$prev...$tag"
+            $notes += '**Full diff**: https://github.com/${{ github.repository }}/compare/' + "$prev...$tag"
           }
 
           $notes -join "`n" | Set-Content -Path release-notes.md -Encoding utf8NoBOM
