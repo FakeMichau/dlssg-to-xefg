@@ -118,6 +118,76 @@ void Diagnostics::ContextCreated(int32_t model, bool xmxNetwork, XmxUploads::Mod
 		Log::Info("XMX constant uploads: {} ({})", XmxUploads::Name(uploads), (int32_t)uploads);
 }
 
+namespace
+{
+	HMODULE ModuleOf(const void* address)
+	{
+		HMODULE module = nullptr;
+		GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+			static_cast<LPCSTR>(address), &module);
+		return module;
+	}
+
+	// igd12umd64.dll+A1C3DF, or the bare address outside of every module
+	std::string Where(const void* address)
+	{
+		char path[MAX_PATH]{};
+		const HMODULE module = ModuleOf(address);
+		if (!module || !GetModuleFileNameA(module, path, sizeof(path)))
+			return std::format("{:X}", reinterpret_cast<uintptr_t>(address));
+
+		const char* name = strrchr(path, '\\');
+		return std::format("{}+{:X}", name ? name + 1 : path, reinterpret_cast<uintptr_t>(address) - reinterpret_cast<uintptr_t>(module));
+	}
+
+	LONG CALLBACK OnException(EXCEPTION_POINTERS* info)
+	{
+		static std::atomic<DWORD> busy = 0;
+		static std::atomic<uint32_t> reports = 0;
+		const auto& record = *info->ExceptionRecord;
+		const DWORD code = record.ExceptionCode;
+		if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION && code != EXCEPTION_PRIV_INSTRUCTION &&
+			code != EXCEPTION_IN_PAGE_ERROR && code != EXCEPTION_INT_DIVIDE_BY_ZERO)
+			return EXCEPTION_CONTINUE_SEARCH;
+
+		// One at a time, and none that happens while this one is written down
+		DWORD nobody = 0;
+		if (reports >= 3 || !busy.compare_exchange_strong(nobody, GetCurrentThreadId()))
+			return EXCEPTION_CONTINUE_SEARCH;
+
+		// Without this function itself: what follows is the system's dispatching, then the calls of the thread that failed
+		void* frames[48];
+		const USHORT count = CaptureStackBackTrace(1, USHORT(std::size(frames)), frames, nullptr);
+		const std::string at = Where(record.ExceptionAddress);
+		const HMODULE self = ModuleOf(&busy), xefg = GetModuleHandleW(L"libxess_fg.dll");
+		bool ours = _strnicmp(at.c_str(), "igd", 3) == 0 || _strnicmp(at.c_str(), "libxess", 7) == 0 || ModuleOf(record.ExceptionAddress) == self;
+		std::string stack;
+		for (USHORT i = 0; i < count; i++)
+		{
+			const HMODULE module = ModuleOf(frames[i]);
+			ours |= module && (module == self || module == xefg);
+			stack += (i ? " " : "") + Where(frames[i]);
+		}
+
+		if (ours && reports.fetch_add(1) < 3)
+		{
+			Log::Error("Exception {:08X} at {} on thread {}{}", uint32_t(code), at, GetCurrentThreadId(),
+				code == EXCEPTION_ACCESS_VIOLATION && record.NumberParameters >= 2
+					? std::format(", {} {:X}", record.ExceptionInformation[0] ? "writing" : "reading", uint64_t(record.ExceptionInformation[1])) : "");
+			Log::Error("Calls: {}", stack);
+		}
+
+		busy = 0;
+		return EXCEPTION_CONTINUE_SEARCH;
+	}
+} // namespace
+
+void Diagnostics::CrashReports()
+{
+	static const PVOID handler = AddVectoredExceptionHandler(1, OnException);
+	(void)handler;
+}
+
 void Diagnostics::DeviceRemoved(ID3D12Device* device)
 {
 	if (D3D12OnVk::IsDevice(device))

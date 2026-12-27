@@ -3,7 +3,7 @@
 // views. Constants: words 0-11 are XeFG's root constants of the dispatch the kernel stands in for (c0, c1, c2), the
 // rest the port's.
 // KIND 0 / 1: XeFG's 16432, stride-2 3x3 conv of (warped features, 1/4 flow as int8, t) -> 32 channels, free layout
-//         out, on dot4 (0) or wave matrices (1, LINALG 0: AMD intrinsics, 1: SM 6.10).
+//         out, on dot4 (0) or wave matrices (1, the AMD intrinsics).
 // KIND 3: XeFG's 5860, 1x1 head on (A + B) -> 16 channels, written as XeFG's 4-byte 2x pixel-shuffle cells.
 
 cbuffer Constants : register(b0) { uint4 c0, c1, c2; uint k0, k1, k2, k3; };
@@ -86,17 +86,7 @@ void main(uint3 id : SV_DispatchThreadID)
 // A wave makes 16 pixels of a row x 32 channels (two 16x16 tiles), K = 5 steps of taps (2k, 2k + 1) x 8 bytes, tap 9
 // zero. Lane l builds B column l % 16 (its pixel), K half l / 16 = tap 2k + l / 16 from the inputs itself; A rows are
 // the weights, 80 bytes per output channel.
-// LINALG 2 (PortLinAlg.hlsli, 16x32x8 matrices): K = 3 steps of taps 4k .. 4k + 3, the lanes of a pixel store its
-// taps 0 .. 11 (9 and up zero) as 96 contiguous bytes; an A row's last step runs 16 bytes into the next output
-// channel's weights (after the last one: the buffer's padding), which meet the zero taps 10 and 11
 #define WAVES 4
-#if LINALG
-#include "PortLinAlg.hlsli"
-#define RS1 RS
-// Per wave: the B tiles (LINALG 1: 5 of 64 words, 2: 16 pixels x 24 words), then over them the two accumulator tiles
-// (512 words)
-groupshared uint LDS[WAVES * 512 + LA_PAD];
-#else
 #define RS1 RS ", UAV(u0, space=2147420894)"
 #if RDNA3
 #include "AmdRdna3.hlsli"
@@ -136,7 +126,6 @@ void MatMulAccI8(uint2 a, uint2 b, inout uint c[8])
 }
 struct Acc { uint v[8]; };
 #endif
-#endif
 
 // Dispatch ceil(k1 * OH / WAVES) groups
 [RootSignature(RS1)]
@@ -161,44 +150,6 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 		b[k] = Input16432(x, y, 2 * k + half);
 #endif
 
-#if LINALG
-	const uint base = wave * 512;
-#if LINALG == 2
-	[unroll] for (uint k = 0; k < 6; k++)
-	{
-		const uint at = base + (lane % 16) * 24 + (2 * k + half) * 2;
-		LDS[at] = k < 5 ? b[min(k, 4)].x : 0, LDS[at + 1] = k < 5 ? b[min(k, 4)].y : 0;
-	}
-	GroupMemoryBarrierWithGroupSync();
-	MatC c[2][2];
-	[unroll] for (uint n = 0; n < 2; n++)
-		[unroll] for (uint p = 0; p < 2; p++)
-		{
-			c[n][p] = LA_ZERO();
-			[unroll] for (uint k = 0; k < 3; k++)
-				LA_MMA(c[n][p], LA_LOAD_A(Wt, (n * 160 + 4 * k) * 8, 80), LA_LOAD_B(LDS, (base + p * 192 + k * 8) * 4, 96));
-		}
-	GroupMemoryBarrierWithGroupSync();
-	[unroll] for (uint n = 0; n < 2; n++)
-		[unroll] for (uint p = 0; p < 2; p++)
-			LA_STORE(c[n][p], LDS, base + n * 256 + p * 128);
-#else
-	[unroll] for (uint k = 0; k < 5; k++)
-		LDS[base + k * 64 + (lane % 16) * 4 + half * 2] = b[k].x, LDS[base + k * 64 + (lane % 16) * 4 + half * 2 + 1] = b[k].y;
-	GroupMemoryBarrierWithGroupSync();
-	MatC c[2];
-	[unroll] for (uint n = 0; n < 2; n++)
-	{
-		c[n] = LA_ZERO();
-		[unroll] for (uint k = 0; k < 5; k++)
-			LA_MMA(c[n], LA_LOAD_A(Wt, (n * 160 + 2 * k) * 8, 80), LA_LOAD_B(LDS, (base + k * 64) * 4, 16));
-	}
-	GroupMemoryBarrierWithGroupSync();
-	[unroll] for (uint n = 0; n < 2; n++)
-		LA_STORE(c[n], LDS, base + n * 256);
-#endif
-	GroupMemoryBarrierWithGroupSync();
-#else
 	Acc c[2];
 	[unroll] for (uint n = 0; n < 2; n++)
 	{
@@ -211,7 +162,6 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 			MatMulAccI8(Wt.Load2(((n * 16 + lane % 16) * 10 + 2 * k + half) * 8), b[k], c[n].v);
 #endif
 	}
-#endif
 
 	// Epilogue: pixel l % 16, channels (l / 16) * 8 .. + 7 of each tile; every lane stores (see PortConv.hlsl), the
 	// ones outside the image to the scratch bytes after the tensor
@@ -225,9 +175,7 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 		[unroll] for (uint r = 0; r < 8; r++)
 		{
 			const uint oc = n * 16 + half * 8 + r;
-#if LINALG
-			const int s = int(LDS[base + n * 256 + (lane % 16) * 16 + half * 8 + r]);
-#elif RDNA3
+#if RDNA3
 			const int s = sums[r];
 #else
 			const int s = int(c[n].v[r]);

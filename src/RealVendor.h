@@ -3,6 +3,7 @@
 #include <d3d12.h>
 
 #include <cstdint>
+#include <string>
 
 // What GPU a device really is on, whatever adapter spoofers make DXGI say (OptiScaler's, so that games offer DLSS: an AMD
 // or Intel GPU then reads as NVIDIA, and AMD's driver extension can be faked on any GPU).
@@ -23,6 +24,13 @@ namespace RealVendor
 	// DLSSG_TO_XEFG_PCI=8086:9A49 says so instead, for development
 	uint32_t PciIds(ID3D12Device* device);
 	inline uint32_t VendorId(ID3D12Device* device) { return PciIds(device) >> 16; }
+
+	// The GPU's name, from where nothing spoofs it: the Vulkan device, DXGI where it says the same ids, else the kernel-mode
+	// driver
+	std::string Name(ID3D12Device* device);
+
+	// The vendor libxess_fg gets to see
+	uint32_t ShownVendor(ID3D12Device* device);
 
 	// The same as the adapter's kernel-mode driver reports it, 0 where it doesn't: below DXGI, whose adapter descriptions
 	// spoofers change

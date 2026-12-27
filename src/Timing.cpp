@@ -1,5 +1,6 @@
 #include "Timing.h"
 #include "Log.h"
+#include "SpeedTest.h"
 
 #include <Windows.h>
 
@@ -7,6 +8,7 @@
 #include <deque>
 #include <mutex>
 #include <numeric>
+#include <utility>
 
 namespace
 {
@@ -21,13 +23,14 @@ namespace
 	// The real frame whose evaluations are coming in
 	uint64_t openFrame = 0;
 	float openMs = 0.0f;
+	uint32_t openIntervals = 0;
 	uint32_t openEvaluations = 0;
 
 	std::deque<float> window; // GPU ms per real frame
 	uint32_t generated = 0;   // evaluations of the real frame that came in last
 } // namespace
 
-bool Timing::Wanted() { return GetTickCount64() - tabDrawnAt < TabIdleMs; }
+bool Timing::Wanted() { return SpeedTest::Running() || GetTickCount64() - tabDrawnAt < TabIdleMs; }
 
 void Timing::TabDrawn() { tabDrawnAt = GetTickCount64(); }
 
@@ -43,23 +46,27 @@ uint64_t Timing::CurrentFrame()
 	return currentFrame;
 }
 
-void Timing::Add(uint64_t frame, float ms)
+void Timing::Add(uint64_t frame, float ms, bool evaluation)
 {
 	std::scoped_lock lock(mutex);
-	if (openEvaluations && frame != openFrame)
+	if (openIntervals && frame != openFrame)
 	{
-		// All evaluations of the open real frame are in
-		window.push_back(openMs);
-		if (window.size() > Window)
-			window.pop_front();
-		generated = openEvaluations;
+		// All of the open real frame is in
+		if (!SpeedTest::Timed(openFrame, openMs, openIntervals) && openEvaluations)
+		{
+			window.push_back(openMs);
+			if (window.size() > Window)
+				window.pop_front();
+			generated = openEvaluations;
+		}
 		openMs = 0.0f;
-		openEvaluations = 0;
+		openIntervals = openEvaluations = 0;
 	}
 
 	openFrame = frame;
 	openMs += ms;
-	openEvaluations++;
+	openIntervals++;
+	openEvaluations += evaluation;
 }
 
 Timing::Times Timing::Get()
@@ -96,51 +103,52 @@ bool GpuTimer::Create(ID3D12Device* device)
 	return true;
 }
 
-void GpuTimer::Begin(ID3D12Device* device, ID3D12GraphicsCommandList* list)
+uint32_t GpuTimer::Begin(ID3D12Device* device, ID3D12GraphicsCommandList* list, bool evaluation)
 {
 	if (failed || !Timing::Wanted())
-		return;
+		return None;
 
 	if (!heap && !Create(device))
 	{
 		failed = true;
-		return;
+		return None;
 	}
 
-	// The slot's last use is Slots evaluations old
-	if (auto& slot = slots[next]; slot.pending)
+	// The slot's last use is Slots lists old
+	const uint32_t index = std::exchange(next, (next + 1) % Slots);
+	auto& slot = slots[index];
+	if (slot.pending)
 	{
 		slot.pending = false;
-		const D3D12_RANGE range{ next * 2 * sizeof(uint64_t), (next + 1) * 2 * sizeof(uint64_t) };
+		const D3D12_RANGE range{ index * 2 * sizeof(uint64_t), (index + 1) * 2 * sizeof(uint64_t) };
 		uint64_t* ticks = nullptr;
 		if (SUCCEEDED(readback->Map(0, &range, reinterpret_cast<void**>(&ticks))))
 		{
-			const uint64_t begin = ticks[next * 2], end = ticks[next * 2 + 1];
+			const uint64_t begin = ticks[index * 2], end = ticks[index * 2 + 1];
 			const D3D12_RANGE nothing{};
 			readback->Unmap(0, &nothing);
 
 			// A list that was never executed leaves what was there before
 			const float ms = float(double(end - begin) * 1000.0 / double(frequency));
 			if (begin && end > begin && ms < 1000.0f)
-				Timing::Add(slot.frame, ms);
+				Timing::Add(slot.frame, ms, slot.evaluation);
 		}
 	}
 
-	list->EndQuery(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, next * 2);
-	slots[next].frame = Timing::CurrentFrame();
-	open = true;
+	list->EndQuery(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, index * 2);
+	slot.frame = Timing::CurrentFrame();
+	slot.evaluation = evaluation;
+	return index;
 }
 
-void GpuTimer::End(ID3D12GraphicsCommandList* list)
+void GpuTimer::End(ID3D12GraphicsCommandList* list, uint32_t slot)
 {
-	if (!open)
+	if (slot == None)
 		return;
 
-	open = false;
-	list->EndQuery(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, next * 2 + 1);
-	list->ResolveQueryData(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, next * 2, 2, readback.Get(), next * 2 * sizeof(uint64_t));
-	slots[next].pending = true;
-	next = (next + 1) % Slots;
+	list->EndQuery(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2 + 1);
+	list->ResolveQueryData(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2, 2, readback.Get(), slot * 2 * sizeof(uint64_t));
+	slots[slot].pending = true;
 }
 
 void GpuProgress::Record(ID3D12Device* recordingDevice, ID3D12GraphicsCommandList* list)

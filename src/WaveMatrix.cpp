@@ -3,15 +3,12 @@
 #include "Log.h"
 #include "NetworkPort.h"
 #include "RealVendor.h"
+#include "Settings.h"
 #include "Util.h"
 #include "VtableHooks.h"
 #include "Vkd3d.h"
 #include "XeFG.h"
 #include "shaders/WaveMatrixSelfTest.h"
-#include "shaders/WaveMatrixSelfTestLinAlg.h"
-#ifdef WMMA_EMULATION
-#include "shaders/WaveMatrixSelfTestLinAlgK32Emu.h"
-#endif
 
 #include <Windows.h>
 #include <intrin.h>
@@ -22,11 +19,12 @@
 #include <cstring>
 #include <format>
 #include <mutex>
+#include <optional>
 #include <vector>
 #include <string>
+#include <type_traits>
 
 using Microsoft::WRL::ComPtr;
-using RealVendor::KernelPciIds;
 
 namespace
 {
@@ -66,51 +64,9 @@ namespace
 	constexpr int32_t IntrinsicsWaveMatrix = 0x1F;
 	constexpr int32_t SInt8 = 3, SInt32 = 5;
 
-	// Shader Model 6.10 LinAlg support queries of the 1.621 Agility SDK's d3d12.h, which the Windows SDK doesn't have
-	constexpr auto ShaderModel6_10 = static_cast<D3D_SHADER_MODEL>(0x6A);
-	constexpr auto FeatureLinearAlgebraSupport = static_cast<D3D12_FEATURE>(77);
-	constexpr auto FeatureLinearAlgebraMatrixOperationSupport = static_cast<D3D12_FEATURE>(78);
-	constexpr UINT LinearAlgebraTier1_0 = 0x10;
-	constexpr UINT OperationMatrixConstruction = 0, OperationWaveMatrixMultiply = 1;
-	constexpr UINT TypeSInt32 = 4, TypeSInt8 = 18;
-	constexpr UINT UseA = 0, UseB = 1, UseAccumulator = 2;
-	constexpr UINT ScopeWave = 1;
-	constexpr UINT MultiplicationSupported = 1;
-
-	struct LinearAlgebraMatrixConstructionSupport
-	{
-		UINT componentType, use, scope, waveSize, threadGroupSize, m, n;
-		BOOL supported;
-	};
-
-	struct LinearAlgebraWaveMatrixMultiplySupport
-	{
-		UINT waveSize, aType, bType, accumulatorType;
-		UINT m, k, n;
-		UINT supportFlags;
-	};
-
-	struct LinearAlgebraMatrixOperationSupport
-	{
-		UINT operationType;
-		union
-		{
-			LinearAlgebraMatrixConstructionSupport construction;
-			LinearAlgebraWaveMatrixMultiplySupport waveMultiply;
-			UINT largest[9]; // D3D12_LINEAR_ALGEBRA_THREADGROUP_MATRIX_MULTIPLY_SUPPORT
-		};
-	};
-	static_assert(sizeof(LinearAlgebraMatrixOperationSupport) == 40);
-
 	using AmdLayout = WaveMatrix::AmdLayout;
-	using LinAlgShape = WaveMatrix::LinAlgShape;
-	using LinAlgTuning = WaveMatrix::LinAlgTuning;
-
-	struct Blob { const uint8_t* data; size_t size; };
 
 	std::atomic<AmdLayout> amdLayout = AmdLayout::None;
-	std::atomic<LinAlgShape> linAlgShape = LinAlgShape::None;
-	std::atomic<WaveMatrix::LinAlgTuning> linAlgTuning = WaveMatrix::LinAlgTuning::Rtx30;
 	std::atomic<uint32_t> dotWaveSize = 32;
 
 	constexpr size_t SlotCreateComputePipelineState = 11;
@@ -146,11 +102,11 @@ namespace
 	}
 
 	// The network port learns XeFG's pipelines by their own bytecode
-	HRESULT Created(HRESULT hr, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID riid, void** pipelineState)
+	HRESULT Created(HRESULT hr, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID riid, void** pipelineState, bool replaced)
 	{
 		if (SUCCEEDED(hr) && pipelineState && *pipelineState && riid == __uuidof(ID3D12PipelineState))
 			NetworkPort::OnPipeline(static_cast<ID3D12PipelineState*>(*pipelineState), desc->pRootSignature,
-				desc->CS.pShaderBytecode, desc->CS.BytecodeLength);
+				desc->CS.pShaderBytecode, desc->CS.BytecodeLength, replaced);
 		return hr;
 	}
 
@@ -167,12 +123,12 @@ namespace
 			HRESULT hr = originalCreateComputePipelineState(self, &replaced, riid, pipelineState);
 
 			if (SUCCEEDED(hr))
-				return Created(hr, desc, riid, pipelineState);
+				return Created(hr, desc, riid, pipelineState, true);
 
-			NetworkPort::ReplacementFailed(always, std::format("pipeline creation failed ({:X})", (uint32_t)hr).c_str());
+			NetworkPort::ReplacementFailed(self, std::format("pipeline creation failed ({:X})", (uint32_t)hr).c_str());
 		}
 
-		return Created(originalCreateComputePipelineState(self, desc, riid, pipelineState), desc, riid, pipelineState);
+		return Created(originalCreateComputePipelineState(self, desc, riid, pipelineState), desc, riid, pipelineState, false);
 	}
 
 	// The hook only tail calls the original for everyone else's calls, so hooks behind it see their caller's return
@@ -211,9 +167,8 @@ namespace
 		if (FAILED(originalCreateDescriptorHeap(self, &larger, IID_PPV_ARGS(&heap))))
 			return originalCreateDescriptorHeap(self, desc, riid, out);
 
+		WaveMatrix::DropReleased();
 		std::scoped_lock guard(grownLock);
-		// The ones XeFG released, which only this list holds
-		std::erase_if(grown, [](const Grown& g) { g.heap->AddRef(); return g.heap->Release() == 1; });
 		grown.push_back({ heap, heap->GetGPUDescriptorHandleForHeapStart().ptr, heap->GetCPUDescriptorHandleForHeapStart().ptr,
 			desc->NumDescriptors, self->GetDescriptorHandleIncrementSize(desc->Type) });
 		return heap->QueryInterface(riid, out);
@@ -250,11 +205,11 @@ namespace
 			layout == AmdLayout::Rdna3Emulated ? "RDNA3, emulated with wave reads" : "none";
 	}
 
-	// The first count int32 a self-test shader (blob, with its root signature: an SRV and a UAV, both root views)
-	// writes from the 1536 bytes of input that equal expected, -1 if the test couldn't run. Uses its own compute queue
-	// and small buffers, all released afterwards
+	// The int32 a self-test shader (blob, with its root signature: an SRV and a UAV, both root views) writes from the 1536
+	// bytes of input that equal the 256 expected, -1 if the test couldn't run. Uses its own compute queue and small buffers,
+	// all released afterwards
 	int SelfTestMatches(ID3D12Device* device, const uint8_t* blob, size_t blobSize, const void* inputBytes,
-		const int32_t* expected, int count, const char* what)
+		const int32_t (&expected)[256])
 	{
 		const auto buffer = [device](UINT64 size, D3D12_HEAP_TYPE heap, D3D12_RESOURCE_FLAGS flags,
 			D3D12_RESOURCE_STATES state, ComPtr<ID3D12Resource>& resource)
@@ -351,7 +306,7 @@ namespace
 				{
 					const auto* result = static_cast<const int32_t*>(mapped);
 					matches = 0;
-					for (int i = 0; i < count; i++)
+					for (int i = 0; i < 256; i++)
 						matches += result[i] == expected[i];
 					readback->Unmap(0, nullptr);
 				}
@@ -359,8 +314,8 @@ namespace
 		}
 
 		if (matches < 0)
-			Log::Warn("Wave matrices: {} self-test couldn't run ({:X}{}{})", what, (uint32_t)hr, *stage ? " at " : "",
-				stage);
+			Log::Warn("Wave matrices: AMD intrinsics self-test couldn't run ({:X}{}{})", (uint32_t)hr,
+				*stage ? " at " : "", stage);
 
 		// The GPU may still be using them when it didn't finish: leaked on purpose
 		if (!finished && SUCCEEDED(hr))
@@ -402,48 +357,7 @@ namespace
 			}
 		}
 
-		return SelfTestMatches(device, blob, blobSize, &in, expected, 256, "AMD intrinsics");
-	}
-
-	const char* ShapeName(LinAlgShape shape)
-	{
-		return shape == LinAlgShape::M16K16N16 ? "16x16x16" : shape == LinAlgShape::M16K32N8 ? "16x32x8" :
-			shape == LinAlgShape::M16K32N8Emulated ? "16x32x8 made of 16x16x16" : "none";
-	}
-
-	// Accumulator elements that one multiply of LinAlg matrices of shape gives right on device, loaded and stored as
-	// the kernels do it (shaders/WaveMatrixSelfTestLinAlg.hlsl), of total; -1 if the test couldn't run
-	int LinAlgMatches(ID3D12Device* device, LinAlgShape shape, int& total, bool forceFail)
-	{
-		const bool k16 = shape == LinAlgShape::M16K16N16;
-		const int k = k16 ? 16 : 32, columns = k16 ? 16 : 8;
-		int8_t in[1536];
-		int32_t expected[256];
-		uint32_t state = 0x9E3779B9;
-
-		for (auto& byte : in)
-			byte = static_cast<int8_t>((state = state * 1664525u + 1013904223u) >> 24);
-
-		// A's row r: k bytes from r * k; B's column j: k bytes from 512 + j * 16; stored at column * 16 + row
-		for (int j = 0; j < columns; j++)
-		{
-			for (int r = 0; r < 16; r++)
-			{
-				int32_t sum = forceFail ? 1 : 0;
-				for (int i = 0; i < k; i++)
-					sum += in[r * k + i] * in[512 + j * 16 + i];
-				expected[j * 16 + r] = sum;
-			}
-		}
-
-		total = columns * 16;
-		Blob blob = k16 ? Blob{ LinAlgSelfTest, sizeof(LinAlgSelfTest) } :
-			Blob{ LinAlgSelfTestK32, sizeof(LinAlgSelfTestK32) };
-#ifdef WMMA_EMULATION
-		if (shape == LinAlgShape::M16K32N8Emulated)
-			blob = { LinAlgSelfTestK32Emu, sizeof(LinAlgSelfTestK32Emu) };
-#endif
-		return SelfTestMatches(device, blob.data, blob.size, in, expected, total, "LinAlg");
+		return SelfTestMatches(device, blob, blobSize, &in, expected);
 	}
 
 	// int8 16x16x16 WMMA through AMD's driver extension, enabled on device
@@ -492,12 +406,11 @@ namespace
 
 		// DLSSG_TO_XEFG_WMMA_LAYOUT=rdna4 / rdna3 / rdna3emu uses that layout without detecting it (rdna3emu: the
 		// kernels that compute RDNA3's with wave reads, only in builds with WMMA_EMULATION)
-		char setting[16]{};
-		if (GetEnvironmentVariableA("DLSSG_TO_XEFG_WMMA_LAYOUT", setting, sizeof(setting)))
+		if (const auto setting = Settings::Variable("WMMA_LAYOUT"))
 		{
-			const bool rdna4 = strcmp(setting, "rdna4") == 0, rdna3 = strcmp(setting, "rdna3") == 0;
+			const bool rdna4 = setting == "rdna4", rdna3 = setting == "rdna3";
 #ifdef WMMA_EMULATION
-			const bool emulated = strcmp(setting, "rdna3emu") == 0;
+			const bool emulated = setting == "rdna3emu";
 #else
 			const bool emulated = false;
 #endif
@@ -505,17 +418,15 @@ namespace
 			{
 				amdLayout = rdna4 ? AmdLayout::Rdna4 : rdna3 ? AmdLayout::Rdna3 : AmdLayout::Rdna3Emulated;
 				Log::Info("Wave matrices: AMD intrinsics layout {} (DLSSG_TO_XEFG_WMMA_LAYOUT={})", LayoutName(amdLayout),
-					setting);
+					*setting);
 				return true;
 			}
 
-			Log::Warn("Wave matrices: DLSSG_TO_XEFG_WMMA_LAYOUT={} isn't available in this build, detecting", setting);
+			Log::Warn("Wave matrices: DLSSG_TO_XEFG_WMMA_LAYOUT={} isn't available in this build, detecting", *setting);
 		}
 
-		char selfTest[8]{};
-		const bool skip = GetEnvironmentVariableA("DLSSG_TO_XEFG_WMMA_SELFTEST", selfTest, sizeof(selfTest)) &&
-			selfTest[0] == '0';
-		const bool forceFail = strcmp(selfTest, "fail") == 0;
+		const bool skip = Settings::Off("WMMA_SELFTEST");
+		const bool forceFail = Settings::Variable("WMMA_SELFTEST") == "fail";
 
 		if (skip)
 		{
@@ -558,98 +469,6 @@ namespace
 		return false;
 	}
 
-	// Shader Model 6.10 with int8 wave32 matrices of a shape the kernels have: their A, B and accumulator matrices and
-	// the multiply-add, which have to give the right product on the device. The runtime has to be the 1.621 Agility
-	// SDK or newer, older ones fail the queries
-	LinAlgShape CheckLinAlg(ID3D12Device* device)
-	{
-		D3D12_FEATURE_DATA_SHADER_MODEL shaderModel{ ShaderModel6_10 };
-		if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &shaderModel, sizeof(shaderModel))) ||
-			shaderModel.HighestShaderModel < ShaderModel6_10)
-		{
-			Log::Info("Wave matrices: no Shader Model 6.10 for LinAlg (highest {:X}, needs the 1.621 Agility SDK)",
-				(uint32_t)shaderModel.HighestShaderModel);
-			return LinAlgShape::None;
-		}
-
-		UINT tier = 0;
-		D3D12_FEATURE_DATA_D3D12_OPTIONS1 options1{};
-		if (FAILED(device->CheckFeatureSupport(FeatureLinearAlgebraSupport, &tier, sizeof(tier))) ||
-			tier < LinearAlgebraTier1_0 ||
-			FAILED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &options1, sizeof(options1))) ||
-			options1.WaveLaneCountMin > 32 || options1.WaveLaneCountMax < 32)
-		{
-			Log::Info("Wave matrices: no LinAlg (tier {:X}) or no wave32 ({}-{})", tier, options1.WaveLaneCountMin,
-				options1.WaveLaneCountMax);
-			return LinAlgShape::None;
-		}
-
-		// A (m x k) x B (k x n) -> accumulator (m x n)
-		const auto has = [device](UINT m, UINT k, UINT n)
-			{
-				LinearAlgebraMatrixOperationSupport multiply{ OperationWaveMatrixMultiply };
-				multiply.waveMultiply = { 32, TypeSInt8, TypeSInt8, TypeSInt32, m, k, n, 0 };
-				bool supported = SUCCEEDED(device->CheckFeatureSupport(FeatureLinearAlgebraMatrixOperationSupport,
-					&multiply, sizeof(multiply))) && (multiply.waveMultiply.supportFlags & MultiplicationSupported);
-
-				const UINT matrices[][4] = { { TypeSInt8, UseA, m, k }, { TypeSInt8, UseB, k, n },
-					{ TypeSInt32, UseAccumulator, m, n } };
-				for (const auto& [type, use, rows, columns] : matrices)
-				{
-					LinearAlgebraMatrixOperationSupport construction{ OperationMatrixConstruction };
-					construction.construction = { type, use, ScopeWave, 32, 0, rows, columns, FALSE };
-					supported = supported && SUCCEEDED(device->CheckFeatureSupport(
-						FeatureLinearAlgebraMatrixOperationSupport, &construction, sizeof(construction))) &&
-						construction.construction.supported;
-				}
-
-				return supported;
-			};
-
-		LinAlgShape shape = has(16, 16, 16) ? LinAlgShape::M16K16N16 : has(16, 32, 8) ? LinAlgShape::M16K32N8 :
-			LinAlgShape::None;
-
-		if (shape == LinAlgShape::None)
-		{
-			Log::Info("Wave matrices: LinAlg has no int8 16x16x16 or 16x32x8 wave32 matrices");
-			return shape;
-		}
-
-		char setting[16]{};
-		if (GetEnvironmentVariableA("DLSSG_TO_XEFG_LINALG_SHAPE", setting, sizeof(setting)))
-		{
-#ifdef WMMA_EMULATION
-			if (strcmp(setting, "k32emu") == 0 && shape == LinAlgShape::M16K16N16)
-				shape = LinAlgShape::M16K32N8Emulated;
-			else
-#endif
-				Log::Warn("Wave matrices: DLSSG_TO_XEFG_LINALG_SHAPE={} isn't available here", setting);
-		}
-
-		// The 16x32x8 kernels can only run with their matrices made of 16x16x16 ones where they are developed, so they
-		// stay off without the product checked on the device. The 16x16x16 ones only when the check ran and failed
-		char selfTest[8]{};
-		const bool skip = GetEnvironmentVariableA("DLSSG_TO_XEFG_WMMA_SELFTEST", selfTest, sizeof(selfTest)) &&
-			selfTest[0] == '0';
-		int total = 0;
-		const int matches = skip ? -1 : LinAlgMatches(device, shape, total, strcmp(selfTest, "fail") == 0);
-
-		if (skip)
-			Log::Info("Wave matrices: LinAlg self-test off (DLSSG_TO_XEFG_WMMA_SELFTEST=0), {} matrices trusted",
-				ShapeName(shape));
-		else if (matches == total)
-			Log::Info("Wave matrices: LinAlg {} matrices give the right product", ShapeName(shape));
-		else if (matches >= 0 || shape != LinAlgShape::M16K16N16)
-		{
-			Log::Warn("Wave matrices: LinAlg {} matrices {}, not used", ShapeName(shape), matches < 0 ?
-				"can't be verified on this GPU" : std::format("give another product than the kernels expect ({} of {} "
-					"elements right)", matches, total));
-			return LinAlgShape::None;
-		}
-
-		return shape;
-	}
-
 	// AMD's RDNA2 (GFX10.3) GPUs by PCI device id (pci.ids, libdrm's amdgpu.ids): Navi 21, 22 and 23 (the 0x73F0
 	// among them is Navi 33, RDNA3), Navi 24, and the APUs Van Gogh and Sephiroth (Steam Deck), Rembrandt, Raphael,
 	// Granite Ridge and Mendocino
@@ -688,17 +507,16 @@ namespace
 		else
 		{
 			const uint32_t ids = RealVendor::PciIds(device);
-			found = D3D12OnVk::DotSettings(true, ids >> 16 == 0x1002 && Rdna2(ids & 0xFFFF), 32, options1.WaveLaneCountMin,
-				options1.WaveLaneCountMax);
+			found = D3D12OnVk::DotSettings(ids >> 16 == 0x1002 && Rdna2(ids & 0xFFFF) ? D3D12OnVk::DotProducts::Preferred
+				: D3D12OnVk::DotProducts::Usable, 32, options1.WaveLaneCountMin, options1.WaveLaneCountMax);
 			gpu = ids ? std::format("PCI {:04X}:{:04X}", ids >> 16, ids & 0xFFFF) : "no PCI ids";
 		}
 
 		if (!sm66 || found.subgroupSize < options1.WaveLaneCountMin || found.subgroupSize > options1.WaveLaneCountMax)
 			found = {};
 
-		using enum D3D12OnVk::DotProducts;
 		Log::Info("Network port: int8 dot products (DXIL): {} ({}, Shader Model 6.6 {}, waves of {}-{})",
-			found.dots == None ? "no" : std::format("{}, waves of {}", found.dots == Preferred ? "preferred" : "usable",
+			found.dots == D3D12OnVk::DotProducts::None ? "no" : std::format("{}, waves of {}", D3D12OnVk::Name(found.dots),
 				found.subgroupSize), gpu, sm66, options1.WaveLaneCountMin, options1.WaveLaneCountMax);
 		return found;
 	}
@@ -736,62 +554,46 @@ bool WaveMatrix::HookPipelines(ID3D12Device* device)
 
 WaveMatrix::Support WaveMatrix::Prepare(ID3D12Device* device)
 {
-	static const Support support = [device]
+	static_assert(std::is_trivially_copyable_v<Support>);
+	Support support;
+	const auto known = [&]
 		{
-			if (!HookPipelines(device))
-				return Support{};
+			UINT size = sizeof(support);
+			return SUCCEEDED(device->GetPrivateData(PrivateDataId(2), &size, &support)) && size == sizeof(support);
+		};
+	if (known())
+		return support;
+	// Another mod's device that keeps nothing: once per process
+	static std::optional<Support> only;
+	if (only)
+		return *only;
 
-			const auto dots = CheckDotProducts(device);
-			dotWaveSize = dots.subgroupSize;
+	if (!HookPipelines(device))
+		return {};
 
-			char setting[8]{};
-			if (GetEnvironmentVariableA("DLSSG_TO_XEFG_WMMA", setting, sizeof(setting)) && setting[0] == '0')
-			{
-				Log::Info("Wave matrices: off (DLSSG_TO_XEFG_WMMA=0)");
-				return Support{ false, false, dots };
-			}
+	support = {};
+	support.dots = CheckDotProducts(device);
+	dotWaveSize = support.dots.subgroupSize;
 
-			const bool amdIntrinsics = EnableAmdIntrinsics(device);
-			linAlgShape = CheckLinAlg(device);
-			const Support found{ amdIntrinsics, linAlgShape != LinAlgShape::None, dots,
-				NvCuda::Supported(device, KernelPciIds(device->GetAdapterLuid()) & 0xFFFF) };
+	// AMD's only. The CUDA kernels have a variable of their own (DLSSG_TO_XEFG_CUDA)
+	if (Settings::Off("WMMA"))
+		Log::Info("Wave matrices: off (DLSSG_TO_XEFG_WMMA=0)");
+	else
+		support.amdIntrinsics = EnableAmdIntrinsics(device);
 
-			if (linAlgShape == LinAlgShape::M16K32N8 || linAlgShape == LinAlgShape::M16K32N8Emulated)
-			{
-				const uint32_t ids = KernelPciIds(device->GetAdapterLuid());
-				bool rtx50 = ids >> 16 == 0x10DE && (ids & 0xFF80) == 0x2B80;
-				char tuning[8]{};
-				if (GetEnvironmentVariableA("DLSSG_TO_XEFG_LINALG_TUNING", tuning, sizeof(tuning)))
-					rtx50 = strcmp(tuning, "rtx50") == 0;
-				linAlgTuning = rtx50 ? LinAlgTuning::Rtx50 : LinAlgTuning::Rtx30;
-				Log::Info("Wave matrices: LinAlg 16x32x8 kernels in the tile configurations of the {} (PCI {:04X}:{:04X}"
-					"{})", rtx50 ? "RTX 5090 D" : "RTX 3080 Ti", ids >> 16, ids & 0xFFFF,
-					tuning[0] ? ", DLSSG_TO_XEFG_LINALG_TUNING" : "");
-			}
+	// The kernel-mode driver's ids alone aren't enough: Wine has none, on vkd3d-proton they come from its Vulkan device
+	support.cuda = NvCuda::Supported(device, RealVendor::PciIds(device) & 0xFFFF);
 
-			if (!found.amdIntrinsics && !found.linAlg)
-				return found;
-
-			Log::Info("Wave matrices: AMD intrinsics {}, LinAlg {} ({})", found.amdIntrinsics, found.linAlg, ShapeName(linAlgShape));
-			return found;
-		}();
-
+	// Kept by the device, as the intrinsics are enabled on it: a new one is asked again
+	device->SetPrivateData(PrivateDataId(2), sizeof(support), &support);
+	if (const Support found = support; !known())
+		only = support = found;
 	return support;
 }
 
 WaveMatrix::AmdLayout WaveMatrix::Layout()
 {
 	return amdLayout;
-}
-
-WaveMatrix::LinAlgShape WaveMatrix::LinAlg()
-{
-	return linAlgShape;
-}
-
-WaveMatrix::LinAlgTuning WaveMatrix::Tuning()
-{
-	return linAlgTuning;
 }
 
 uint32_t WaveMatrix::DotWaveSize()
@@ -815,6 +617,25 @@ bool WaveMatrix::Room(D3D12_GPU_DESCRIPTOR_HANDLE table, uint32_t index, D3D12_C
 			const uint64_t offset = uint64_t(g.count + index) * g.increment;
 			cpu = { g.cpu + SIZE_T(offset) };
 			gpu = { g.gpu + offset };
+			return true;
+		}
+	return false;
+}
+
+void WaveMatrix::DropReleased()
+{
+	std::scoped_lock guard(grownLock);
+	// Only this list holds them
+	std::erase_if(grown, [](const Grown& g) { g.heap->AddRef(); return g.heap->Release() == 1; });
+}
+
+bool WaveMatrix::Cpu(D3D12_GPU_DESCRIPTOR_HANDLE table, D3D12_CPU_DESCRIPTOR_HANDLE& cpu)
+{
+	std::scoped_lock guard(grownLock);
+	for (const auto& g : grown)
+		if (table.ptr >= g.gpu && table.ptr < g.gpu + uint64_t(g.count) * g.increment)
+		{
+			cpu = { g.cpu + SIZE_T(table.ptr - g.gpu) };
 			return true;
 		}
 	return false;

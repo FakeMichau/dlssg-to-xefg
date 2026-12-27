@@ -52,6 +52,8 @@ namespace D3D12OnVk
 	uint32_t VendorId(ID3D12Device* device);
 	// The same vendor << 16 | the PCI device
 	uint32_t PciIds(ID3D12Device* device);
+	// and its name, empty for another device
+	const char* DeviceName(ID3D12Device* device);
 
 	// The device takes compute shaders as SPIR-V too, for the dll's own kernels: binding N of set 0 is root parameter N
 	// of the pipeline's root signature, push constants its root constants, subgroups are of the kernel's
@@ -62,9 +64,15 @@ namespace D3D12OnVk
 	// Whether the network port's int8 dot product kernels run on the device: packed 4x8-bit signed dot products the GPU
 	// accelerates (VK_KHR_shader_integer_dot_product) and compute subgroups of DotSubgroupSize. Preferred: they are
 	// what the port runs unless told otherwise, on RDNA2 (GFX10.3) on RADV, where they were made for; other GPUs only
-	// run them when picked. DLSSG_TO_XEFG_DOT=1 prefers them wherever they run, over cooperative matrices and CUDA kernels too, =0 says
+	// run them when picked. Fallback: faster than XeFG's own shaders, so also where nothing better runs, on RDNA3 and RDNA4 on
+	// RADV (measured on an RX 9070 XT). DLSSG_TO_XEFG_DOT=1 prefers them wherever they run, over cooperative matrices and CUDA kernels too, =0 says
 	// they don't
-	enum class DotProducts { None, Usable, Preferred };
+	enum class DotProducts { None, Usable, Fallback, Preferred };
+	constexpr const char* Name(DotProducts dots)
+	{
+		return dots == DotProducts::Preferred ? "preferred" : dots == DotProducts::Fallback ? "usable, better than XeFG's shaders"
+			: dots == DotProducts::Usable ? "usable" : "no";
+	}
 	DotProducts IntegerDotProducts(ID3D12Device* device);
 
 	// The subgroup size of the dot product kernels the port runs on the device: 64 on AMD's GFX11 on (RDNA3, RDNA4:
@@ -83,10 +91,10 @@ namespace D3D12OnVk
 	DotSupport GpuDotProducts(PFN_vkGetInstanceProcAddr getInstanceProcAddr, VkInstance instance,
 		VkPhysicalDevice physicalDevice);
 
-	// DLSSG_TO_XEFG_DOT and DLSSG_TO_XEFG_DOT_WAVE applied to a GPU's dot products, which run (usable) with subgroups of
-	// minSize to maxSize: Preferred on RDNA2 (rdna2) and with DOT=1, None with DOT=0; subgroups of DOT_WAVE, else size,
-	// as far as the GPU has them
-	DotSupport DotSettings(bool usable, bool rdna2, uint32_t size, uint32_t minSize, uint32_t maxSize);
+	// DLSSG_TO_XEFG_DOT and DLSSG_TO_XEFG_DOT_WAVE applied to a GPU's dot products (dots), which run with subgroups of
+	// minSize to maxSize: Preferred with DOT=1, None with DOT=0; subgroups of DOT_WAVE, else size, as far as the GPU has
+	// them
+	DotSupport DotSettings(DotProducts dots, uint32_t size, uint32_t minSize, uint32_t maxSize);
 
 	// CUDA kernels can be created on the device and launched in its command buffers, as NVAPI's cubin calls do on
 	// D3D12 (NvCuda.h), through VK_NVX_binary_import: the GPU is NVIDIA's, lists the extension and has

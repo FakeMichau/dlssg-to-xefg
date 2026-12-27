@@ -33,6 +33,12 @@
 #ifndef INVERTED
 #define INVERTED 0
 #endif
+// QUARTERS 1: the depth's lowest four bits are HalfInputs.hlsl's, the quarters of a pixel that are not of its surface. The
+// priority's lowest four bits then say which quarters of a cell the pixel that landed there covers, each quarter landing on
+// its own, and 11 bits are left for the nearness, by its root
+#ifndef QUARTERS
+#define QUARTERS 0
+#endif
 
 cbuffer Constants : register(CONSTANTS)
 {
@@ -142,7 +148,13 @@ void main(uint3 thread : SV_DispatchThreadID)
 	const int2 landing = Landing(id, vector);
 
 	// Bit 31 marks a written cell, the 15 bits below it are the priority, nearer is higher. 0 is the padding's
+#if QUARTERS
+	const uint uncovered = asuint(depths.Load(int3(id + depthBase, 0))) & 15;
+	const uint steps = clamp(uint(sqrt(near) * 2047.0), 1u, 2047u) << 4;
+	const uint priority = (steps | 15) << 16;
+#else
 	const uint priority = clamp(uint(near * 32767.0), 1u, 32767u) << 16;
+#endif
 	const uint x = Half(vector.x) | 0x80000000, y = Half(vector.y) | 0x80000000;
 
 	static const int Gap = 2;  // cells a pixel of the same surface can land off its place next to this one
@@ -195,8 +207,39 @@ void main(uint3 thread : SV_DispatchThreadID)
 	for (int row = low.y; row <= high.y; row++)
 	{
 		for (int column = low.x; column <= high.x; column++)
+		{
+#if QUARTERS
+			if (uncovered != 0 && row == 0 && column == 0)
+				continue;
+#endif
 			Put(landing + int2(column, row), x | priority, y | priority);
+		}
 	}
+
+#if QUARTERS
+	if (uncovered != 0)
+	{
+		// Its covered quarters, each to the half cell it lands on
+		const int2 first = 2 * id + int2(floor(2.0 * vector + 0.5)), base = first >> 1;
+		uint masks[4] = { 0, 0, 0, 0 };
+		uint q;
+
+		for (q = 0; q < 4; q++)
+		{
+			if (!((uncovered >> q) & 1))
+			{
+				const int2 quarter = first + int2(q & 1, q >> 1), cell = (quarter >> 1) - base;
+				masks[cell.x + 2 * cell.y] |= 1u << ((quarter.x & 1) + 2 * (quarter.y & 1));
+			}
+		}
+
+		for (q = 0; q < 4; q++)
+		{
+			if (masks[q])
+				Put(base + int2(q & 1, q >> 1), x | (steps | masks[q]) << 16, y | (steps | masks[q]) << 16);
+		}
+	}
+#endif
 
 	if (pads)
 		Pad(landing, x, y);

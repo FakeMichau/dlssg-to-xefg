@@ -2,6 +2,7 @@
 
 #include "D3D12OnVk.h"
 #include "Log.h"
+#include "Settings.h"
 #include "shaders/PortCuda.h"
 
 #include <atomic>
@@ -157,8 +158,7 @@ bool NvCuda::Supported(ID3D12Device* device, uint32_t pciDevice)
 {
 	static const bool off = []
 		{
-			char setting[8]{};
-			if (!GetEnvironmentVariableA("DLSSG_TO_XEFG_CUDA", setting, sizeof(setting)) || setting[0] != '0')
+			if (!Settings::Off("CUDA"))
 				return false;
 			Log::Info("CUDA kernels: off (DLSSG_TO_XEFG_CUDA=0)");
 			return true;
@@ -180,6 +180,12 @@ bool NvCuda::Supported(ID3D12Device* device, uint32_t pciDevice)
 
 	static const bool supported = [device, pci = pciDevice]
 		{
+			// First, NVAPI isn't needed for it
+			if (NoTensorCores(pci))
+			{
+				Log::Info("CUDA kernels: not for this GPU (PCI device {:04X}, no tensor cores)", pci);
+				return false;
+			}
 			if (!Load())
 				return false;
 
@@ -191,10 +197,9 @@ bool NvCuda::Supported(ID3D12Device* device, uint32_t pciDevice)
 
 			// A stand-in nvapi64.dll for another vendor's GPU fails this query, before anything it would make up
 			const uint32_t capability = ComputeCapability(device, gpus[0]);
-			const bool noTensorCores = NoTensorCores(pci);
-			const bool ok = capability >= 75 && !noTensorCores;
-			Log::Info("CUDA kernels: {} (compute capability {}.{}, PCI device {:04X}{})", ok ? "available" : "not for this GPU",
-				capability / 10, capability % 10, pci, noTensorCores ? ", no tensor cores" : "");
+			const bool ok = capability >= 75;
+			Log::Info("CUDA kernels: {} (compute capability {}.{}, PCI device {:04X})", ok ? "available" : "not for this GPU",
+				capability / 10, capability % 10, pci);
 			return ok;
 		}();
 	return supported;

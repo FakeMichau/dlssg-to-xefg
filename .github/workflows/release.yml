@@ -40,7 +40,10 @@ jobs:
       - uses: microsoft/setup-msbuild@v2
 
       - name: Build
-        run: msbuild dlssg-to-xefg.sln -p:Configuration=Release -p:Platform=x64 -m -p:SkipDxilSpirv=${{ steps.dxil-spirv-cache.outputs.cache-hit == 'true' }}
+        shell: pwsh
+        run: |
+          $sha = "${{ github.sha }}".Substring(0, 7)
+          msbuild dlssg-to-xefg.sln -p:Configuration=Release -p:Platform=x64 -m "-p:SkipDxilSpirv=${{ steps.dxil-spirv-cache.outputs.cache-hit == 'true' }}" "-p:BuildNumber=${{ github.run_number }}" "-p:BuildCommit=$sha"
 
       - name: Package
         shell: pwsh

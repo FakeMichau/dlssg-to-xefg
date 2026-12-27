@@ -2,6 +2,7 @@
 #include "D3D12Vtables.h"
 #include "Log.h"
 #include "NetworkPort.h"
+#include "Settings.h"
 
 #include <dxil_spirv_c.h>
 #include <wrl/client.h>
@@ -92,7 +93,7 @@ namespace
 		auto it = std::ranges::find(Formats, format, &Format::dxgi);
 		if (it == std::end(Formats))
 		{
-			Log::Error("D3D12OnVk: unsupported DXGI format {}", (int)format);
+			Log::ErrorCounted("D3D12OnVk: unsupported DXGI format {}", (int)format);
 			return nullptr;
 		}
 
@@ -405,7 +406,7 @@ namespace
 
 		if (info.memoryTypeIndex == UINT32_MAX || vk.vkAllocateMemory(handle, &info, nullptr, &memory) != VK_SUCCESS)
 		{
-			Log::Error("D3D12OnVk: can't allocate {} bytes of heap type {}", size, (int)type);
+			Log::ErrorCounted("D3D12OnVk: can't allocate {} bytes of heap type {}", size, (int)type);
 			return VK_NULL_HANDLE;
 		}
 
@@ -656,7 +657,7 @@ namespace
 
 		VkImageView view = VK_NULL_HANDLE;
 		if (device->vk.vkCreateImageView(device->handle, &info, nullptr, &view) != VK_SUCCESS)
-			Log::Error("D3D12OnVk: can't create an image view of format {}", (int)key.format);
+			Log::ErrorCounted("D3D12OnVk: can't create an image view of format {}", (int)key.format);
 
 		return imageViews[key] = view;
 	}
@@ -671,7 +672,7 @@ namespace
 		VkBufferViewCreateInfo info{ VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO, nullptr, 0, buffer, viewFormat, offset, range };
 		VkBufferView view = VK_NULL_HANDLE;
 		if (device->vk.vkCreateBufferView(device->handle, &info, nullptr, &view) != VK_SUCCESS)
-			Log::Error("D3D12OnVk: can't create a buffer view of format {}", (int)viewFormat);
+			Log::ErrorCounted("D3D12OnVk: can't create a buffer view of format {}", (int)viewFormat);
 
 		return bufferViews[key] = view;
 	}
@@ -790,7 +791,7 @@ namespace
 
 		if (vk.vkCreateImage(device->handle, &info, nullptr, &resource->image) != VK_SUCCESS)
 		{
-			Log::Error("D3D12OnVk: can't create a {}x{} image of format {}", desc.Width, desc.Height, (int)desc.Format);
+			Log::ErrorCounted("D3D12OnVk: can't create a {}x{} image of format {}", desc.Width, desc.Height, (int)desc.Format);
 			Object::Release(resource);
 			return nullptr;
 		}
@@ -1609,7 +1610,8 @@ namespace
 	struct CommandList : Object
 	{
 		static inline const IID Iids[] = { __uuidof(IUnknown), __uuidof(ID3D12Object), __uuidof(ID3D12DeviceChild),
-			__uuidof(ID3D12CommandList), __uuidof(ID3D12GraphicsCommandList) };
+			__uuidof(ID3D12CommandList), __uuidof(ID3D12GraphicsCommandList), __uuidof(ID3D12GraphicsCommandList1),
+			__uuidof(ID3D12GraphicsCommandList2) }; // 2 for WriteBufferImmediate, of 1 there's nothing
 		static void** VTable();
 
 		VkCommandBuffer cmd = VK_NULL_HANDLE;
@@ -1634,7 +1636,7 @@ namespace
 		{
 			cmd = device->current;
 			if (!cmd)
-				Log::Error("D3D12OnVk: a command list began outside an evaluation");
+				Log::ErrorCounted("D3D12OnVk: a command list began outside an evaluation");
 
 			started = false;
 			pipeline = nullptr;
@@ -1679,6 +1681,9 @@ namespace
 			started = true;
 			return cmd;
 		}
+
+		// The game's command buffer can be a compute queue's, which makes no difference here
+		static D3D12_COMMAND_LIST_TYPE STDMETHODCALLTYPE GetType(CommandList*) { return D3D12_COMMAND_LIST_TYPE_DIRECT; }
 
 		static HRESULT STDMETHODCALLTYPE Close(CommandList* self) { return self->allocator ? S_OK : E_FAIL; }
 
@@ -1855,6 +1860,29 @@ namespace
 				As<Resource>(destination)->buffer, offset, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
 			self->device->unflushed |= VK_ACCESS_TRANSFER_WRITE_BIT;
 		}
+
+		// Whatever the mode asks for, once all of the layer's work recorded before it is done, and visible to a CPU that
+		// has the buffer mapped. For GpuProgress, by which what that work uses is destroyed
+		static void STDMETHODCALLTYPE WriteBufferImmediate(CommandList* self, UINT count,
+			const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER* parameters, const D3D12_WRITEBUFFERIMMEDIATE_MODE*)
+		{
+			auto cmd = self->Record();
+			auto& vk = self->device->vk;
+			Barrier(self->device, cmd);
+
+			for (UINT i = 0; i < count; i++)
+			{
+				uint64_t offset = 0;
+				if (Resource* buffer = self->device->FindAddress(parameters[i].Dest, offset))
+					vk.vkCmdFillBuffer(cmd, buffer->buffer, offset, sizeof(uint32_t), parameters[i].Value);
+			}
+
+			const VkMemoryBarrier barrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT,
+				VK_ACCESS_HOST_READ_BIT };
+			vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, nullptr, 0,
+				nullptr);
+			self->device->unflushed |= VK_ACCESS_TRANSFER_WRITE_BIT;
+		}
 	};
 
 	void CommandList::Dispatch(CommandList* self, UINT x, UINT y, UINT z)
@@ -1899,7 +1927,7 @@ namespace
 					Resource* r = self->device->FindAddress(table, offset);
 					if (!r)
 					{
-						Log::Error("D3D12OnVk: binding {} of a dispatch has no buffer at its address", b.binding);
+						Log::ErrorCounted("D3D12OnVk: binding {} of a dispatch has no buffer at its address", b.binding);
 						continue;
 					}
 
@@ -1919,7 +1947,7 @@ namespace
 
 					// Never seen from XeFG, null descriptors would need stand-ins
 					if (d.kind == Descriptor::Empty)
-						Log::Error("D3D12OnVk: binding {} of a dispatch has no descriptor", b.binding);
+						Log::ErrorCounted("D3D12OnVk: binding {} of a dispatch has no descriptor", b.binding);
 
 					switch (b.type)
 					{
@@ -2121,7 +2149,7 @@ namespace
 	{
 		static void** vtable = BuildVTable("ID3D12GraphicsCommandList", D3D12Vtables::GraphicsCommandListMethods,
 			CommonMethods,
-			{ METHOD(CommandList, Close), METHOD(CommandList, Reset), METHOD(CommandList, SetPipelineState),
+			{ METHOD(CommandList, GetType), METHOD(CommandList, Close), METHOD(CommandList, Reset), METHOD(CommandList, SetPipelineState),
 				METHOD(CommandList, SetDescriptorHeaps), METHOD(CommandList, SetComputeRootSignature),
 				METHOD(CommandList, SetComputeRootDescriptorTable), METHOD(CommandList, SetComputeRoot32BitConstant),
 				METHOD(CommandList, SetComputeRoot32BitConstants), METHOD(CommandList, SetComputeRootConstantBufferView),
@@ -2130,7 +2158,7 @@ namespace
 				METHOD(CommandList, Dispatch), METHOD(CommandList, ResourceBarrier), METHOD(CommandList, CopyBufferRegion),
 				METHOD(CommandList, CopyTextureRegion), METHOD(CommandList, CopyResource),
 				METHOD(CommandList, ClearUnorderedAccessViewUint), METHOD(CommandList, EndQuery),
-				METHOD(CommandList, ResolveQueryData) });
+				METHOD(CommandList, ResolveQueryData), METHOD(CommandList, WriteBufferImmediate) });
 		return vtable;
 	}
 
@@ -2218,7 +2246,7 @@ namespace
 
 			if (binding->second >= rootSignature.parameters.size())
 			{
-				Log::Error("D3D12OnVk: binding {} of a kernel isn't a root parameter", binding->second);
+				Log::ErrorCounted("D3D12OnVk: binding {} of a kernel isn't a root parameter", binding->second);
 				return false;
 			}
 
@@ -2233,7 +2261,7 @@ namespace
 				auto image = images.find(pointees[pointer]);
 				if (image == images.end())
 				{
-					Log::Error("D3D12OnVk: binding {} of a kernel is neither a buffer nor an image", binding->second);
+					Log::ErrorCounted("D3D12OnVk: binding {} of a kernel is neither a buffer nor an image", binding->second);
 					return false;
 				}
 
@@ -2292,6 +2320,16 @@ namespace
 				options->TypedUAVLoadAdditionalFormats = TRUE;
 				options->ResourceBindingTier = D3D12_RESOURCE_BINDING_TIER_3;
 				options->ResourceHeapTier = D3D12_RESOURCE_HEAP_TIER_2;
+				return S_OK;
+			}
+			case D3D12_FEATURE_D3D12_OPTIONS3:
+			{
+				if (size != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS3))
+					return E_INVALIDARG;
+
+				auto options = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS3*>(data);
+				*options = {};
+				options->WriteBufferImmediateSupportFlags = D3D12_COMMAND_LIST_SUPPORT_FLAG_DIRECT | D3D12_COMMAND_LIST_SUPPORT_FLAG_COMPUTE;
 				return S_OK;
 			}
 			case D3D12_FEATURE_SHADER_MODEL:
@@ -2392,6 +2430,7 @@ namespace
 
 			// The dll's own kernels come as SPIR-V, everything else is DXIL
 			const bool own = IsSpirv(desc->CS);
+			bool replaced = false;
 			if (own)
 			{
 				spirv.assign(static_cast<const uint32_t*>(desc->CS.pShaderBytecode),
@@ -2401,15 +2440,14 @@ namespace
 			}
 			else
 			{
-				// XeFG's flow upsample and stem become the dll's (NetworkPort::Replacement), which take XeFG's root
-				// signatures
+				// XeFG's flow upsample becomes the dll's (NetworkPort::Replacement), which takes XeFG's root signature
+				const auto device = reinterpret_cast<ID3D12Device*>(self);
 				const auto replacement = WaveMatrix::InScope() ?
-					NetworkPort::Replacement(reinterpret_cast<ID3D12Device*>(self), desc->CS.pShaderBytecode,
-						desc->CS.BytecodeLength) : std::span<const uint8_t>{};
-				const bool replaced = !replacement.empty() &&
+					NetworkPort::Replacement(device, desc->CS.pShaderBytecode, desc->CS.BytecodeLength) : std::span<const uint8_t>{};
+				replaced = !replacement.empty() &&
 					Translate(self, { replacement.data(), replacement.size() }, translation, spirv);
 				if (!replacement.empty() && !replaced)
-					NetworkPort::ReplacementFailed(replacement, "the dll's shader can't be translated");
+					NetworkPort::ReplacementFailed(device, "the dll's shader can't be translated");
 
 				if (!replaced && !Translate(self, desc->CS, translation, spirv))
 					return E_INVALIDARG;
@@ -2463,14 +2501,14 @@ namespace
 			{
 				Log::Error("D3D12OnVk: vkCreateComputePipelines error {}", (int)result);
 				Object::Release(pso);
-				return E_FAIL;
+				return result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY ? E_OUTOFMEMORY : E_FAIL;
 			}
 
 			// The port knows XeFG's network shaders by their bytecode
 			if (!own && WaveMatrix::InScope())
 			{
 				NetworkPort::OnPipeline(reinterpret_cast<ID3D12PipelineState*>(pso), desc->pRootSignature,
-					desc->CS.pShaderBytecode, desc->CS.BytecodeLength);
+					desc->CS.pShaderBytecode, desc->CS.BytecodeLength, replaced);
 			}
 
 			return Return(pso, riid, out);
@@ -2549,7 +2587,7 @@ namespace
 					key.mips = desc->Texture3D.MipLevels;
 					break;
 				default:
-					Log::Error("D3D12OnVk: SRV dimension {} isn't supported", (int)desc->ViewDimension);
+					Log::ErrorCounted("D3D12OnVk: SRV dimension {} isn't supported", (int)desc->ViewDimension);
 					return;
 				}
 			}
@@ -2616,7 +2654,7 @@ namespace
 					key.baseMip = desc->Texture3D.MipSlice;
 					break;
 				default:
-					Log::Error("D3D12OnVk: UAV dimension {} isn't supported", (int)desc->ViewDimension);
+					Log::ErrorCounted("D3D12OnVk: UAV dimension {} isn't supported", (int)desc->ViewDimension);
 					return;
 				}
 			}
@@ -2819,6 +2857,9 @@ namespace
 			return luid;
 		}
 
+		// The game's queue reports a lost device to the game, nothing here does
+		static HRESULT STDMETHODCALLTYPE GetDeviceRemovedReason(Device*) { return S_OK; }
+
 		static HRESULT STDMETHODCALLTYPE SetResidencyPriority(Device*, UINT, ID3D12Pageable* const*,
 			const D3D12_RESIDENCY_PRIORITY*) { return S_OK; }
 	};
@@ -2836,7 +2877,7 @@ namespace
 				METHOD(DeviceMethods, CreatePlacedResource), METHOD(DeviceMethods, CreateFence),
 				METHOD(DeviceMethods, CreateQueryHeap),
 				METHOD(DeviceMethods, GetCopyableFootprints), METHOD(DeviceMethods, GetAdapterLuid),
-				METHOD(DeviceMethods, SetResidencyPriority) });
+				METHOD(DeviceMethods, GetDeviceRemovedReason), METHOD(DeviceMethods, SetResidencyPriority) });
 		return vtable;
 	}
 } // namespace
@@ -2879,8 +2920,7 @@ namespace
 	bool HasCooperativeMatrices(Device* device)
 	{
 		auto& vk = device->vk;
-		char setting[8]{};
-		if (GetEnvironmentVariableA("DLSSG_TO_XEFG_COOPERATIVE_MATRIX", setting, sizeof(setting)) && setting[0] == '0')
+		if (Settings::Off("COOPERATIVE_MATRIX"))
 			return false;
 
 		if (!vk.vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR ||
@@ -2953,24 +2993,22 @@ D3D12OnVk::DotSupport D3D12OnVk::GpuDotProducts(PFN_vkGetInstanceProcAddr getIns
 	const bool usable = properties13.integerDotProduct4x8BitPackedSignedAccelerated && features13.subgroupSizeControl &&
 		features13.computeFullSubgroups && (properties13.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
 		(properties11.subgroupSupportedOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT);
-	return DotSettings(usable, rdna2, gfx11 ? 64 : 32, properties13.minSubgroupSize, properties13.maxSubgroupSize);
+	const bool fallback = gfx11 && driver.driverID == VK_DRIVER_ID_MESA_RADV;
+	return DotSettings(!usable ? DotProducts::None : rdna2 ? DotProducts::Preferred : fallback ? DotProducts::Fallback
+		: DotProducts::Usable, gfx11 ? 64 : 32, properties13.minSubgroupSize, properties13.maxSubgroupSize);
 }
 
-D3D12OnVk::DotSupport D3D12OnVk::DotSettings(bool usable, bool rdna2, uint32_t size, uint32_t minSize, uint32_t maxSize)
+D3D12OnVk::DotSupport D3D12OnVk::DotSettings(DotProducts dots, uint32_t size, uint32_t minSize, uint32_t maxSize)
 {
-	char setting[8]{};
-	const bool set = GetEnvironmentVariableA("DLSSG_TO_XEFG_DOT", setting, sizeof(setting)) != 0;
-	char wave[8]{};
-	if (GetEnvironmentVariableA("DLSSG_TO_XEFG_DOT_WAVE", wave, sizeof(wave)) && (!strcmp(wave, "32") ||
-		!strcmp(wave, "64")))
-		size = wave[0] == '6' ? 64 : 32;
+	const auto setting = Settings::Variable("DOT");
+	if (const auto wave = Settings::Number("DOT_WAVE"); wave == 32 || wave == 64)
+		size = *wave;
 	size = std::clamp(size, minSize, (std::max)(minSize, maxSize));
 
-	if (!usable || (set && setting[0] == '0') || (size != 32 && size != 64))
+	if (dots == DotProducts::None || Settings::Off("DOT") || (size != 32 && size != 64))
 		return {};
 
-	const bool preferred = (set && setting[0] == '1') || rdna2;
-	return { preferred ? DotProducts::Preferred : DotProducts::Usable, size };
+	return { setting && setting->front() == '1' ? DotProducts::Preferred : dots, size };
 }
 
 ID3D12Device* D3D12OnVk::CreateDevice(const DeviceInfo& info)
@@ -3034,12 +3072,10 @@ ID3D12Device* D3D12OnVk::CreateDevice(const DeviceInfo& info)
 	device->cudaKernels = nvidia && listed && features12.bufferDeviceAddress && commands &&
 		info.cudaKernels != DeviceInfo::Enabled::No;
 
-	using enum D3D12OnVk::DotProducts;
 	const auto dots = device->dots.dots;
 	Log::Info("D3D12OnVk: device on {}, integer dot product: {}, int8 cooperative matrices: {}, the network port's int8 "
 		"dot products: {}", device->properties.deviceName, device->integerDotProduct, device->cooperativeMatrices,
-		dots == None ? "no" : std::format("{}, subgroups of {}", dots == Preferred ? "preferred" : "usable",
-			device->dots.subgroupSize));
+		dots == DotProducts::None ? "no" : std::format("{}, subgroups of {}", Name(dots), device->dots.subgroupSize));
 	Log::Info("D3D12OnVk: CUDA kernels (VK_NVX_binary_import): {}. NVIDIA GPU: {}, extension listed: {}, "
 		"bufferDeviceAddress: {}, commands resolved: {}, enabled on the device: {}", device->cudaKernels, nvidia, listed,
 		features12.bufferDeviceAddress != 0, commands, info.cudaKernels == DeviceInfo::Enabled::Yes ? "yes, its creator says"
@@ -3065,6 +3101,11 @@ uint32_t D3D12OnVk::VendorId(ID3D12Device* device) { return IsDevice(device) ? A
 uint32_t D3D12OnVk::PciIds(ID3D12Device* device)
 {
 	return IsDevice(device) ? VendorId(device) << 16 | (As<Device>(device)->properties.deviceID & 0xFFFF) : 0;
+}
+
+const char* D3D12OnVk::DeviceName(ID3D12Device* device)
+{
+	return IsDevice(device) ? As<Device>(device)->properties.deviceName : "";
 }
 
 bool D3D12OnVk::CooperativeMatrices(ID3D12Device* device) { return IsDevice(device) && As<Device>(device)->cooperativeMatrices; }
@@ -3235,7 +3276,7 @@ ID3D12Resource* D3D12OnVk::WrapImage(ID3D12Device* device, VkImage image, VkForm
 	auto f = FindFormat(format);
 	if (!f)
 	{
-		Log::Error("D3D12OnVk: unsupported Vulkan format {}", (int)format);
+		Log::ErrorCounted("D3D12OnVk: unsupported Vulkan format {}", (int)format);
 		return nullptr;
 	}
 

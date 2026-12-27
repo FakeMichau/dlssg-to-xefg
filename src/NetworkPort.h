@@ -7,6 +7,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string>
+#include <vector>
 
 // Runs whole parts of XeFG's default network with the dll's own kernels on int8 wave matrices (native D3D12, and
 // Vulkan's cooperative matrices through D3D12OnVk, once a self-test on the GPU found the layout the kernels need), or on
@@ -22,17 +24,16 @@
 namespace NetworkPort
 {
 	// libxess_fg created pipeline state pso from shader blob (its own bytecode, before any replacement) and rootSignature,
-	// the one it sets for it
-	void OnPipeline(ID3D12PipelineState* pso, ID3D12RootSignature* rootSignature, const void* blob, size_t size);
+	// the one it sets for it. replaced: it was created from Replacement's instead
+	void OnPipeline(ID3D12PipelineState* pso, ID3D12RootSignature* rootSignature, const void* blob, size_t size, bool replaced);
 
 	// The dll's shader for one of XeFG's (blob) that is replaced whatever the path, empty for every other: the flow
-	// upsample, which then scales its flows (XeFGFlowUp.hlsl), and the stem, which gives the same bits in less time
-	// (XeFGStem.hlsl) on the GPUs it's faster on. DLSSG_TO_XEFG_STEM=0 or 1 decides that for any
+	// upsample, which then scales its flows (XeFGFlowUp.hlsl)
 	std::span<const uint8_t> Replacement(ID3D12Device* device, const void* blob, size_t size);
 
-	// The pipeline of a shader Replacement gave couldn't be created, XeFG's own runs from now on. Without the dll's flow
-	// upsample flows aren't scaled. why: for the log
-	void ReplacementFailed(std::span<const uint8_t> replacement, const char* why);
+	// The pipeline of the shader Replacement gave couldn't be created on device, where XeFG's own runs from now on and
+	// flows aren't scaled. why: for the log
+	void ReplacementFailed(ID3D12Device* device, const char* why);
 
 	// XeFG records into list between Begin and End on this thread; path: the wave matrices or dot products the port's
 	// kernels use, None records XeFG's own dispatches. time: the generated frame's interpolation time when it isn't one of those
@@ -56,22 +57,62 @@ namespace NetworkPort
 	// sharp: the generated frame's final blend is the dll's (shaders/SharpBlend.hlsl), which keeps the detail of moving
 	// textures
 	//
+	// motionMap: with sharp, motion is looked up in a map where that can run. Cleaner UI needs it, with bare it does whatever
+	// this says
+	//
+	// quarters: the depth says which quarters of a cell its pixels cover (shaders/HalfInputs.hlsl), for the padded splat and the
+	// motion map. Only where QuartersUsable says so
+	//
+	// xefgUpsample: XeFG's flow upsample is its own shader, not the dll's (Replacement). For flows that aren't scaled
+	//
 	// bare: the two real frames without interface, for Cleaner UI
 	struct Bare
 	{
 		ID3D12Resource* older = nullptr;
 		ID3D12Resource* newer = nullptr;
 		bool first = true; // of the pair's evaluations
-		bool made = false; // they aren't the game's: FrameGenerator made them of the back buffers' alpha,
-		uint32_t base = 0; // which is this where there's no interface, of 255
 	};
 	void Begin(ID3D12GraphicsCommandList* list, WaveMatrix::Path path, float time, Pair pair = {}, bool paddedSplat = false,
-		bool sharp = false, Bare bare = {});
-	// Begin for XeFG's model 17, whose flow nets are Intel's CM kernels: they run at 0.5 for every frame, the flows are
+		bool sharp = false, bool motionMap = true, bool quarters = false, bool xefgUpsample = false, Bare bare = {});
+	// Begin for XeFG's model 17, whose flow nets are Intel's CM kernels. flows: they run at 0.5 for every frame, the flows are
 	// scaled to time (the generated frame's, always given) and with a key shared like above. Returns the time XeFG has to
 	// be given for it, 0 where it has to run as it is. DLSSG_TO_XEFG_FLOW_TIME=0 turns this off too
-	float BeginCm(ID3D12GraphicsCommandList* list, float time, Pair pair, bool paddedSplat);
-	void End();
+	//
+	// blend: the stem and the blend are the dll's as with Begin's sharp and motionMap. What the blend's constants would tell comes
+	// from the caller. Not for UI modes but 0. The same for all evaluations of a pair
+	struct BufferView
+	{
+		SIZE_T descriptor; // where XeFG wrote it
+		D3D12_GPU_VIRTUAL_ADDRESS address;
+		uint64_t size;
+	};
+	struct CmBlend
+	{
+		ID3D12Device* device = nullptr; // the one XeFG's context was created with, null: XeFG's own passes
+		std::vector<BufferView>* views = nullptr; // the context's, kept from a pair's first evaluation to its last
+		uint32_t width = 0;  // the output's, which the context was created for
+		uint32_t height = 0;
+		struct { uint32_t x = 0, y = 0; } base; // of the picture in it
+		bool motionMap = true;
+	};
+	float BeginCm(ID3D12GraphicsCommandList* list, float time, Pair pair, bool paddedSplat, bool flows, const CmBlend& blend);
+
+	// The last generated frame of the sharp blend had the padded splat and the motion map, which can both take quarters
+	bool QuartersUsable();
+
+	// What of the dll's ran between Begin and End, which says it
+	enum Ran : uint32_t
+	{
+		RanPart = 1u << 0, // the port's kernels for the network's first part, the next bits for the others
+		RanSharp = 1u << 3,
+		RanMap = 1u << 4,
+		RanClean = 1u << 5, // Cleaner UI's passes, whether or not they found the game's image of use
+		RanSplat = 1u << 6, // the padded one
+		RanScaled = 1u << 7, // flows of nets that ran at 0.5
+		RanShared = 1u << 8, // those of the pair's first evaluation, the nets were left out
+		RanQuarters = 1u << 9, // the splat and the map by quarters of a cell
+	};
+	uint32_t End();
 
 	// BarrierHook got a call. True: it's recorded later
 	bool TakeBarriers(ID3D12GraphicsCommandList* list, UINT count, const D3D12_RESOURCE_BARRIER* barriers);
@@ -80,17 +121,28 @@ namespace NetworkPort
 	// images its own scaling gives
 	bool CmFlowsOnHlsl();
 
-	// Drops everything the port holds of device (kernels, buffers, XeFG's pipelines) and waits for the worker to be
-	// done with it: for a device whose owner is about to destroy what it stands on (D3D12OnVk)
+	// Why model 17's flows aren't scaled or shared any more on device, empty while nothing went wrong
+	std::string CmFailure(ID3D12Device* device);
+	// and why its stem and blend are XeFG's own again
+	std::string CmSharpFailure(ID3D12Device* device);
+
+	// The caller is done with the dll for now: what the port has on its device goes to DeferredDestroy. DropReleased, once
+	// that is through and XeFG's contexts are gone with it, lets go of XeFG's pipelines. A device the game releases then ends,
+	// D3D12 gives the same one out again as long as anything holds it
+	void Shutdown();
+	void DropReleased();
+
+	// Drops everything the port holds of device (kernels, buffers, XeFG's pipelines, what failed on it) and waits for the
+	// worker to be done with it: for a device whose owner is about to destroy what it stands on (D3D12OnVk)
 	void Release(ID3D12Device* device);
 
 	// The subgroup size one of the port's SPIR-V kernels (blob) is built for: the dot product kernels' own, 32 for the
 	// others, whose 16x16x16 cooperative matrices are spread over 32 invocations
 	uint32_t SubgroupSize(const void* blob);
 
-	// The cooperative matrix self-test found another layout than the kernels', or never answered: XeFG's shaders run
-	// on that device from now on
-	bool MatricesFailed();
+	// The cooperative matrix self-test found another layout than the kernels' on device, or never answered: they stay off
+	// there. Remembered for as long as the device is there, wherever XeFG runs meanwhile, and so is CudaFailed
+	bool MatricesFailed(ID3D12Device* device);
 
 	// Something of the CUDA kernels failed on device (a kernel's creation, a launch, the self-test): XeFG's shaders run
 	// there while they stay the path, so Auto goes on to what it has after them
@@ -100,6 +152,13 @@ namespace NetworkPort
 	// when XeFG last recorded them
 	uint32_t PortedParts();
 	constexpr uint32_t Parts = 3;
+
+	constexpr const char* PathName(WaveMatrix::Path path)
+	{
+		using enum WaveMatrix::Path;
+		return path == CooperativeMatrix ? "cooperative matrices" : path == DotProduct ? "int8 dot products"
+			: path == Cuda ? "CUDA kernels" : "AMD intrinsics";
+	}
 
 	// Kernels created of the ones queued since the queue was last empty, 0 of 0 when idle
 	struct KernelProgress

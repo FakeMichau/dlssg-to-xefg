@@ -293,6 +293,11 @@ void Context::BeginSet()
 
 void Context::EndSet(uint32_t frameCount)
 {
+	total.redirected += counts.redirected;
+	total.corrected += counts.corrected;
+	total.passed += counts.passed;
+	total.probes += counts.probes;
+
 	if (frameCount == loggedFrames || mode == Mode::XeFG)
 		return;
 

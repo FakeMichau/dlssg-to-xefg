@@ -31,6 +31,9 @@
     <OutDir>$(SolutionDir)bin\$(Configuration)\</OutDir>
     <IntDir>$(SolutionDir)obj\$(Configuration)\</IntDir>
     <DxilSpirvBuild>$(SolutionDir)obj\dxil-spirv</DxilSpirvBuild>
+    <!-- src\Build.h: a release's number and commit, given by .github/workflows/release.yml -->
+    <BuildNumber Condition="'$(BuildNumber)'==''">dev</BuildNumber>
+    <BuildCommit Condition="'$(BuildCommit)'==''">dev</BuildCommit>
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile>
@@ -38,7 +41,7 @@
       <WarningLevel>Level3</WarningLevel>
       <SDLCheck>true</SDLCheck>
       <ConformanceMode>true</ConformanceMode>
-      <PreprocessorDefinitions>WIN32_LEAN_AND_MEAN;NOMINMAX;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>WIN32_LEAN_AND_MEAN;NOMINMAX;BUILD_NUMBER=$(BuildNumber);BUILD_COMMIT=$(BuildCommit);%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <AdditionalIncludeDirectories>third_party\Vulkan-Headers\include;third_party\dxil-spirv;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <!-- Static CRT: we can be loaded from any folder, a dll we'd depend on might not be found there -->
       <RuntimeLibrary Condition="'$(Configuration)'=='Debug'">MultiThreadedDebug</RuntimeLibrary>
@@ -67,11 +70,11 @@
     <ClCompile Include="src\FrameGenerator.cpp" />
     <ClCompile Include="src\Log.cpp" />
     <ClCompile Include="src\Plugin.cpp" />
+    <ClCompile Include="src\Settings.cpp" />
+    <ClCompile Include="src\SpeedTest.cpp" />
     <ClCompile Include="src\Timing.cpp" />
     <ClCompile Include="src\XeFG.cpp" />
     <ClCompile Include="src\XeFGLoader.cpp" />
-    <ClCompile Include="src\XeFGModel16.cpp" />
-    <ClCompile Include="src\XeFGModel16Shaders.cpp" />
     <ClCompile Include="src\XmxUploads.cpp" />
   </ItemGroup>
   <ItemGroup>
@@ -80,23 +83,23 @@
     <ClInclude Include="src\NvCuda.h" />
     <ClInclude Include="src\RealVendor.h" />
     <ClInclude Include="src\BarrierHook.h" />
+    <ClInclude Include="src\Build.h" />
     <ClInclude Include="src\D3D12OnVk.h" />
     <ClInclude Include="src\D3D12Vtables.h" />
     <ClInclude Include="src\Diagnostics.h" />
     <ClInclude Include="src\FrameGenerator.h" />
-    <ClInclude Include="src\Inflate.h" />
     <ClInclude Include="src\Log.h" />
     <ClInclude Include="src\NGX.h" />
     <ClInclude Include="src\optiscaler_plugin.h" />
     <ClInclude Include="src\Plugin.h" />
+    <ClInclude Include="src\Settings.h" />
+    <ClInclude Include="src\SpeedTest.h" />
     <ClInclude Include="src\Timing.h" />
     <ClInclude Include="src\Util.h" />
     <ClInclude Include="src\VtableHooks.h" />
     <ClInclude Include="src\Vk.h" />
     <ClInclude Include="src\Vkd3d.h" />
     <ClInclude Include="src\XeFG.h" />
-    <ClInclude Include="src\XeFGModel16.h" />
-    <ClInclude Include="src\XeFGModel16Shaders.h" />
     <ClInclude Include="src\XeFGModels.h" />
     <ClInclude Include="src\XmxUploads.h" />
   </ItemGroup>

@@ -1,11 +1,14 @@
 // The nvngx_dlssg exports. XeFG has no Vulkan API, on Vulkan it runs on D3D12OnVk, and so it does on vkd3d-proton
 // where that gets it the network port's cooperative matrix or int8 dot product kernels
 #include "D3D12OnVk.h"
+#include "Diagnostics.h"
 #include "FrameGenerator.h"
 #include "Log.h"
 #include "NetworkPort.h"
 #include "NvCuda.h"
 #include "Plugin.h"
+#include "Settings.h"
+#include "SpeedTest.h"
 #include "Util.h"
 #include "Vkd3d.h"
 
@@ -16,6 +19,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <vector>
 
@@ -55,6 +59,8 @@ static bool Vkd3dDotProducts()
 
 static void ReleaseVulkanDevice()
 {
+	// What stands on it may just be going
+	std::scoped_lock wait(DeferredDestroy::destroying);
 	if (vulkanDevice)
 	{
 		NetworkPort::Release(vulkanDevice.Get());
@@ -145,8 +151,7 @@ private:
 // DLSSG_TO_XEFG_VKD3D_INTEROP=0 turns it off
 static ID3D12Device* Vkd3dVulkanDevice(ID3D12Device* device, ComPtr<ID3D12DXVKInteropDevice1>& interop)
 {
-	char setting[8]{};
-	if (GetEnvironmentVariableA("DLSSG_TO_XEFG_VKD3D_INTEROP", setting, sizeof(setting)) && setting[0] == '0')
+	if (Settings::Off("VKD3D_INTEROP"))
 		return nullptr;
 
 	if (HRESULT hr = device->QueryInterface(IID_PPV_ARGS(&interop)); FAILED(hr))
@@ -266,6 +271,11 @@ static NGXResult Init()
 		{
 			Log::Info("dlssg-to-xefg, XeFG replacing DLSS Frame Generation. Free software under GPLv3, if you paid for "
 				"it you've been scammed");
+			if (const auto variables = Settings::Variables(); !variables.empty())
+				Log::Info("Set by environment variables (DLSSG_TO_XEFG_): {}", variables);
+			if (Plugin::options.stock)
+				Log::Info("Plain XeFG, everything of the dll's is off (DLSSG_TO_XEFG_STOCK=1)");
+			Diagnostics::CrashReports();
 			return true;
 		}();
 
@@ -274,7 +284,7 @@ static NGXResult Init()
 
 // Where a feature on vkd3d-proton runs: on its Vulkan device where that runs the network port's cooperative matrix or
 // dot product kernels, unless the tab's switch, shown then, says its D3D12. That side runs XeFG's own shaders, or
-// AMD's intrinsics, LinAlg or the port's dot products (its DXIL kernels) where it has them.
+// AMD's intrinsics or the port's dot products (its DXIL kernels) where it has them.
 // The Vulkan device's CUDA kernels only bring XeFG there while they are what would run: Auto's, as long as they
 // haven't failed there, or picked in the tab, which offers them for it. The switch then sends them to NVAPI's on
 // vkd3d-proton's D3D12
@@ -282,7 +292,7 @@ static bool OnVkd3dVulkan(const FeatureHandle& feature)
 {
 	const bool device = feature.interop && vulkanDevice;
 	const bool dots = device && Vkd3dDotProducts();
-	const bool matrices = device && D3D12OnVk::CooperativeMatrices(vulkanDevice.Get()) && !NetworkPort::MatricesFailed();
+	const bool matrices = device && D3D12OnVk::CooperativeMatrices(vulkanDevice.Get()) && !NetworkPort::MatricesFailed(vulkanDevice.Get());
 	const auto picked = Plugin::options.waveMatrices.load();
 	Plugin::vkd3dCuda = device && vkd3dCuda;
 	const bool cuda = Plugin::vkd3dCuda && (picked == Plugin::WaveMatrices::Cuda ||
@@ -321,12 +331,18 @@ NGX_EXPORT NGXResult NVSDK_NGX_D3D12_Init_Ext(unsigned long long, const wchar_t*
 	return Init();
 }
 
-NGX_EXPORT NGXResult NVSDK_NGX_D3D12_Shutdown()
+static NGXResult Shutdown()
 {
+	SpeedTest::Shutdown();
+	NetworkPort::Shutdown();
 	DeferredDestroy::Collect(true);
+	NetworkPort::DropReleased();
+	WaveMatrix::DropReleased();
 	ReleaseVulkanDevice();
 	return NGX_SUCCESS;
 }
+
+NGX_EXPORT NGXResult NVSDK_NGX_D3D12_Shutdown() { return Shutdown(); }
 
 NGX_EXPORT NGXResult NVSDK_NGX_D3D12_Shutdown1(ID3D12Device*) { return NVSDK_NGX_D3D12_Shutdown(); }
 
@@ -368,17 +384,23 @@ NGX_EXPORT NGXResult NVSDK_NGX_D3D12_CreateFeature(ID3D12GraphicsCommandList* cm
 	return CreateFrameGenerator(device.Get(), handle);
 }
 
-NGX_EXPORT NGXResult NVSDK_NGX_D3D12_ReleaseFeature(NGXHandle* handle)
+// collect: what the GPU is done with may be destroyed without waiting for an evaluation (DeferredDestroy)
+static NGXResult ReleaseFeature(NGXHandle* handle, bool collect)
 {
 	if (!handle)
 		return NGX_FAIL_INVALID_PARAMETER;
 
 	auto feature = static_cast<FeatureHandle*>(handle);
-	FrameGenerator::Retire(std::move(feature->generator));
+	FrameGenerator::Retire(std::move(feature->generator), feature->device);
 	delete feature;
+	// Maybe the last one, when the game turned frame generation off
+	if (collect)
+		DeferredDestroy::CollectWithoutEvaluations();
 
 	return NGX_SUCCESS;
 }
+
+NGX_EXPORT NGXResult NVSDK_NGX_D3D12_ReleaseFeature(NGXHandle* handle) { return ReleaseFeature(handle, true); }
 
 // OptiScaler's cooperative capture, which lets the game's next frame run beside a set's generated frames. Before each
 // set's first evaluation (DLSSG.MultiFrameIndex 1) OptiScaler sets uint OptiScaler.DLSSG.InputsCaptured to 0, and may
@@ -480,6 +502,7 @@ NGX_EXPORT NGXResult NVSDK_NGX_D3D12_EvaluateFeature(ID3D12GraphicsCommandList* 
 	if (!cmdList || !handle || !params)
 		return NGX_FAIL_INVALID_PARAMETER;
 
+	const std::shared_lock evaluating(DeferredDestroy::destroying);
 	DeferredDestroy::Collect();
 
 	// The handle is ours, const only in NGX's signature
@@ -491,7 +514,7 @@ NGX_EXPORT NGXResult NVSDK_NGX_D3D12_EvaluateFeature(ID3D12GraphicsCommandList* 
 	if (const bool wanted = feature->interop && OnVkd3dVulkan(*feature); wanted != feature->onVulkan && first)
 	{
 		Log::Info("vkd3d-proton: XeFG moves to its {}", wanted ? "Vulkan device" : "D3D12");
-		FrameGenerator::Retire(std::move(feature->generator));
+		FrameGenerator::Retire(std::move(feature->generator), feature->device);
 		feature->generator = std::make_shared<FrameGenerator>(wanted ? vulkanDevice.Get() : feature->device.Get());
 		feature->onVulkan = wanted;
 	}
@@ -547,7 +570,7 @@ NGX_EXPORT NGXResult NVSDK_NGX_D3D12_EvaluateFeature(ID3D12GraphicsCommandList* 
 		Log::Warn("vkd3d-proton: no Vulkan command buffer for the command list ({:X}), XeFG runs on its D3D12",
 			(uint32_t)hr);
 		Plugin::vkd3dVulkanAvailable = false;
-		FrameGenerator::Retire(std::move(feature->generator));
+		FrameGenerator::Retire(std::move(feature->generator), feature->device);
 		feature->generator = std::make_shared<FrameGenerator>(feature->device.Get());
 		feature->interop.Reset();
 		feature->onVulkan = false;
@@ -689,12 +712,7 @@ NGX_EXPORT NGXResult NVSDK_NGX_VULKAN_Init_Ext2(unsigned long long, const wchar_
 	return VulkanInit(instance, physicalDevice, device, getInstanceProcAddr, getDeviceProcAddr);
 }
 
-NGX_EXPORT NGXResult NVSDK_NGX_VULKAN_Shutdown()
-{
-	DeferredDestroy::Collect(true);
-	ReleaseVulkanDevice();
-	return NGX_SUCCESS;
-}
+NGX_EXPORT NGXResult NVSDK_NGX_VULKAN_Shutdown() { return Shutdown(); }
 
 NGX_EXPORT NGXResult NVSDK_NGX_VULKAN_Shutdown1(VkDevice) { return NVSDK_NGX_VULKAN_Shutdown(); }
 
@@ -733,7 +751,10 @@ NGX_EXPORT NGXResult NVSDK_NGX_VULKAN_CreateFeature(VkCommandBuffer cmdBuffer, u
 	return NVSDK_NGX_VULKAN_CreateFeature1(vulkanInfo.device, cmdBuffer, feature, params, handle);
 }
 
-NGX_EXPORT NGXResult NVSDK_NGX_VULKAN_ReleaseFeature(NGXHandle* handle) { return NVSDK_NGX_D3D12_ReleaseFeature(handle); }
+// Nothing holds a game's VkDevice the way a D3D12 device is held: a game that destroys it right after this, without NGX's
+// shutdown, would have the collecting thread destroy objects of a device that is gone. So here they wait for the next
+// evaluation or the shutdown, as they always did
+NGX_EXPORT NGXResult NVSDK_NGX_VULKAN_ReleaseFeature(NGXHandle* handle) { return ReleaseFeature(handle, false); }
 
 NGX_EXPORT NGXResult NVSDK_NGX_VULKAN_EvaluateFeature(VkCommandBuffer cmdBuffer, const NGXHandle* handle,
 	NGXParameter* params, void*)
@@ -741,6 +762,7 @@ NGX_EXPORT NGXResult NVSDK_NGX_VULKAN_EvaluateFeature(VkCommandBuffer cmdBuffer,
 	if (!cmdBuffer || !handle || !params || !vulkanDevice)
 		return NGX_FAIL_INVALID_PARAMETER;
 
+	const std::shared_lock evaluating(DeferredDestroy::destroying);
 	DeferredDestroy::Collect();
 
 	ComPtr<ID3D12GraphicsCommandList> cmdList;

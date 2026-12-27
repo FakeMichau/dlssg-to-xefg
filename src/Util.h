@@ -8,7 +8,13 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
+#include <system_error>
+#include <thread>
+#include <utility>
 #include <vector>
+
+inline void PinThisModule();
 
 // Keeps objects a recorded command list may still use alive for a while, Collect is called once per evaluation.
 // ponytail: counts evaluations instead of waiting on a fence, enough for the usual 2-3 frames in flight at 6x. An object
@@ -26,26 +32,34 @@ namespace DeferredDestroy
 		uint64_t destroyAt;
 		std::shared_ptr<void> object;
 		std::function<bool()> done; // empty: goes by the evaluations alone
+		bool tracked;               // done knows how far the GPU is, it's enough by itself
 		ULONGLONG limit;
 	};
 
 	inline std::mutex mutex;
+	// Held by CollectWithoutEvaluations while it destroys something, and by who is about to destroy what that stands on. Shared by
+	// the evaluations: a D3D12OnVk device takes one thread at a time
+	inline std::shared_mutex destroying;
 	// Leaked on purpose: destroying XeFG contexts from our static destructors at process exit would call into a
 	// libxess_fg.dll that may already be torn down
 	inline std::vector<Entry>& entries = *new std::vector<Entry>;
 	inline uint64_t evaluations = 0;
 	// For what an evaluation on this thread adds
 	inline thread_local std::function<bool()> currentDone;
+	inline thread_local bool currentTracked = false;
 
-	inline void Add(std::shared_ptr<void> object, std::function<bool()> done = currentDone)
+	inline void Add(std::shared_ptr<void> object, std::function<bool()> done = currentDone, bool tracked = currentTracked)
 	{
 		std::scoped_lock lock(mutex);
-		entries.push_back({ evaluations + Delay, std::move(object), std::move(done), GetTickCount64() + LimitMs });
+		entries.push_back({ evaluations + Delay, std::move(object), std::move(done), tracked, GetTickCount64() + LimitMs });
 	}
 
 	inline void Collect(bool all = false)
 	{
 		std::vector<Entry> due;
+		std::unique_lock wait(destroying, std::defer_lock);
+		if (all)
+			wait.lock();
 		{
 			std::scoped_lock lock(mutex);
 			evaluations++;
@@ -62,7 +76,63 @@ namespace DeferredDestroy
 			Sleep(1);
 		// Destroyed here, outside the lock
 	}
+
+	// After a feature is released, maybe the last: with no evaluation to come nothing would be collected any more. A thread
+	// destroys what the GPU's progress is known of once it's done with it, while there are no evaluations that do. What goes by
+	// their number alone stays, nothing else tells when it's safe
+	inline void CollectWithoutEvaluations()
+	{
+		static bool running = false; // guarded by mutex
+		constexpr DWORD IntervalMs = 100;
+
+		const auto work = []
+			{
+				uint64_t seen = 0;
+				for (bool first = true;; first = false)
+				{
+					Sleep(IntervalMs);
+					const std::unique_lock alone(destroying, std::try_to_lock);
+					if (!alone)
+						continue;
+					std::vector<Entry> due;
+					std::scoped_lock lock(mutex);
+					const auto now = GetTickCount64();
+					// Past its limit an entry's list was hardly ever executed, that is left to the next evaluation
+					if (std::ranges::none_of(entries, [now](const Entry& e) { return e.tracked && now < e.limit; }))
+					{
+						running = false;
+						return;
+					}
+					if (std::exchange(seen, evaluations) != evaluations || first)
+						continue;
+					const auto split = std::partition(entries.begin(), entries.end(), [](const Entry& e) { return !e.tracked || !e.done(); });
+					due.assign(std::make_move_iterator(split), std::make_move_iterator(entries.end()));
+					entries.erase(split, entries.end());
+				}
+			};
+
+		std::scoped_lock lock(mutex);
+		if (running || std::ranges::none_of(entries, &Entry::tracked))
+			return;
+		PinThisModule();
+		try
+		{
+			std::thread(work).detach();
+			running = true;
+		}
+		catch (const std::system_error&)
+		{
+			// The next evaluation collects it, as ever
+		}
+	}
 } // namespace DeferredDestroy
+
+// An id for what the dll keeps in a device's private data, of which another copy of the dll has another
+inline GUID PrivateDataId(uint16_t which)
+{
+	return { uint32_t(reinterpret_cast<uintptr_t>(&DeferredDestroy::mutex) >> 4), 0x7d1f, which,
+		{ 0x9e, 0x52, 0x1d, 0x6b, 0x88, 0x2f, 0x34, 0xc7 } };
+}
 
 inline std::filesystem::path ModulePath(HMODULE module)
 {
@@ -149,6 +219,19 @@ inline void Copy(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* destination
 	Barrier(cmdList, destination, destinationState, D3D12_RESOURCE_STATE_COPY_DEST);
 	Barrier(cmdList, source, sourceState, D3D12_RESOURCE_STATE_COPY_SOURCE);
 	cmdList->CopyResource(destination, source);
+	Barrier(cmdList, destination, D3D12_RESOURCE_STATE_COPY_DEST, destinationState);
+	Barrier(cmdList, source, D3D12_RESOURCE_STATE_COPY_SOURCE, sourceState);
+}
+
+// The same for a part of them, at the same place in both
+inline void CopyRegion(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* destination, D3D12_RESOURCE_STATES destinationState,
+	ID3D12Resource* source, D3D12_RESOURCE_STATES sourceState, const D3D12_BOX& box)
+{
+	const D3D12_TEXTURE_COPY_LOCATION to{ destination, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
+	const D3D12_TEXTURE_COPY_LOCATION from{ source, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
+	Barrier(cmdList, destination, destinationState, D3D12_RESOURCE_STATE_COPY_DEST);
+	Barrier(cmdList, source, sourceState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+	cmdList->CopyTextureRegion(&to, box.left, box.top, 0, &from, &box);
 	Barrier(cmdList, destination, D3D12_RESOURCE_STATE_COPY_DEST, destinationState);
 	Barrier(cmdList, source, D3D12_RESOURCE_STATE_COPY_SOURCE, sourceState);
 }

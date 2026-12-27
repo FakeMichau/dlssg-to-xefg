@@ -1,85 +1,53 @@
 """Compiles the dll's own shaders into headers: python src/shaders/build.py. The cs_6_6 shaders need dxc on PATH (e.g.
-the Vulkan SDK's), the Shader Model 6.10 LinAlg ones DXC 1.10.2611 or newer in DXC_SM610 (path to its dxc.exe), the
-Vulkan ones (PortCoop*.h, PortDot.h) glslang and spirv-opt on PATH. The headers are committed, so building the dll doesn't
-need any of them.
+the Vulkan SDK's), the Vulkan ones (PortCoop*.h, PortDot.h) glslang and spirv-opt on PATH. The headers are committed, so
+building the dll doesn't need any of them.
 
 build.py --extract <header> <folder> writes a header's blobs as files."""
 import os, re, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 here = os.path.dirname(os.path.abspath(__file__))
-sm610 = os.environ.get("DXC_SM610")
 
 # The port's 3x3 convs of the coarse flow net, per size class of its 1/64 tensors (see NetworkPort.cpp): small ones
 # split K over 3 waves, measured best per output resolution on an RX 9070 XT (1080p, 1440p, 4K)
 port_configs = {
-    "Small": ("-DMT=2 -DNT=2 -DWAVES=6 -DKSPLIT=3", "-DMT=2 -DNT=2 -DWAVES=6 -DKSPLIT=3"),
-    "Medium": ("-DMT=1 -DNT=2 -DWAVES=4 -DKSPLIT=1", "-DMT=1 -DNT=2 -DWAVES=4 -DKSPLIT=1"),
-    "Large": ("-DMT=2 -DNT=2 -DWAVES=8 -DKSPLIT=1", "-DMT=2 -DNT=2 -DWAVES=2 -DKSPLIT=1"),  # AGS, LinAlg
+    "Small": "-DMT=2 -DNT=2 -DWAVES=6 -DKSPLIT=3",
+    "Medium": "-DMT=1 -DNT=2 -DWAVES=4 -DKSPLIT=1",
+    "Large": "-DMT=2 -DNT=2 -DWAVES=8 -DKSPLIT=1",
 }
 port_layers = {
     "Stride2In112": "-DCIN=112 -DCOUT=224 -DSTRIDE=2 -DBATCH=3",
     "In224": "-DCIN=224 -DCOUT=224 -DSTRIDE=1 -DBATCH=2",
 }
 # The refinement flow net's: 20336 (stride 2, 32 -> 64) and 20832 (64 -> 64) per size class of its 1/16 tensors,
-# (AGS, LinAlg) measured best at 1080p, 1440p, 4K
+# measured best at 1080p, 1440p, 4K
 refine_configs = {
     "Stride2In32": ("-DCIN=32 -DCOUT=64 -DSTRIDE=2 -DBATCH=2", {
-        "Small": ("-DMT=2 -DNT=1 -DWAVES=2", "-DMT=1 -DNT=2 -DWAVES=2"),
-        "Medium": ("-DMT=2 -DNT=2 -DWAVES=2", "-DMT=2 -DNT=2 -DWAVES=2"),
-        "Large": ("-DMT=1 -DNT=4 -DWAVES=2", "-DMT=1 -DNT=2 -DWAVES=2"),
+        "Small": "-DMT=2 -DNT=1 -DWAVES=2",
+        "Medium": "-DMT=2 -DNT=2 -DWAVES=2",
+        "Large": "-DMT=1 -DNT=4 -DWAVES=2",
     }),
     "In64": ("-DCIN=64 -DCOUT=64 -DSTRIDE=1 -DBATCH=2", {
-        "Small": ("-DMT=2 -DNT=1 -DWAVES=2", "-DMT=2 -DNT=1 -DWAVES=2"),
-        "Medium": ("-DMT=2 -DNT=2 -DWAVES=2", "-DMT=1 -DNT=2 -DWAVES=4"),
-        "Large": ("-DMT=2 -DNT=2 -DWAVES=2", "-DMT=1 -DNT=2 -DWAVES=2"),
+        "Small": "-DMT=2 -DNT=1 -DWAVES=2",
+        "Medium": "-DMT=2 -DNT=2 -DWAVES=2",
+        "Large": "-DMT=2 -DNT=2 -DWAVES=2",
     }),
 }
 
-
-# LinAlg's 16x32x8 kernels (LINALG 2, NVIDIA) per layer at 1080p, 1440p, 4K: MT/NT/WAVES/KSPLIT/BATCH, measured best
-# (dev/la_sweep), a little off it where the best needs all 32 KB of group memory. Per tuning (WaveMatrix::LinAlgTuning):
-# "" on an RTX 3080 Ti, "Rtx50" on an RTX 5090 D, which splits K over waves where the older card doesn't.
-# NetworkPort.cpp's Config has the same
-k32_layers = {"Stride2In112": "-DCIN=112 -DCOUT=224 -DSTRIDE=2", "In224": "-DCIN=224 -DCOUT=224 -DSTRIDE=1",
-              "Stride2In32": "-DCIN=32 -DCOUT=64 -DSTRIDE=2", "In64": "-DCIN=64 -DCOUT=64 -DSTRIDE=1"}
-k32_convs = {
-    "": {
-        "Stride2In112": ["2/2/6/3/2", "1/2/4/1/1", "4/2/2/1/2"],
-        "In224": ["2/2/6/3/1", "1/2/8/1/2", "4/2/2/1/3"],
-        "Stride2In32": ["2/2/1/1/1", "2/2/1/1/1", "2/2/1/1/1"],
-        "In64": ["4/2/2/1/1", "2/2/4/1/1", "2/4/1/1/1"],
-    },
-    "Rtx50": {
-        "Stride2In112": ["2/2/3/3/2", "1/2/6/3/2", "2/2/3/3/2"],
-        "In224": ["2/2/3/3/2", "2/2/6/3/2", "2/2/3/3/1"],
-        "Stride2In32": ["1/2/4/1/1", "1/2/1/1/1", "2/4/1/1/1"],
-        "In64": ["2/1/8/1/2", "2/2/1/1/3", "4/2/1/1/1"],
-    },
-}
-
-
-def k32_port_convs(path, tuning, extra=""):
-    variants = {}
-    for layer, configs in k32_convs[tuning].items():
-        defines = k32_layers[layer]
-        for size, config in zip(port_configs, configs):
-            mt, nt, waves, ksplit, batch = config.split("/")
-            variants[f"PortConv{path}{layer}{size}"] = (f"{defines} -DMT={mt} -DNT={nt} -DWAVES={waves} -DKSPLIT={ksplit} "
-                                                        f"-DBATCH={batch} -DLINALG=2 {extra}").rstrip()
-    return variants
-
-
-# Kernels for the RDNA3 layout of AMD's wave matrices (src/shaders/AmdRdna3.hlsli) take the AMD intrinsics' (linalg 0)
-# tile configurations; "Rdna3Emu" ones compute it with wave reads instead, to check them on any GPU
+# Kernels for the RDNA3 layout of AMD's wave matrices (src/shaders/AmdRdna3.hlsli) take the RDNA4 ones' tile
+# configurations; "Rdna3Emu" ones compute it with wave reads instead, to check them on any GPU
 rdna3_defines = {"Rdna3": "-DRDNA3=1", "Rdna3Emu": "-DRDNA3=1 -DEMULATE_RDNA3=1"}
 
+# No shader reads it, it told AMD's intrinsics from LinAlg's matrices. It's in the comments of the committed headers, which
+# stay as they are until their kernels change
+ags = "-DLINALG=0"
 
-def port_convs(path, linalg, extra=""):
-    variants = {f"PortConv{path}{layer}{size}": f"{defines} {configs[linalg]} -DLINALG={linalg} {extra}".rstrip()
-                for layer, defines in port_layers.items() for size, configs in port_configs.items()}
-    variants.update({f"PortConv{path}{layer}{size}": f"{defines} {configs[linalg]} -DKSPLIT=1 -DLINALG={linalg} {extra}".rstrip()
-                     for layer, (defines, sizes) in refine_configs.items() for size, configs in sizes.items()})
+
+def port_convs(path, extra=""):
+    variants = {f"PortConv{path}{layer}{size}": f"{defines} {config} {ags} {extra}".rstrip()
+                for layer, defines in port_layers.items() for size, config in port_configs.items()}
+    variants.update({f"PortConv{path}{layer}{size}": f"{defines} {config} -DKSPLIT=1 {ags} {extra}".rstrip()
+                     for layer, (defines, sizes) in refine_configs.items() for size, config in sizes.items()})
     return variants
 
 
@@ -94,11 +62,6 @@ unet_configs = {
         "2/1/2/1 2/2/4/1 2/1/2/3 2/1/2/3 1/1/2/3 2/2/2/2 2/1/2/3 4/1/2/3 1/1/2/2 2/1/8/3 2/1/2/3 4/1/8/3",
         "2/1/2/1 2/2/2/3 2/1/2/2 2/1/4/3 1/1/2/3 2/2/2/3 2/1/2/2 4/2/4/2 4/1/2/2 4/1/4/3 2/1/2/3 4/1/4/3",
         "2/1/2/1 2/2/4/1 2/2/2/2 2/1/4/3 2/1/2/3 4/4/2/2 4/2/2/2 4/2/4/1 2/1/8/3 4/1/2/3 4/1/4/3 F12/1/2/3",
-    ],
-    "LinAlg": [
-        "2/1/2/3 2/1/2/3 2/2/2/1 2/1/2/3 1/1/2/3 2/2/2/2 2/1/2/3 1/2/4/3 1/1/2/1 2/1/2/3 2/1/2/3 1/1/2/3",
-        "2/1/2/3 2/1/2/3 2/2/2/2 2/1/2/2 1/1/8/3 2/2/2/3 1/2/2/3 2/1/2/3 2/1/2/3 2/1/2/3 2/1/2/1 1/1/2/1",
-        "2/1/2/3 2/1/8/1 2/2/2/2 2/1/8/3 1/2/2/2 2/2/2/2 1/2/8/2 2/2/2/2 2/1/8/3 2/1/4/3 2/1/2/3 1/1/2/3",
     ],
 }
 
@@ -162,21 +125,6 @@ unet_configs["Coop"] = [
     "2/1/2/1r 2/2/4/1r 2/4/2/1r 2/2/2/2 1/2/4/3 2/2/2/2 1/2/2/2 4/2/4/1 4/1/2/1 4/1/2/1 4/1/8/3 8/1/2/3",
     "2/1/1/3r 2/2/8/1r 2/4/4/3r 2/2/8/2 1/2/2/2 1/4/2/2 2/2/2/2 2/2/4/3 2/1/4/1 4/1/8/3 4/1/8/3 4/1/2/3",
 ]
-# LinAlg's 16x32x8 kernels', measured best on an RTX 3080 Ti and (Rtx50) an RTX 5090 D (dev/la_sweep)
-unet_configs["LinAlgK32"] = [
-    "2/1/1/2 2/2/1/3 2/2/1/1 2/4/1/1 2/1/4/3 F2/2/2/1 2/2/1/3 F4/2/2/1 4/1/1/1 F4/1/2/3 2/1/1/3 F4/1/2/3",
-    "2/1/1/3 2/2/1/2 2/4/1/1 2/4/1/1 2/2/4/3 F4/2/2/1 2/2/1/2 F4/2/2/1 4/1/4/1 F4/1/2/3 4/1/1/3 F4/1/2/3",
-    "2/1/1/2 2/2/1/3 2/4/1/1 2/4/2/1 4/2/1/3 4/2/1/1 4/2/1/1 F2/2/2/1 4/1/4/1 F4/1/2/3 4/1/2/2 F8/1/2/3",
-]
-unet_configs["LinAlgK32Rtx50"] = [
-    "2/1/1/2 2/1/1/2 2/2/4/1 2/2/4/1 1/1/1/3 F2/2/2/3 2/1/4/2 F2/2/2/1 1/1/1/1 F4/1/2/3 2/1/1/3 F4/1/2/3",
-    "2/1/1/2 2/2/1/2 2/4/1/1 2/2/1/3 2/1/4/3 F2/1/2/3 1/2/1/1 F2/2/2/3 2/1/1/1 F4/1/2/3 2/1/1/3 F4/1/2/3",
-    "2/1/1/2 2/2/1/3 2/4/2/1 2/4/2/1 2/2/4/3 F4/2/2/1 2/2/1/1 F2/2/2/1 2/1/1/1 F4/1/2/3 4/1/1/2 F4/1/2/3",
-]
-# The kernels that make those matrices of 16x16x16 ones need group memory of their own: fewer rows where it runs out
-for tuning in ("", "Rtx50"):
-    unet_configs[f"LinAlgK32Emu{tuning}"] = [row.replace("F4/2/2/1", "F2/2/2/1")
-                                             for row in unet_configs[f"LinAlgK32{tuning}"]]
 unet_configs["CoopRdna3"] = [
     "2/1/2/3 2/1/2/3 2/2/2/3 2/2/2/2 2/2/2/3 2/2/2/2 2/1/2/2 1/2/2/3 1/1/4/2 2/1/8/3 2/1/4/3 F8/1/4/1",
     "2/1/2/3 2/1/8/3 2/2/2/3 2/2/2/2 1/2/4/3 2/2/2/2 1/2/2/2 2/2/2/3 4/1/2/1 F8/1/2/1 2/1/2/1 F12/1/2/1",
@@ -184,7 +132,7 @@ unet_configs["CoopRdna3"] = [
 ]
 
 
-def unet_convs(path, linalg, extra="", configs_of=None):
+def unet_convs(path, extra="", configs_of=None):
     """The U-Net's kernels (one per distinct define set) and the table NetworkPort.cpp picks them from"""
     variants, rows = {}, []
     for configs in unet_configs[configs_of or path]:
@@ -195,7 +143,7 @@ def unet_convs(path, linalg, extra="", configs_of=None):
             cin, cout, kind, lo = unet_layers[i]
             defines = (f"-DCIN={cin} -DCOUT={cout} -DPOOL={int(kind == 'pool')} -DIN_TEX={int(i == 0)} "
                        f"-DOUT_TEX={int(i == 11)} -DUP={int(fused)} -DSKIP_TEX={int(fused and i == 11)} -DLO={lo} "
-                       f"-DLINALG={linalg} -DMT={mt} -DNT={nt} -DWAVES={waves} -DKSPLIT=1 -DBATCH={batch}{extra}")
+                       f"{ags} -DMT={mt} -DNT={nt} -DWAVES={waves} -DKSPLIT=1 -DBATCH={batch}{extra}")
             defines += " -DPOOL_REGS=1" * ("r" in config) + " -DUNROLL_K=1" * ("u" in config)
             name = next((n for n, d in variants.items() if d == defines), f"PortUNet{path}{len(variants)}")
             variants[name] = defines
@@ -208,41 +156,29 @@ def unet_convs(path, linalg, extra="", configs_of=None):
     return variants, extra + rows + ["};", ""]
 
 
-# header: (hlsl, target, dxc, {name: defines}[, lines after them])
+# header: (hlsl, target, {name: defines}[, lines after them])
 headers = {
-    "WaveMatrixSelfTest.h": ("WaveMatrixSelfTest.hlsl", "cs_6_6", "dxc", {"WaveMatrixSelfTest": "", "WaveMatrixSelfTestRdna3": "-DRDNA3=1"}),
-    "PortCoarse.h": ("PortCoarse.hlsl", "cs_6_6", "dxc", {
+    "WaveMatrixSelfTest.h": ("WaveMatrixSelfTest.hlsl", "cs_6_6", {"WaveMatrixSelfTest": "", "WaveMatrixSelfTestRdna3": "-DRDNA3=1"}),
+    "PortCoarse.h": ("PortCoarse.hlsl", "cs_6_6", {
         "PortCoarseIn": "-DKIND=0", "PortCoarseHead": "-DKIND=3", "PortRepack6468": "-DKIND=10",
         "PortRepackConv": "-DKIND=11", "PortRepackParams": "-DKIND=12", "PortRepackHead": "-DKIND=13",
         "PortRepackHeadBias": "-DKIND=14", "PortRepack16432": "-DKIND=15", "PortRepackUNet": "-DKIND=16",
-        "PortRepackUNetParams": "-DKIND=17", "PortRepackConvK32": "-DKIND=18", "PortRepackUNetK32": "-DKIND=19",
+        "PortRepackUNetParams": "-DKIND=17",
     }),
-    "PortRefine.h": ("PortRefine.hlsl", "cs_6_6", "dxc", {
-        "PortRefineInAgs": "-DKIND=1 -DLINALG=0", "PortRefineHead": "-DKIND=3",
+    "PortRefine.h": ("PortRefine.hlsl", "cs_6_6", {
+        "PortRefineInAgs": f"-DKIND=1 {ags}", "PortRefineHead": "-DKIND=3",
     }),
-    "PortRefineLinAlg.h": ("PortRefine.hlsl", "cs_6_10", sm610, {
-        "PortRefineInLinAlg": "-DKIND=1 -DLINALG=1", "PortRefineInLinAlgK32": "-DKIND=1 -DLINALG=2",
-    }),
-    "WaveMatrixSelfTestLinAlg.h": ("WaveMatrixSelfTestLinAlg.hlsl", "cs_6_10", sm610, {
-        "LinAlgSelfTest": "-DLINALG=1", "LinAlgSelfTestK32": "-DLINALG=2",
-    }),
-    "PortRefineDot.h": ("PortRefine.hlsl", "cs_6_6", "dxc", {"PortRefineInDot": "-DKIND=0"}),
-    "PortCudaCopy.h": ("PortCudaCopy.hlsl", "cs_6_0", "dxc", {"PortCudaIn": "-DKIND=0", "PortCudaOut": "-DKIND=1"}),
-    "PortConvAgs.h": ("PortConv.hlsl", "cs_6_6", "dxc", port_convs("Ags", 0)),
-    "PortConvLinAlg.h": ("PortConv.hlsl", "cs_6_10", sm610, port_convs("LinAlg", 1)),
-    "PortUNetUp.h": ("PortUNetUp.hlsl", "cs_6_6", "dxc", {
+    "PortRefineDot.h": ("PortRefine.hlsl", "cs_6_6", {"PortRefineInDot": "-DKIND=0"}),
+    "PortCudaCopy.h": ("PortCudaCopy.hlsl", "cs_6_0", {"PortCudaIn": "-DKIND=0", "PortCudaOut": "-DKIND=1"}),
+    "PortConvAgs.h": ("PortConv.hlsl", "cs_6_6", port_convs("Ags")),
+    "PortUNetUp.h": ("PortUNetUp.hlsl", "cs_6_6", {
         "PortUNetUp": "-DSKIP_TEX=0 -DQUAD=0", "PortUNetUpTex": "-DSKIP_TEX=1 -DQUAD=0",
         "PortUNetUpQuad": "-DSKIP_TEX=0 -DQUAD=1", "PortUNetUpTexQuad": "-DSKIP_TEX=1 -DQUAD=1",
     }),
-    "XeFGFlowUp.h": ("XeFGFlowUp.hlsl", "cs_6_6", "dxc", {"XeFGFlowUp": ""}),
-    "XeFGStem.h": ("XeFGStem.hlsl", "cs_6_4", "dxc", {
-        "XeFGStem": "-DLOW=0", "XeFGStemTen": "-DLOW=0 -DTEN=1", "XeFGStemLow": "-DLOW=1",
-        "XeFGStemLowInverted": "-DLOW=1 -DINVERTED=1", "XeFGStemLowTen": "-DLOW=1 -DTEN=1",
-        "XeFGStemLowTenInverted": "-DLOW=1 -DTEN=1 -DINVERTED=1",
-    }),
-    "XeFGMotionMap.h": ("XeFGMotionMap.hlsl", "cs_6_0", "dxc", {"XeFGMotionMap": "", "XeFGMotionMapInverted": "-DINVERTED=1"}),
-    "XeFGStemMap.h": ("XeFGStemMap.hlsl", "cs_6_4", "dxc", {"XeFGStemMap": "-DWHOLE=0", "XeFGStemMapWhole": "-DWHOLE=1"}),
-    "SharpBlend.h": ("SharpBlend.hlsl", "cs_6_4", "dxc", {
+    "XeFGFlowUp.h": ("XeFGFlowUp.hlsl", "cs_6_6", {"XeFGFlowUp": ""}),
+    "XeFGMotionMap.h": ("XeFGMotionMap.hlsl", "cs_6_0", {"XeFGMotionMap": "", "XeFGMotionMapInverted": "-DINVERTED=1"}),
+    "XeFGStemMap.h": ("XeFGStemMap.hlsl", "cs_6_4", {"XeFGStemMap": "-DWHOLE=0", "XeFGStemMapWhole": "-DWHOLE=1"}),
+    "SharpBlend.h": ("SharpBlend.hlsl", "cs_6_4", {
         "SharpBlend": "-DHALF=0", "SharpBlendHalf": "-DHALF=1 -enable-16bit-types",
         "SharpBlendMap": "-DHALF=0 -DMAP=1", "SharpBlendMapHalf": "-DHALF=1 -DMAP=1 -enable-16bit-types",
         "SharpBlendMapWhole": "-DHALF=0 -DMAP=1 -DWHOLE=1",
@@ -250,40 +186,36 @@ headers = {
         "SharpBlendClean": "-DHALF=0 -DMAP=1 -DWHOLE=1 -DCLEAN=1",
         "SharpBlendCleanHalf": "-DHALF=1 -DMAP=1 -DWHOLE=1 -DCLEAN=1 -enable-16bit-types",
     }),
-    "XeFGUiMask.h": ("XeFGUiMask.hlsl", "cs_6_0", "dxc", {
-        "XeFGUiMask": "-DPASS=0", "XeFGUiMaskCheck": "-DPASS=1", "XeFGUiMaskStays": "-DPASS=2", "XeFGUiMaskNear": "-DPASS=3",
-        "XeFGUiMaskGoes": "-DPASS=4", "XeFGUiMaskSpread": "-DPASS=5"}),
-    "HalfInputs.h": ("HalfInputs.hlsl", "cs_6_0", "dxc", {"HalfInputs": "", "HalfInputsUint": "-DUINT=1"}),
-    "HdrConvert.h": ("HdrConvert.hlsl", "cs_6_0", "dxc", {"HdrConvert": ""}),
-    "UiBare.h": ("UiBare.hlsl", "cs_6_0", "dxc", {"UiBare": "", "UiBareCount": "-DCOUNT=1"}),
-    "XeFGSplatPadded.h": ("XeFGSplatPadded.hlsl", "cs_6_0", "dxc", {"XeFGSplatPadded": ""}),
-    "XeFGSplatPaddedInverted.h": ("XeFGSplatPadded.hlsl", "cs_6_0", "dxc", {"XeFGSplatPaddedInverted": "-DINVERTED=1"}),
-    # Models 17 and 15
-    "XeFGSplatPaddedCm.h": ("XeFGSplatPadded.hlsl", "cs_6_0", "dxc", {
+    "XeFGUiMask.h": ("XeFGUiMask.hlsl", "cs_6_0", {
+        "XeFGUiMask": "-DPASS=0", "XeFGUiMaskCheck": "-DPASS=1", "XeFGUiMaskStays": "-DPASS=2", "XeFGUiMaskNear": "-DPASS=3"}),
+    "HalfInputs.h": ("HalfInputs.hlsl", "cs_6_0", {"HalfInputs": "", "HalfInputsUint": "-DUINT=1"}),
+    "HdrConvert.h": ("HdrConvert.hlsl", "cs_6_0", {"HdrConvert": ""}),
+    "XeFGSplatPadded.h": ("XeFGSplatPadded.hlsl", "cs_6_0", {"XeFGSplatPadded": ""}),
+    "XeFGSplatPaddedInverted.h": ("XeFGSplatPadded.hlsl", "cs_6_0", {"XeFGSplatPaddedInverted": "-DINVERTED=1"}),
+    "XeFGSplatPaddedQuarters.h": ("XeFGSplatPadded.hlsl", "cs_6_0", {
+        "XeFGSplatPaddedQuarters": "-DQUARTERS=1", "XeFGSplatPaddedQuartersInverted": "-DQUARTERS=1 -DINVERTED=1"}),
+    # Model 17
+    "XeFGSplatPaddedCm.h": ("XeFGSplatPadded.hlsl", "cs_6_0", {
         "XeFGSplatPadded17": "-DROWS=16 -DCONSTANTS=b5 -DSPLAT=u8",
         "XeFGSplatPadded17Inverted": "-DROWS=16 -DCONSTANTS=b5 -DSPLAT=u8 -DINVERTED=1",
-        "XeFGSplatPadded15": "-DROWS=16", "XeFGSplatPadded15Inverted": "-DROWS=16 -DINVERTED=1",
     }),
-    "XeFGFlowScale.h": ("XeFGFlowScale.hlsl", "cs_6_0", "dxc", {"XeFGFlowScale": ""}),
-    "PortUNetAgs.h": ("PortUNetConv.hlsl", "cs_6_6", "dxc", *unet_convs("Ags", 0)),
-    "PortUNetLinAlg.h": ("PortUNetConv.hlsl", "cs_6_10", sm610, *unet_convs("LinAlg", 1)),
+    "XeFGFlowScale.h": ("XeFGFlowScale.hlsl", "cs_6_0", {"XeFGFlowScale": ""}),
+    "XeFGStemMapCm.h": ("XeFGStemMap.hlsl", "cs_6_4", {
+        "XeFGStemMap17": "-DWHOLE=0 -DBUFFER=1", "XeFGStemMap17Whole": "-DWHOLE=1 -DBUFFER=1"}),
+    "XeFGLastLayer.h": ("XeFGLastLayer.hlsl", "cs_6_4", {"XeFGLastLayer": ""}),
+    "SharpBlendCm.h": ("SharpBlend.hlsl", "cs_6_4", {
+        "SharpBlend17": "-DHALF=0 -DBUFFER=1", "SharpBlend17Half": "-DHALF=1 -DBUFFER=1 -enable-16bit-types",
+        "SharpBlend17Map": "-DHALF=0 -DBUFFER=1 -DMAP=1", "SharpBlend17MapHalf": "-DHALF=1 -DBUFFER=1 -DMAP=1 -enable-16bit-types",
+        "SharpBlend17MapWhole": "-DHALF=0 -DBUFFER=1 -DMAP=1 -DWHOLE=1",
+        "SharpBlend17MapWholeHalf": "-DHALF=1 -DBUFFER=1 -DMAP=1 -DWHOLE=1 -enable-16bit-types",
+    }),
+    "PortUNetAgs.h": ("PortUNetConv.hlsl", "cs_6_6", *unet_convs("Ags")),
 }
-# The LinAlg kernels for 16x32x8 matrices (PortLinAlg.hlsli); "K32Emu" ones make those of 16x16x16 matrices, to check
-# them on a GPU that only has these
-for shape, defines in {"K32": "", "K32Emu": " -DLINALG_K32_ON_16=1"}.items():
-    for tuning in ("", "Rtx50"):
-        path = f"LinAlg{shape}{tuning}"
-        headers[f"PortConv{path}.h"] = ("PortConv.hlsl", "cs_6_10", sm610, k32_port_convs(path, tuning, defines.strip()))
-        headers[f"PortUNet{path}.h"] = ("PortUNetConv.hlsl", "cs_6_10", sm610, *unet_convs(path, 2, defines, path))
-headers["PortLinAlgK32Emu.h"] = ("PortRefine.hlsl", "cs_6_10", sm610,
-                                 {"PortRefineInLinAlgK32Emu": "-DKIND=1 -DLINALG=2 -DLINALG_K32_ON_16=1"})
-headers["WaveMatrixSelfTestLinAlgK32Emu.h"] = ("WaveMatrixSelfTestLinAlg.hlsl", "cs_6_10", sm610,
-                                               {"LinAlgSelfTestK32Emu": "-DLINALG=2 -DLINALG_K32_ON_16=1"})
 for layout, defines in rdna3_defines.items():
     headers.update({
-        f"PortConv{layout}.h": ("PortConv.hlsl", "cs_6_6", "dxc", port_convs(layout, 0, defines)),
-        f"PortRefine{layout}.h": ("PortRefine.hlsl", "cs_6_6", "dxc", {f"PortRefineIn{layout}": f"-DKIND=1 -DLINALG=0 {defines}"}),
-        f"PortUNet{layout}.h": ("PortUNetConv.hlsl", "cs_6_6", "dxc", *unet_convs(layout, 0, " " + defines, "Ags")),
+        f"PortConv{layout}.h": ("PortConv.hlsl", "cs_6_6", port_convs(layout, defines)),
+        f"PortRefine{layout}.h": ("PortRefine.hlsl", "cs_6_6", {f"PortRefineIn{layout}": f"-DKIND=1 {ags} {defines}"}),
+        f"PortUNet{layout}.h": ("PortUNetConv.hlsl", "cs_6_6", *unet_convs(layout, " " + defines, "Ags")),
     })
 
 
@@ -347,7 +279,7 @@ def coop_header(layout=""):
                for layer, configs in convs.items() for size, config in zip(port_configs, configs)}
     kernels[f"PortRefineIn{path}"] = ("PortRefineIn.comp", extra, "RootConstants(num32BitConstants=16, b0), "
                                       "DescriptorTable(SRV(t0)), DescriptorTable(SRV(t1)), SRV(t2), SRV(t3), UAV(u0)")
-    unet, table = unet_convs(path, 0, configs_of=unet_of)
+    unet, table = unet_convs(path, configs_of=unet_of)
     for name, defines in unet.items():
         rs = unet_rs(dict(x[2:].split("=") for x in defines.split()))
         defines = " ".join(x for x in defines.split() if "LINALG" not in x and "KSPLIT" not in x)
@@ -512,11 +444,11 @@ def dot_header():
     write_header("PortDot.h", out)
 
 
-def dxil(dxc, target, hlsl, defines):
+def dxil(target, hlsl, defines):
     """hlsl compiled with defines, the DXIL container's bytes"""
     with tempfile.TemporaryDirectory() as tmp:
         blob = os.path.join(tmp, "cs.dxil")
-        subprocess.run([dxc, "-nologo", "-T", target, "-E", "main", "-O3", "-HV", "2021", "-Qstrip_debug",
+        subprocess.run(["dxc", "-nologo", "-T", target, "-E", "main", "-O3", "-HV", "2021", "-Qstrip_debug",
                         "-Qstrip_reflect"] + defines.split() + ["-Fo", blob, os.path.join(here, hlsl)], check=True)
         return open(blob, "rb").read()
 
@@ -554,7 +486,7 @@ def dot_dxil_header():
         unet += ["\t{"] + rows + ["\t},"]
 
     with ThreadPoolExecutor(8) as pool:
-        blobs = list(pool.map(lambda job: dxil("dxc", "cs_6_6", *job), jobs))
+        blobs = list(pool.map(lambda job: dxil("cs_6_6", *job), jobs))
 
     out = ["// Generated by build.py from PortConvDot.hlsl and PortUNetConvDot.hlsl, don't edit", "#pragma once",
            "#include <cstdint>", '#include "PortDot.h"', ""]
@@ -588,14 +520,12 @@ if not only or "PortDot.h" in only or "PortCoop.h" in only:
     dot_header()
 if not only or "PortDotDxil.h" in only:
     dot_dxil_header()
-for header, (hlsl, target, dxc, variants, *extra) in headers.items():
+for header, (hlsl, target, variants, *extra) in headers.items():
     if only and header not in only:
         continue
-    if not dxc:
-        sys.exit(f"{header} needs DXC 1.10.2611 or newer, set DXC_SM610 to its dxc.exe")
     out = [f"// Generated by build.py from {hlsl}, don't edit", "#pragma once", "#include <cstdint>", ""]
     for name, defines in variants.items():
-        data = dxil(dxc, target, hlsl, defines)
+        data = dxil(target, hlsl, defines)
         out.append(f"// {defines}")
         out += array(name, data)
     out += extra[0] if extra else []

@@ -36,10 +36,9 @@
 // in both real frames goes over it in its place. What changes in its place, as a number, is as in the nearer real frame, since
 // both would make another number (XeFGUiMask.hlsl's Stays). What moves stays as the network made it. The idea and how the
 // interface is taken off what shows through it are from Valarck's fork.
-// Where the game gives no such image the dll makes one (UiBare.hlsl, made): its alpha says where the interface is, all of
-// it fixed to the screen and opaque. So nothing shows through, and whatever isn't the same in both frames is as in the nearer
-// one. But for what goes somewhere on its own, a compass turning over a scene that goes another way: that is put where it is
-// at the frame's time, each frame's taken along its way there (XeFGUiMask.hlsl's Glides)
+// BUFFER 1: for model 17, whose blend is a CM kernel that also has the network's last layer in it: that is a pass before this one
+// (XeFGLastLayer.hlsl), whose features are in a buffer. The head's weights are laid out for the CM kernel, and like the flows
+// have views HLSL can't read them by, so all of them come by their addresses. Only for an interpolated interface, UI mode 0
 
 #ifndef MAP
 #define MAP 0
@@ -49,6 +48,9 @@
 #endif
 #ifndef CLEAN
 #define CLEAN 0
+#endif
+#ifndef BUFFER
+#define BUFFER 0
 #endif
 
 #if HALF
@@ -75,12 +77,15 @@ cbuffer Constants : register(b0)
 	float2 cellOffset;
 	float toPrevious;   // the way to the previous frame / the way to the next
 	uint sameSize;      // the motion vectors have the output's size
+#if BUFFER
+	uint2 tile;         // XeFGCmWeights.hlsli's
+	uint featureRow;    // of the features' buffer, in half size pixels: the picture can be smaller than the network's
+	uint pad0;
+	uint2 pad1;
+	uint pad2;
+#else
 	int2 backBase, uiBase;
 	int2 hudlessBase;
-#if CLEAN
-	uint made;          // previous and next are UiBare.hlsl's, not the game's: their alpha says where the interface is. From its
-	                    // 8th bit: the shown frames' alpha where there's none, of 255
-#else
 	uint uiMode;
 #endif
 #if MAP
@@ -99,7 +104,11 @@ Texture2D<float4> previous : register(t0);
 Texture2D<float4> next : register(t1);
 Texture2D<float2> vectors : register(t2);
 Texture2D<float> dither : register(t3);
+#if BUFFER
+RWByteAddressBuffer features : register(u3);
+#else
 Texture2D<uint4> features : register(t5);
+#endif
 #if MAP
 ByteAddressBuffer flows : register(t6); // to the previous frame and to the next, half floats
 RWByteAddressBuffer map : register(u1);
@@ -110,14 +119,21 @@ Texture2D<float4> warped1 : register(t7);     // next along the flow, alpha: gre
 Texture2D<float4> warped2 : register(t8);     // previous along the vectors, alpha: blue
 Texture2D<float4> warped3 : register(t15);
 #endif
+#if BUFFER
+ByteAddressBuffer weights : register(t9);
+ByteAddressBuffer scales : register(t10);
+ByteAddressBuffer biases : register(t11);
+#include "XeFGCmWeights.hlsli"
+#else
 StructuredBuffer<uint4> weights : register(t9);
 StructuredBuffer<float4> scales : register(t10);
 StructuredBuffer<float4> biases : register(t11);
+#endif
 #if CLEAN
 Texture2D<float4> shown0 : register(t12); // the two real frames as they are shown
 Texture2D<float4> shown1 : register(t13);
 RWByteAddressBuffer mask : register(u2);  // XeFGUiMask.hlsl's
-#else
+#elif !BUFFER
 Texture2D<float4> hudless : register(t12);
 Texture2D<float4> ui : register(t13);
 Texture2D<float4> back : register(t14);
@@ -130,6 +146,13 @@ RWTexture2D<float4> output : register(u0);
 #if CLEAN
 #define RS "RootConstants(num32BitConstants=46, b0), " TABLE(t0) TABLE(t1) TABLE(t2) TABLE(t3) TABLE(t5) TABLE(t6) \
 	TABLE(t9) TABLE(t10) TABLE(t11) TABLE(t12) TABLE(t13) "DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), " SAMPLER
+#elif BUFFER
+#define HEAD "UAV(u3), SRV(t9), SRV(t10), SRV(t11), " TABLE(t0) TABLE(t1) TABLE(t2) TABLE(t3) "DescriptorTable(UAV(u0)), "
+#if MAP
+#define RS "RootConstants(num32BitConstants=46, b0), " HEAD "SRV(t6), UAV(u1), " SAMPLER
+#else
+#define RS "RootConstants(num32BitConstants=38, b0), " HEAD TABLE(t4) TABLE(t6) TABLE(t7) TABLE(t8) TABLE(t15) SAMPLER
+#endif
 #elif MAP
 #define RS "RootConstants(num32BitConstants=46, b0), " TABLE(t0) TABLE(t1) TABLE(t2) TABLE(t3) TABLE(t5) TABLE(t6) \
 	TABLE(t9) TABLE(t10) TABLE(t11) TABLE(t12) TABLE(t13) TABLE(t14) "DescriptorTable(UAV(u0)), UAV(u1), " SAMPLER
@@ -324,10 +347,20 @@ real3 Sharp(Quad quad, uint x, uint y, out real3 mean)
 // The network's last layer: weight k of the quad's pixel i
 real Weight(uint4 feature, uint i, uint k)
 {
+#if BUFFER
+	const uint block = k >> 2, o = k & 3;
+	const uint4 g = uint4(weights.Load4(Offset(block, 0, o, tile))[i], weights.Load4(Offset(block, 1, o, tile))[i],
+		weights.Load4(Offset(block, 2, o, tile))[i], weights.Load4(Offset(block, 3, o, tile))[i]);
+#else
 	const uint4 g = weights[i + 4 * k];
+#endif
 	const int sum = dot4add_i8packed(feature.w, g.w, dot4add_i8packed(feature.z, g.z,
 		dot4add_i8packed(feature.y, g.y, dot4add_i8packed(feature.x, g.x, 0))));
+#if BUFFER
+	return real(1.0 / (1.0 + exp(-(float(sum) * asfloat(scales.Load4(k << 4))[i] + asfloat(biases.Load4(k << 4))[i]))));
+#else
 	return real(1.0 / (1.0 + exp(-(float(sum) * scales[k][i] + biases[k][i]))));
+#endif
 }
 
 float Smooth(float x) { x = saturate(x); return x * x * (3.0 - 2.0 * x); }
@@ -347,16 +380,6 @@ uint UiNear(float2 position)
 }
 
 static const uint Stays = 8;  // XeFGUiMask.hlsl's: what differs changes in its place
-static const uint Moves = 32; // in the dll's own image: or goes with the scene, here or next to it, and is the network's
-
-// Where the interface of a cell, or of one next to it, goes on its own from the previous frame to the next. 0: nowhere
-uint Goes(float2 position)
-{
-	const uint2 cells = (size + 7) / 8, cell = uint2(clamp(int2(position), 0, int2(size) - 1)) / 8;
-	return mask.Load((cells.x * (3 * cells.y + cell.y) + cell.x) << 2);
-}
-
-float2 GlideWay(uint code) { return float2(int2(uint2(code << 20, code << 8)) >> 20) / 8.0; }
 
 // Whether what a warp finds in a frame at position is interface that goes along with the scene, a name over a car: the other
 // frame has none there. bit: the other frame's
@@ -401,7 +424,7 @@ float ThroughOne(float3 shown[4], float3 bare[4], float top)
 }
 #endif
 
-#if !CLEAN
+#if !CLEAN && !BUFFER
 // XeFG's UI modes
 float3 WithUi(float3 color, int2 p)
 {
@@ -459,9 +482,8 @@ void main(uint3 id : SV_DispatchThreadID)
 	const uint2 texelOf = min(uint2(float2(flowSize - 1) / float2(flowOutput - 1) * at), flowSize - 1);
 	const float4 took = float4(at + toPrevious * picked * toOutput, at - picked * toOutput);
 	const float4 tookFlow = at.xyxy + flowScale * Flow(texelOf.x, texelOf.y);
-	const uint uiHere = UiNear(at);
 
-	[branch] if (!(uiHere | UiNear(took.xy) | UiNear(took.zw) | UiNear(tookFlow.xy) | UiNear(tookFlow.zw)))
+	[branch] if (!(UiNear(at) | UiNear(took.xy) | UiNear(took.zw) | UiNear(tookFlow.xy) | UiNear(tookFlow.zw)))
 		return;
 #endif
 	bool edge;
@@ -469,7 +491,11 @@ void main(uint3 id : SV_DispatchThreadID)
 	// Whether to warp again
 	const bool moves = dot(motion, motion) * (1.0 + toPrevious) * (1.0 + toPrevious) > Still * Still && !edge;
 
+#if BUFFER
+	const uint4 feature = features.Load4((featureRow * id.y + id.x) << 4);
+#else
 	const uint4 feature = features.Load(int3(id.xy, 0));
+#endif
 	real w[4][3]; // VectorsPrevious, Vectors, Warps
 	uint i, k;
 
@@ -617,37 +643,29 @@ void main(uint3 id : SV_DispatchThreadID)
 	}
 
 #if CLEAN
-	// In the dll's own image the tiles say so
-	const bool follows = made ? (uiHere & Moves) != 0 : Follows(shown0, previous, took.xy, previousTexel, 2) ||
-		Follows(shown1, next, took.zw, nextTexel, 1) ||
+	const bool follows = Follows(shown0, previous, took.xy, previousTexel, 2) || Follows(shown1, next, took.zw, nextTexel, 1) ||
 		(flowUsed && (Follows(shown0, previous, tookFlow.xy, previousTexel, 2) || Follows(shown1, next, tookFlow.zw, nextTexel, 1)));
 
 	// How much shows through the interface: by what the shown pixels change and what the scene behind them does, over the quad.
 	// If that hardly changes, the most that can
 	float3 bareA[4], bareB[4], shownA[4], shownB[4];
-	bool hasA[4], hasB[4], veiled[4];
+	bool hasA[4], hasB[4];
 	float top[4], products = 0, squares = 0, tops = 0, both = 0;
-	// More alpha than this is something over the scene. UiBare.hlsl doesn't take all of that for interface: a panel that
-	// only dims the scene stays in its image, as do things that go with the scene
-	const float veil = made ? float(made >> 8) / 255.0 + 0.002 : 2.0;
 
 	[unroll] for (i = 0; i < 4; i++)
 	{
 		const int3 p = int3(min(corner + int2(i & 1, i >> 1), int2(size) - 1), 0);
-		const float4 a = previous.Load(p), b = next.Load(p), sa = shown0.Load(p), sb = shown1.Load(p);
-		bareA[i] = a.rgb;
-		bareB[i] = b.rgb;
-		shownA[i] = sa.rgb;
-		shownB[i] = sb.rgb;
-		hasA[i] = Covered(sa, a, made);
-		hasB[i] = Covered(sb, b, made);
-		veiled[i] = sa.a > veil || sb.a > veil;
+		bareA[i] = previous.Load(p).rgb;
+		bareB[i] = next.Load(p).rgb;
+		shownA[i] = shown0.Load(p).rgb;
+		shownB[i] = shown1.Load(p).rgb;
 	}
 
 	[unroll] for (i = 0; i < 4; i++)
 	{
-		// UiBare.hlsl's interface lets nothing through
-		top[i] = made ? 0.0 : saturate(min(Through(shownA[i], bareA[i]), Through(shownB[i], bareB[i])));
+		hasA[i] = Apart(shownA[i], bareA[i]);
+		hasB[i] = Apart(shownB[i], bareB[i]);
+		top[i] = saturate(min(Through(shownA[i], bareA[i]), Through(shownB[i], bareB[i])));
 
 		if (hasA[i] && hasB[i])
 		{
@@ -660,78 +678,8 @@ void main(uint3 id : SV_DispatchThreadID)
 	}
 
 	const float through = (tops * 0.0004 + products) / (both * 0.0004 + squares + 1e-9);
-	// In the dll's own image all that differs between the frames changes in its place, as in the nearer one, but what the
-	// network moves
 	const uint word = mask.Load((uint(corner.y) / 8 * ((size.x + 7) / 8) + uint(corner.x) / 8) << 2);
-	const bool stays = made ? !(word & Moves) : (word & Stays) != 0;
-
-	// But for what goes somewhere on its own. A pixel has what the two frames have on the way that ends here at this time,
-	// and not what left it or is yet to come
-	const uint goes = Goes(float2(corner));
-	bool placed[4] = { false, false, false, false };
-	float3 put[4];
-
-	[branch] if (goes)
-	{
-		const float2 way = GlideWay(goes);
-
-		[unroll] for (i = 0; i < 4; i++)
-		{
-			const float2 here = float2(corner + int2(i & 1, i >> 1)) + 0.5;
-			const float2 fromA = (here - time * way) * previousTexel, fromB = (here + (1.0 - time) * way) * nextTexel;
-			const float inA = previous.SampleLevel(linearClamp, fromA, 0).a, inB = next.SampleLevel(linearClamp, fromB, 0).a;
-			put[i] = color[i];
-
-			[branch] if (inA > 0.0 || inB > 0.0)
-			{
-				// What a frame has in the same place as the other went nowhere. An edge is the same whatever shows through
-				const float3 a = shown0.SampleLevel(linearClamp, fromA, 0).rgb, b = shown1.SampleLevel(linearClamp, fromB, 0).rgb;
-				const bool stillA = inA <= 0.0 || (next.SampleLevel(linearClamp, fromA, 0).a > 0.0 &&
-					(abs(inA - 2.0 / 3.0) < 0.17 || Most(abs(a - shown1.SampleLevel(linearClamp, fromA, 0).rgb)) < 0.03));
-				const bool stillB = inB <= 0.0 || (previous.SampleLevel(linearClamp, fromB, 0).a > 0.0 &&
-					(abs(inB - 2.0 / 3.0) < 0.17 || Most(abs(b - shown0.SampleLevel(linearClamp, fromB, 0).rgb)) < 0.03));
-
-				// It is as the nearer frame has it, which may have it turned another way, and where the two are the same,
-				// both. Where the nearer one's went nowhere only if that is because all of it is one color
-				const bool alike = inA > 0.0 && inB > 0.0 && Most(abs(a - b)) < 0.2;
-				if ((time < 0.5 ? inA : inB) > 0.0 && (!(time < 0.5 ? stillA : stillB) || (alike && !(stillA && stillB))))
-				{
-					placed[i] = true;
-					put[i] = alike ? lerp(a, b, time) : time < 0.5 ? a : b;
-					continue;
-				}
-			}
-
-			if (Most(abs(shownA[i] - shownB[i])) < 0.03)
-				continue;
-
-			// What a frame has here that the other has at the end of the way has left, or is yet to come: the pixel is as
-			// the other frame has it, if that has interface which stays, and the scene's otherwise
-			bool leaves = false, comes = false;
-			[unroll] for (uint tap = 0; tap < 9; tap++)
-			{
-				// About there: it may have turned on its way
-				static const float2 Taps[9] = { float2(0, 0), float2(3, 0), float2(-3, 0), float2(0, 3), float2(0, -3), float2(7, 0),
-					float2(-7, 0), float2(0, 7), float2(0, -7) };
-				leaves = leaves || (hasA[i] && next.SampleLevel(linearClamp, (here + way + Taps[tap]) * nextTexel, 0).a > 0.0);
-				comes = comes || (hasB[i] && previous.SampleLevel(linearClamp, (here - way + Taps[tap]) * previousTexel, 0).a > 0.0);
-			}
-
-			if (leaves != comes)
-			{
-				placed[i] = true;
-				if (leaves ? hasB[i] : hasA[i])
-					put[i] = leaves ? shownB[i] : shownA[i];
-			}
-		}
-	}
-
-	[unroll] for (i = 0; i < 4; i++)
-	{
-		const int2 p = corner + int2(i & 1, i >> 1);
-		if (placed[i] && all(uint2(p) < size))
-			output[p + outBase] = float4(put[i], 1.0);
-	}
+	const bool stays = (word & Stays) != 0;
 
 	[unroll] for (i = 0; i < 4; i++)
 	{
@@ -739,14 +687,10 @@ void main(uint3 id : SV_DispatchThreadID)
 		if (any(uint2(p) >= size))
 			continue;
 
-		if (placed[i])
-			continue;
-
-		// The scene again, without what went along. Not where something of the dll's own image that isn't its interface is
-		// over it: that would be taken along as scene, and the network keeps it in its place
+		// The scene again, without what went along
 		if (!hasA[i] && !hasB[i])
 		{
-			if (!follows && !veiled[i])
+			if (!follows)
 				output[p + outBase] = float4(color[i], 1.0);
 			continue;
 		}
@@ -759,8 +703,8 @@ void main(uint3 id : SV_DispatchThreadID)
 		[branch] if (stays && alike < 1.0)
 		{
 			// The scene with each frame's interface. What hardly differs goes from one to the other, as what fades
-			const float throughA = made ? 0.0 : ThroughOne(shownA, bareA, saturate(Through(shownA[i], bareA[i])));
-			const float throughB = made ? 0.0 : ThroughOne(shownB, bareB, saturate(Through(shownB[i], bareB[i])));
+			const float throughA = ThroughOne(shownA, bareA, saturate(Through(shownA[i], bareA[i])));
+			const float throughB = ThroughOne(shownB, bareB, saturate(Through(shownB[i], bareB[i])));
 			const float3 withA = hasA[i] ? saturate(shownA[i] + throughA * (color[i] - bareA[i])) : float3(color[i]);
 			const float3 withB = hasB[i] ? saturate(shownB[i] + throughB * (color[i] - bareB[i])) : float3(color[i]);
 			const float nearer = lerp(time, step(0.5, time), Linear(0.1, 0.25, Most(abs(withB - withA))));
@@ -775,7 +719,11 @@ void main(uint3 id : SV_DispatchThreadID)
 		const int2 p = corner + int2(i & 1, i >> 1);
 
 		if (all(uint2(p) < size))
+#if BUFFER
+			output[p + outBase] = float4(color[i], 1.0);
+#else
 			output[p + outBase] = float4(WithUi(color[i], p), 1.0);
+#endif
 	}
 #endif
 }

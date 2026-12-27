@@ -6,14 +6,14 @@
 #include <cstdint>
 #include <map>
 
-// XeFG's XMX networks (17 and 15) give each layer its constants through a CBV of a small GPU buffer with 10 slots of 256
+// XeFG's XMX network (17) gives each layer its constants through a CBV of a small GPU buffer with 10 slots of 256
 // bytes. When constants change, on a context's first pair, with the frame count and with every new interpolation time,
 // Execute moves on to the next slot: it writes the slot's CBV, writes the constants to the same offset of an upload buffer
 // and copies them over in the evaluation's list, between barriers that only name NON_PIXEL_SHADER_RESOURCE. All but one
 // of the testers' GPU hangs on XMX were in the first lists with such copies, any other list has none. The default network
 // has its constants in the root signature and never copies.
 //
-// The hooks this takes are only installed for a context of those networks, and only act on the list, the device and the
+// The hooks this takes are only installed for a context of that network, and only act on the list, the device and the
 // thread its Execute runs with
 namespace XmxUploads
 {
@@ -51,6 +51,9 @@ namespace XmxUploads
 		void EndSet(uint32_t frameCount);
 
 		uint64_t Sets() const { return set; }
+		Mode GetMode() const { return mode; }
+		// Of all sets that ended
+		const Counts& Total() const { return total; }
 
 	private:
 		friend class Scope;
@@ -58,7 +61,7 @@ namespace XmxUploads
 
 		ID3D12Device* device;
 		Mode mode;
-		Counts counts;
+		Counts counts, total;
 		uint64_t set = 0;
 		uint32_t loggedFrames = 0;
 		int32_t listType = -1; // of the last evaluation's list

@@ -6,11 +6,9 @@
 
 namespace XeFGModels
 {
-	// XeFG's own numbers. The CM ones need Intel's D3D12 driver extension, the HLSL ones run on any GPU
+	// XeFG's own numbers. The CM one needs Intel's D3D12 driver extension, the HLSL one runs on any GPU
 	enum Id : int32_t
 	{
-		CmMultiFrame = 15,
-		HlslMultiFrame = 16, // only the shaders, and only in two of Intel's drivers: XeFGModel16 puts it together
 		Cm = 17,
 		Hlsl = 18, // 17's network and weights, XeFG's default
 	};
@@ -21,23 +19,15 @@ namespace XeFGModels
 		const char* name;      // in the tab
 		const char* nameNoXmx; // the same on a GPU without XMX: Intel's Meteor Lake runs the CM kernels on dot products
 		bool cm;               // CM kernels: only Intel GPUs, with the driver's D3D12 extension
-		// The flow nets take no time and run once per pair of real frames. Else they run for each generated frame
-		bool multiFrame;
 		// The dll's kernels for its layers: wave matrices (WaveMatrix) and the network port (NetworkPort)
 		bool ownKernels;
-		// Flow nets that run at 0.5, their flows scaled to the frame's time and shared by a pair's frames
-		bool scaledFlows;
-		bool sharpBlend;
-		// Halved depth and motion vectors, and the padded splat for ones smaller than the output
-		bool smallInputs;
+		bool cleanUi; // Cleaner UI. Both have the sharp blend and its motion map
 	};
 
-	// Model 16's passes aren't known to the dll. Of the CM ones only the splats and 17's stem are HLSL and are
+	// Of the CM one's passes only the splat and the stem are HLSL and known to the dll
 	inline constexpr Model All[] = {
-		{ CmMultiFrame, "XMX multi frame", "Intel multi frame", true, true, false, false, false, true },
-		{ HlslMultiFrame, "multi frame", "multi frame", false, true, false, false, false, false },
-		{ Cm, "XMX", "Intel", true, false, false, true, false, true },
-		{ Hlsl, "default", "default", false, false, true, true, true, true },
+		{ Cm, "XMX", "Intel", true, false, false },
+		{ Hlsl, "default", "default", false, true, true },
 	};
 
 	// The default one for a number that isn't in the table

@@ -14,10 +14,6 @@
 // A wave makes MT 16-pixel tiles of one row x NT tiles of 16 output channels; the WAVES waves of a group take
 // neighbouring pixel tiles of the same output channels (same weight tiles), KSPLIT waves split the K steps of a tile
 // and sum in LDS.
-//
-// LINALG 2 (PortLinAlg.hlsli): 16x32x8 matrices. A K step is a channel block at the taps (dy, 0), (dy, 1) or at
-// (dy, 2) and the pixel after it, whose weights are zero: 6 * CB steps, weight tiles of 512 bytes [oc / 16][dy * 2 +
-// pair][ic / 16] (16 output channels x 32 bytes); a 16-pixel tile is two B matrices of 8 pixels.
 
 #ifndef KS
 #define KS 3
@@ -34,11 +30,7 @@
 #define CB (CIN / 16)
 #define NB (COUT / 16)
 #define TAPS (KS * KS)
-#if LINALG == 2
-#define KSTEPS (6 * CB)
-#else
 #define KSTEPS (TAPS * CB)
-#endif
 #ifndef KSPLIT
 #define KSPLIT 1
 #endif
@@ -53,11 +45,7 @@
 #define STRIDE 1
 #endif
 
-#if LINALG
-#define RS "RootConstants(num32BitConstants=12, b0), UAV(u1), SRV(t1), SRV(t2), UAV(u0)"
-#else
 #define RS "RootConstants(num32BitConstants=12, b0), UAV(u1), SRV(t1), SRV(t2), UAV(u0), UAV(u0, space=2147420894)"
-#endif
 
 RWByteAddressBuffer In : register(u1);
 ByteAddressBuffer Wt : register(t1);
@@ -93,11 +81,7 @@ uint Pack4(int4 s, uint oc0)
 }
 
 
-#if LINALG
-#include "PortLinAlg.hlsli"
-// B matrices of a unit: 16 / XSPLIT pixels each
-#define XT (MT * XSPLIT)
-#elif RDNA3
+#if RDNA3
 #include "AmdRdna3.hlsli"
 #else
 RWByteAddressBuffer AmdExtD3DShaderIntrinsicsUAV : register(u0, space2147420894);
@@ -135,32 +119,17 @@ void MatMulAccI8(uint2 a, uint2 b, inout uint c[8])
 }
 #endif
 
-#if KSPLIT > 1 || LINALG
+#if KSPLIT > 1
 groupshared uint LDS[WAVES * MT * NT * 256];
 #endif
 
 // Operand byte offsets of K step s_: weight tile of oc tile n, activation tile of pixel tile m (row-major 16 bytes
 // per row / column either way)
-#if LINALG == 2
-#define W_OFF(s_, n) ((((ng * NT + (n)) * 6 + (s_) / CB) * CB + (s_) % CB) * 512)
-// B matrix x of the unit: 32 bytes a pixel from its tap (dy, 0) or (dy, 2)
-#define A_OFF(s_, x) InOffset((s_) % CB, STRIDE * (ux * MT * 16 + (x) * 8) + (((s_) / CB) % 2) * 2, \
-	STRIDE * row + ((s_) / CB) / 2)
-#else
 #define W_OFF(s_, n) ((((ng * NT + (n)) * TAPS + (s_) / CB) * CB + (s_) % CB) * 256)
 #define A_OFF(s_, m) InOffset((s_) % CB, STRIDE * (ux * MT + (m)) * 16 + ((s_) / CB) % KS + 1 - KS / 2, \
 	STRIDE * row + ((s_) / CB) / KS + 1 - KS / 2)
-#endif
 
 #define STEP(s_, u_) min((s_) + (u_), k1 - 1)
-#if LINALG
-#define LOAD(dst, s_) [unroll] for (uint u_ = 0; u_ < BATCH; u_++) { \
-	[unroll] for (uint n_ = 0; n_ < NT; n_++) dst##W[u_][n_] = LA_LOAD_A(Wt, W_OFF(STEP(s_, u_), n_), KBYTES); \
-	[unroll] for (uint m_ = 0; m_ < XT; m_++) dst##X[u_][m_] = LA_LOAD_B(In, A_OFF(STEP(s_, u_), m_), 16 * STRIDE); }
-#define MMA(src) [unroll] for (uint u_ = 0; u_ < BATCH; u_++) [unroll] for (uint m_ = 0; m_ < XT; m_++) \
-	[unroll] for (uint n_ = 0; n_ < NT; n_++) LA_MMA(c[m_][n_], src##W[u_][n_], src##X[u_][m_]);
-#define DECL(name) MatA name##W[BATCH][NT]; MatB name##X[BATCH][XT];
-#else
 #if RDNA3
 #define LOAD(dst, s_) 	[unroll] for (uint u_ = 0; u_ < BATCH; u_++) { 	[unroll] for (uint n_ = 0; n_ < NT; n_++) dst##W[u_][n_] = Wt.Load4(W_OFF(STEP(s_, u_), n_) + lo); 	[unroll] for (uint m_ = 0; m_ < MT; m_++) dst##X[u_][m_] = In.Load4(A_OFF(STEP(s_, u_), m_) + loX); }
 #define DECL(name) uint4 name##W[BATCH][NT]; uint4 name##X[BATCH][MT];
@@ -171,7 +140,6 @@ groupshared uint LDS[WAVES * MT * NT * 256];
 #define MMA(src) 	[unroll] for (uint u_ = 0; u_ < BATCH; u_++) 	[unroll] for (uint m_ = 0; m_ < MT; m_++) [unroll] for (uint n_ = 0; n_ < NT; n_++) 		MatMulAccI8(src##W[u_][n_], src##X[u_][m_], c[m_][n_].v);
 #if !RDNA3
 struct Acc { uint v[8]; };
-#endif
 #endif
 
 [RootSignature(RS)]
@@ -192,14 +160,9 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 	const uint lo = (lane % 16) * 16 + (lane / 16) * 8, loX = (lane % 16) * 16 * STRIDE + (lane / 16) * 8;
 #endif
 
-#if LINALG
-	MatC c[XT][NT];
-	[unroll] for (uint m = 0; m < XT; m++) [unroll] for (uint n = 0; n < NT; n++) c[m][n] = LA_ZERO();
-#else
 	Acc c[MT][NT];
 	[unroll] for (uint m = 0; m < MT; m++) [unroll] for (uint n = 0; n < NT; n++) [unroll] for (uint r = 0; r < 8; r++)
 		c[m][n].v[r] = 0;
-#endif
 
 	// Double buffered: step s + 1's loads go out before step s's multiplies
 	const uint k0 = part * KPART, k1 = k0 + KPART;
@@ -219,13 +182,8 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 		MMA(b0)
 	}
 
-#if KSPLIT > 1 || LINALG
+#if KSPLIT > 1
 	// All tiles to LDS, column major (word pixel * 16 + channel), then each wave of the unit finishes some of them
-#if LINALG
-	[unroll] for (uint m = 0; m < XT; m++)
-		[unroll] for (uint n = 0; n < NT; n++)
-			LA_STORE(c[m][n], LDS, (wave * MT * NT + (m / XSPLIT) * NT + n) * 256 + (m % XSPLIT) * 128);
-#else
 	[unroll] for (uint m = 0; m < MT; m++)
 		[unroll] for (uint n = 0; n < NT; n++)
 		{
@@ -237,7 +195,6 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 				LDS[base + (lane % 16) * 16 + (lane / 16) * 8 + r] = c[m][n].v[r];
 #endif
 		}
-#endif
 	GroupMemoryBarrierWithGroupSync();
 #endif
 
@@ -247,7 +204,7 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 		const uint tile = t * KSPLIT + part;
 		const uint m = min(tile / NT, MT - 1), n = tile % NT;
 		int s8[8];
-#if KSPLIT > 1 || LINALG
+#if KSPLIT > 1
 		[unroll] for (uint r = 0; r < 8; r++)
 		{
 			s8[r] = 0;

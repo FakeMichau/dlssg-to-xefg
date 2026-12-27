@@ -1,10 +1,20 @@
-// XeFG's stem (see XeFGStem.hlsl, whose bits it gives) by the motion map (XeFGMotionMap.hlsl), and without the textures the
-// warps are stored in, for the blend that takes its own (SharpBlend.hlsl's MAP). One for every output and depth.
+// XeFG's stem, the pass between its flows and its fusion network: for every generated pixel the two real frames warped
+// along the optical flow and along the game's motion vectors, and from those and the unwarped frames the network's input,
+// a 1x1 convolution over the 4 x 20 values of a 2x2 quad. This one gives the bits XeFG's gives, but goes by the motion map
+// (XeFGMotionMap.hlsl), and without the textures the warps are stored in, for the blend that takes its own (SharpBlend.hlsl's
+// MAP). One for every output and depth.
 //
 // Written so that the GPU waits for memory as few times as it can: a quad's reads are asked for together, first all that
 // say where to sample, then the colors in two halves, so that they aren't all in registers at once.
 //
 // WHOLE: see XeFGWarps.hlsli
+// BUFFER 1: model 17's, whose CM kernels take the features from a buffer: a pixel's 16 bytes one after another, with a border of
+// one pixel that the threads past the picture write. XeFG's view of the flows is one of single bytes there, so they come by
+// their address
+
+#ifndef BUFFER
+#define BUFFER 0
+#endif
 
 #include "XeFGStemConstants.hlsli"
 cbuffer Weights : register(b2) { uint4 weights[80]; };
@@ -17,11 +27,17 @@ Texture2D<float4> previous : register(t2);
 Texture2D<float4> next : register(t3);
 Texture2D<float2> vectors : register(t4);
 Texture2D<float> dither : register(t6);
+#if BUFFER
+RWByteAddressBuffer features : register(u0);
+#define FLOWS "SRV(t0), "
+#else
 RWTexture2DArray<uint4> features : register(u0);
+#define FLOWS TABLE(SRV(t0))
+#endif
 RWByteAddressBuffer map : register(u1);
 
 #define TABLE(r) "DescriptorTable(" #r "), "
-#define RS "RootConstants(num32BitConstants=51, b6), " TABLE(SRV(t0)) TABLE(SRV(t2)) TABLE(SRV(t3)) TABLE(SRV(t4)) \
+#define RS "RootConstants(num32BitConstants=51, b6), " FLOWS TABLE(SRV(t2)) TABLE(SRV(t3)) TABLE(SRV(t4)) \
 	TABLE(SRV(t6)) TABLE(CBV(b2)) TABLE(CBV(b3)) TABLE(CBV(b4)) TABLE(UAV(u0)) "UAV(u1), " \
 	"StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, " \
 	"addressV=TEXTURE_ADDRESS_CLAMP, addressW=TEXTURE_ADDRESS_CLAMP)"
@@ -34,6 +50,18 @@ float3 FromPq(float3 v)
 	const float3 e = exp2(log2(v) * 0.012683313);
 	return min(exp2(log2(max(e + -0.8359375, 0.0) / (18.8515625 - e * 18.6875)) * 2.85336113) * 4.58973074, 1.0);
 }
+
+// at: in half size pixels
+#if BUFFER
+void Store(uint2 at, uint4 bytes)
+{
+	// The last column and row are the ones before the first
+	const uint2 cell = (at + 1) % clearTo;
+	features.Store4((clearTo.x * cell.y + cell.x) << 4, bytes);
+}
+#else
+#define Store(at, bytes) features[uint3(at, 0)] = bytes
+#endif
 
 static uint4 sums[4];
 
@@ -72,7 +100,7 @@ void main(uint3 id : SV_DispatchThreadID)
 {
 	if ((id.x >= clearFrom.x && id.x < clearTo.x) || (id.y >= clearFrom.y && id.y < clearTo.y))
 	{
-		features[uint3(id.xy, 0)] = 0;
+		Store(id.xy, 0);
 		return;
 	}
 
@@ -126,5 +154,5 @@ void main(uint3 id : SV_DispatchThreadID)
 		output[r] = v.x | v.y << 8 | v.z << 16 | v.w << 24;
 	}
 
-	features[uint3(id.xy, 0)] = output;
+	Store(id.xy, output);
 }

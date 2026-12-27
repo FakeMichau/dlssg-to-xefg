@@ -11,7 +11,7 @@
 
 namespace Timing
 {
-	// Someone reads the times: the tab was drawn a moment ago
+	// Someone reads the times: the tab was drawn a moment ago, or its test runs
 	bool Wanted();
 	void TabDrawn();
 
@@ -19,8 +19,8 @@ namespace Timing
 	void RealFrame();
 	uint64_t CurrentFrame();
 
-	// GPU time of one evaluation of real frame
-	void Add(uint64_t frame, float ms);
+	// GPU time of one evaluation of real frame, or of what its first one recorded into a capture list
+	void Add(uint64_t frame, float ms, bool evaluation);
 
 	// The average over the last real frames, generated 0 while there is none yet
 	struct Times
@@ -33,22 +33,27 @@ namespace Timing
 	Times Get();
 } // namespace Timing
 
-// Times what is recorded into the game's command list between Begin and End with timestamp queries, and hands the
-// result to Timing some evaluations later, when the GPU is surely done with it
+// Times what is recorded into a command list between Begin and End with timestamp queries, and hands the result to Timing
+// some evaluations later, when the GPU is surely done with it. Two lists can be timed at once: an evaluation's and the
+// capture list that runs before it, maybe on another queue
 class GpuTimer
 {
 public:
-	void Begin(ID3D12Device* device, ID3D12GraphicsCommandList* list);
-	void End(ID3D12GraphicsCommandList* list);
+	static constexpr uint32_t None = ~0u; // a slot where nothing is timed
+
+	// Gives what End takes. evaluation: list is the evaluation's own, not a capture list
+	uint32_t Begin(ID3D12Device* device, ID3D12GraphicsCommandList* list, bool evaluation);
+	void End(ID3D12GraphicsCommandList* list, uint32_t slot);
 
 private:
-	// Evaluations between recording one and reading its timestamps, as DeferredDestroy waits
-	static constexpr uint32_t Slots = 32;
+	// Lists between recording one and reading its timestamps: DeferredDestroy's 32 evaluations, each with a capture list
+	static constexpr uint32_t Slots = 64;
 
 	struct Slot
 	{
 		uint64_t frame = 0;
 		bool pending = false;
+		bool evaluation = false;
 	};
 
 	bool Create(ID3D12Device* device);
@@ -58,7 +63,6 @@ private:
 	uint64_t frequency = 0;
 	Slot slots[Slots];
 	uint32_t next = 0;
-	bool open = false;
 	bool failed = false;
 };
 
@@ -67,12 +71,15 @@ private:
 class GpuProgress : public std::enable_shared_from_this<GpuProgress>
 {
 public:
-	// At the end of an evaluation's list. Records nothing where the list can't do the write (D3D12OnVk)
+	// At the end of an evaluation's list. Records nothing where the list can't do the write
 	void Record(ID3D12Device* device, ID3D12GraphicsCommandList* list);
 
 	// Says whether the GPU is through all evaluations so far, or through the one being recorded too (current). Also true
 	// where nothing is recorded and once the device is gone
 	std::function<bool()> Reached(bool current);
+
+	// Something is recorded, so what Reached says is more than a guess
+	bool Tracks() const { return finished != nullptr; }
 
 private:
 	bool Passed(uint32_t evaluation) const;

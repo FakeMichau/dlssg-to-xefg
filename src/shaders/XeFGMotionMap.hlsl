@@ -32,6 +32,14 @@ groupshared uint windowX[Side * Side], windowY[Side * Side];
 
 float NearOf(uint bits) { return 1.0 - float((bits >> 16) & 32767) * (1.0 / 32767.0); }
 
+// Quarters, with the constants' sameSize bit 1 (XeFGSplatPadded.hlsl's QUARTERS made the splat): a cell's word says which of
+// its quarters the pixel that landed there covers, and how near it is in 11 bits
+bool Real(uint bits) { return (bits & 0x7FF00000) != 0; } // not a hole, not padding
+uint Steps(uint bits) { return (bits >> 20) & 2047; }
+// The pixel that landed on a cell, by its vector (XeFGSplatPadded.hlsl's rounding)
+int2 Source(int2 cell, uint w) { return cell - int2(floor(float2(f16tof32(windowX[w]), f16tof32(windowY[w])) + 0.5)); }
+uint Halves(float2 v) { return f32tof16(v.x) | f32tof16(v.y) << 16; }
+
 float HoleDepth(int2 at)
 {
 	const float depth = depths.Load(int3(at, 0));
@@ -133,7 +141,111 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint index :
 			}
 		}
 		else
+		{
 			more = asuint(vectorScale * vectors.Load(int3(vectorBase + picked, 0)));
+
+			// The block there holds two surfaces and gave its nearest pixel's vector. What a hole uncovers is behind:
+			// the vector of the farthest cell around it
+			[branch] if ((sameSize & 2) && (asuint(depths.Load(int3(depthBase + picked, 0))) & 15) != 0)
+			{
+				float farthest = INVERTED ? -depths.Load(int3(depthBase + picked, 0)) : depths.Load(int3(depthBase + picked, 0));
+				int2 behind = picked;
+
+				[unroll] for (uint n = 0; n < 9; n++)
+				{
+					const int2 beside = clamp(picked + int2(n % 3, n / 3) - 1, 0, vectorSize - 1);
+					const float depth = depths.Load(int3(depthBase + beside, 0));
+					const float distance = INVERTED ? -depth : depth;
+
+					if (distance > farthest)
+					{
+						farthest = distance;
+						behind = beside;
+					}
+				}
+
+				more = asuint(vectorScale * vectors.Load(int3(vectorBase + behind, 0)));
+			}
+		}
+
+		[branch] if (sameSize & 2)
+		{
+			// Quarters of the cell that take another vector than code, and that vector: bit 4, it is the game's own
+			uint2 split = 0;
+
+			[branch] if (all(cell >= 0) && all(cell < vectorSize) && code != Border && x != 0)
+			{
+				uint n;
+
+				[branch] if (code != Hole && any(picked != cell) && Real(landedX))
+				{
+					// The cell took a nearer neighbour's vector, which widens what is in front by a cell. The quarters keep what
+					// landed there. Only a gap in the front's surface stays the front's, or what is behind shows through in
+					// pinholes: the front on two opposite sides that were next to each other in the frame they come from
+					const uint front = Steps(landedX), slack = max(1u, front >> 4);
+					uint sides = 0; // the cells around that hold something as near as the front
+
+					[unroll] for (n = 0; n < 9; n++)
+					{
+						const uint beside = windowX[w + n % 3 - 1 + Side * (n / 3) - Side];
+
+						if (Real(beside) && Steps(beside) + slack >= front)
+							sides |= 1u << n;
+					}
+
+					const bool gap =
+						(((sides >> 3) & (sides >> 5) & 1) && Source(cell + int2(1, 0), w + 1).x - Source(cell - int2(1, 0), w - 1).x < 2) ||
+						(((sides >> 1) & (sides >> 7) & 1) && Source(cell + int2(0, 1), w + Side).y - Source(cell - int2(0, 1), w - Side).y < 2);
+
+					if (!gap)
+					{
+						split.x = 15;
+
+						// Padding of the same vector stands for a hole
+						if (Real(x) || ((x ^ landedX) & 65535) != 0 || ((y ^ landedY) & 65535) != 0)
+							split.y = (x & 65535) | y << 16;
+						else
+						{
+							split.x |= 16;
+							split.y = Halves(vectorScale * vectors.Load(int3(vectorBase + cell, 0)));
+						}
+					}
+				}
+				else if (code == Hole && Real(x))
+				{
+					// A pixel landed here and a neighbour is a hole, which took the cell
+					split.x = 15;
+					split.y = (x & 65535) | y << 16;
+				}
+				else if (code != Hole && all(picked == cell) && Real(x) && ((x >> 16) & 15) != 15)
+				{
+					// The cell's own pixel covers only some of its quarters. The others show what is behind it: the farthest
+					// of the pixels that landed around it, if that is another surface
+					const uint own = Steps(x), slack = max(1u, own >> 4);
+					uint farthest = own, behind = 4;
+
+					[unroll] for (n = 0; n < 9; n++)
+					{
+						const uint beside = windowX[w + n % 3 - 1 + Side * (n / 3) - Side];
+
+						if (Real(beside) && Steps(beside) + slack < farthest)
+						{
+							farthest = Steps(beside);
+							behind = n;
+						}
+					}
+
+					if (behind != 4)
+					{
+						const uint at2 = w + behind % 3 - 1 + Side * (behind / 3) - Side;
+						split.x = ~(x >> 16) & 15;
+						split.y = (windowX[at2] & 65535) | windowY[at2] << 16;
+					}
+				}
+			}
+
+			map.Store2((4 * MapPlane() + 2 * at) << 2, split);
+		}
 
 		map.Store(at << 2, code);
 

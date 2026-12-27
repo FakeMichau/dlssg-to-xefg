@@ -11,9 +11,13 @@
 // at this size. So a block with an edge in it gives its farthest pixel, which takes the object back by a pixel there.
 // That would take away what is only a pixel or two wide, so a block keeps its nearest pixel where no block around it
 // is all in front: where the object has no inside next to the block.
+//
+// quarters, for a source of the output's size: a block with an edge in it always gives its nearest pixel, and the lowest four
+// bits of its depth say which of its pixels are of another surface. XeFGSplatPadded.hlsl moves the others, a quarter of a
+// cell each, and XeFGMotionMap.hlsl gives every quarter a vector of its own, so edges are a pixel exact as at full size.
 
 // UINT 1: the depth is a texture of integers that are the bits of its floats
-#define RS "RootConstants(num32BitConstants=11, b0), DescriptorTable(SRV(t0, numDescriptors=2), UAV(u0, numDescriptors=2))"
+#define RS "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0, numDescriptors=2), UAV(u0, numDescriptors=2))"
 
 cbuffer Constants : register(b0)
 {
@@ -23,6 +27,7 @@ cbuffer Constants : register(b0)
 	uint2 vectorSize; // and in the motion vectors
 	uint2 blocks;    // the result's size, at least half of size and at most size
 	uint inverted;   // depth 1 is near
+	uint quarters;   // say in the depth which quarters of a block its pixel covers
 };
 
 #if UINT
@@ -93,7 +98,25 @@ void main(uint3 id : SV_DispatchThreadID)
 
 	uint2 pick = nearest;
 
-	if (near != far)
+	// Of another surface: not within a tenth of the nearest's nearness, as XeFGSplatPadded.hlsl tells surfaces apart
+	uint uncovered = 0;
+
+	if (quarters && near != far)
+	{
+		const float front = inverted ? -near : 1.0 - near;
+
+		for (uint q = 0; q < 4; q++)
+		{
+			const float distance = Distance(Pixel(id.xy, q));
+
+			if (front - (inverted ? -distance : 1.0 - distance) > 0.1 * front)
+				uncovered |= 1u << q;
+		}
+
+		if (uncovered == 0)
+			pick = farthest;
+	}
+	else if (near != far)
 	{
 		const float middle = (near + far) * 0.5;
 
@@ -114,6 +137,7 @@ void main(uint3 id : SV_DispatchThreadID)
 		}
 	}
 
-	halfDepths[id.xy] = Depth(pick + depthBase);
+	const float depth = Depth(pick + depthBase);
+	halfDepths[id.xy] = quarters ? asfloat((asuint(depth) & ~15u) | uncovered) : depth;
 	halfVectors[id.xy] = vectors.Load(int3(VectorPixel(pick) + vectorBase, 0));
 }

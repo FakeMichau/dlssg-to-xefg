@@ -1,6 +1,7 @@
 #include "RealVendor.h"
 #include "D3D12OnVk.h"
 #include "Log.h"
+#include "Settings.h"
 #include "Util.h"
 #include "Vkd3d.h"
 #include "WaveMatrix.h"
@@ -39,10 +40,7 @@ namespace
 	// What the thread's Scope shows, vendor << 16 | device, for the adapter with this LUID. 0: no Scope
 	thread_local uint32_t scopeIds = 0;
 	thread_local LUID scopeLuid{};
-	const bool disabled = [] {
-		char setting[8]{};
-		return GetEnvironmentVariableA("DLSSG_TO_XEFG_REAL_VENDOR", setting, sizeof(setting)) && setting[0] == '0';
-	}();
+	const bool disabled = Settings::Off("REAL_VENDOR");
 
 	void* OriginalOf(void* adapter, size_t slot)
 	{
@@ -170,25 +168,57 @@ namespace
 	struct KmtQueryDeviceIds { UINT physicalAdapterIndex, vendorId, deviceId, subVendorId, subSystemId, revisionId, busType; };
 	struct KmtCloseAdapter { UINT adapter; };
 	constexpr UINT KmtPhysicalAdapterDeviceIds = 31; // KMTQAITYPE_PHYSICALADAPTERDEVICEIDS
+	struct KmtRegistryInfo { WCHAR adapter[MAX_PATH], bios[MAX_PATH], dac[MAX_PATH], chip[MAX_PATH]; };
+	constexpr UINT KmtAdapterRegistryInfo = 8; // KMTQAITYPE_ADAPTERREGISTRYINFO
 
-	// The vendor by its driver: Mesa can be told to report another vendorID (force_vk_vendor), for games
-	uint32_t VulkanPciIds(ID3D12DXVKInteropDevice* interop)
+	// Below DXGI, whose adapter descriptions spoofers change
+	bool KernelQuery(LUID luid, UINT type, void* data, UINT size)
+	{
+		HMODULE gdi = LoadLibraryW(L"gdi32.dll");
+		auto open = gdi ? reinterpret_cast<LONG(APIENTRY*)(KmtOpenAdapterFromLuid*)>(
+			GetProcAddress(gdi, "D3DKMTOpenAdapterFromLuid")) : nullptr;
+		auto query = gdi ? reinterpret_cast<LONG(APIENTRY*)(const KmtQueryAdapterInfo*)>(
+			GetProcAddress(gdi, "D3DKMTQueryAdapterInfo")) : nullptr;
+		auto close = gdi ? reinterpret_cast<LONG(APIENTRY*)(const KmtCloseAdapter*)>(
+			GetProcAddress(gdi, "D3DKMTCloseAdapter")) : nullptr;
+		KmtOpenAdapterFromLuid adapter{ luid };
+
+		if (!open || !query || !close || open(&adapter) < 0)
+			return false;
+
+		const KmtQueryAdapterInfo info{ adapter.adapter, type, data, size };
+		const bool found = query(&info) >= 0;
+		const KmtCloseAdapter closed{ adapter.adapter };
+		close(&closed);
+		return found;
+	}
+
+	// The Vulkan device behind vkd3d-proton's
+	bool VulkanProperties(ID3D12DXVKInteropDevice* interop, VkPhysicalDeviceProperties2& properties)
 	{
 		VkInstance instance = VK_NULL_HANDLE;
 		VkPhysicalDevice physicalDevice = VK_NULL_HANDLE;
 		VkDevice vulkanDevice = VK_NULL_HANDLE;
 		const auto getInstanceProcAddr = Vkd3dGetInstanceProcAddr();
 		if (!getInstanceProcAddr || FAILED(interop->GetVulkanHandles(&instance, &physicalDevice, &vulkanDevice)))
-			return 0;
+			return false;
 
 		const auto getProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
 			getInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties2"));
 		if (!getProperties)
-			return 0;
+			return false;
 
+		getProperties(physicalDevice, &properties);
+		return true;
+	}
+
+	// The vendor by its driver: Mesa can be told to report another vendorID (force_vk_vendor), for games
+	uint32_t VulkanPciIds(ID3D12DXVKInteropDevice* interop)
+	{
 		VkPhysicalDeviceDriverProperties driver{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES };
 		VkPhysicalDeviceProperties2 properties{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &driver };
-		getProperties(physicalDevice, &properties);
+		if (!VulkanProperties(interop, properties))
+			return 0;
 
 		uint32_t vendor = properties.properties.vendorID;
 		if (driver.driverID == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA)
@@ -201,10 +231,8 @@ namespace
 
 	uint32_t FindPciIds(ID3D12Device* device)
 	{
-		char setting[16]{};
 		unsigned vendor = 0, id = 0;
-		if (GetEnvironmentVariableA("DLSSG_TO_XEFG_PCI", setting, sizeof(setting)) &&
-			sscanf_s(setting, "%4x:%4x", &vendor, &id) == 2)
+		if (const auto setting = Settings::Variable("PCI"); setting && sscanf_s(setting->c_str(), "%4x:%4x", &vendor, &id) == 2)
 			return vendor << 16 | id;
 
 		uint32_t ids = 0;
@@ -223,20 +251,29 @@ namespace
 		return ids;
 	}
 
+	// The device's adapter as DXGI, or a spoofer, says it is
+	DXGI_ADAPTER_DESC1 Described(ID3D12Device* device)
+	{
+		ComPtr<IDXGIFactory4> factory;
+		ComPtr<IDXGIAdapter1> adapter;
+		DXGI_ADAPTER_DESC1 desc{};
+
+		if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) &&
+			SUCCEEDED(factory->EnumAdapterByLuid(device->GetAdapterLuid(), IID_PPV_ARGS(&adapter))))
+			adapter->GetDesc1(&desc);
+
+		return desc;
+	}
+
+	bool Shown(uint32_t ids) { return !disabled && (ids >> 16 == RealVendor::Amd || ids >> 16 == RealVendor::Intel); }
+
 	// Once: what the GPU is, what DXGI says it is, what XeFG gets to see
 	void LogAdapter(ID3D12Device* device, uint32_t ids, bool shown)
 	{
 		static std::once_flag logged;
 		std::call_once(logged, [&]
 			{
-				ComPtr<IDXGIFactory4> factory;
-				ComPtr<IDXGIAdapter1> adapter;
-				DXGI_ADAPTER_DESC1 desc{};
-
-				if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) &&
-					SUCCEEDED(factory->EnumAdapterByLuid(device->GetAdapterLuid(), IID_PPV_ARGS(&adapter))))
-					adapter->GetDesc1(&desc);
-
+				const DXGI_ADAPTER_DESC1 desc = Described(device);
 				const uint32_t vendor = shown ? ids >> 16 : desc.VendorId;
 				const uint32_t id = shown && vendor == RealVendor::Intel && (ids & 0xFFFF) ? ids & 0xFFFF : desc.DeviceId;
 				Log::Info("GPU: PCI {:04X}:{:04X}, DXGI says {:04X}:{:04X}, XeFG is shown {:04X}:{:04X}{}", ids >> 16,
@@ -247,24 +284,41 @@ namespace
 
 uint32_t RealVendor::KernelPciIds(LUID luid)
 {
-	HMODULE gdi = LoadLibraryW(L"gdi32.dll");
-	auto open = gdi ? reinterpret_cast<LONG(APIENTRY*)(KmtOpenAdapterFromLuid*)>(
-		GetProcAddress(gdi, "D3DKMTOpenAdapterFromLuid")) : nullptr;
-	auto query = gdi ? reinterpret_cast<LONG(APIENTRY*)(const KmtQueryAdapterInfo*)>(
-		GetProcAddress(gdi, "D3DKMTQueryAdapterInfo")) : nullptr;
-	auto close = gdi ? reinterpret_cast<LONG(APIENTRY*)(const KmtCloseAdapter*)>(
-		GetProcAddress(gdi, "D3DKMTCloseAdapter")) : nullptr;
-	KmtOpenAdapterFromLuid adapter{ luid };
-
-	if (!open || !query || !close || open(&adapter) < 0)
-		return 0;
-
 	KmtQueryDeviceIds ids{};
-	const KmtQueryAdapterInfo info{ adapter.adapter, KmtPhysicalAdapterDeviceIds, &ids, sizeof(ids) };
-	const bool found = query(&info) >= 0;
-	const KmtCloseAdapter closed{ adapter.adapter };
-	close(&closed);
-	return found ? ids.vendorId << 16 | (ids.deviceId & 0xFFFF) : 0;
+	return KernelQuery(luid, KmtPhysicalAdapterDeviceIds, &ids, sizeof(ids)) ? ids.vendorId << 16 | (ids.deviceId & 0xFFFF) : 0;
+}
+
+std::string RealVendor::Name(ID3D12Device* device)
+{
+	if (D3D12OnVk::IsDevice(device))
+		return D3D12OnVk::DeviceName(device);
+
+	VkPhysicalDeviceProperties2 properties{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+	if (ComPtr<ID3D12DXVKInteropDevice> interop; SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&interop))) &&
+		VulkanProperties(interop.Get(), properties))
+		return properties.properties.deviceName;
+
+	const auto narrow = [](const WCHAR* text)
+		{
+			std::string name;
+			for (; *text; text++)
+				name += *text < 128 ? char(*text) : '?';
+			return name;
+		};
+
+	const DXGI_ADAPTER_DESC1 desc = Described(device);
+	if (desc.VendorId << 16 == (PciIds(device) & 0xFFFF0000) && (desc.DeviceId & 0xFFFF) == (PciIds(device) & 0xFFFF))
+		return narrow(desc.Description);
+
+	KmtRegistryInfo registry{};
+	return KernelQuery(device->GetAdapterLuid(), KmtAdapterRegistryInfo, &registry, sizeof(registry)) && registry.adapter[0]
+		? narrow(registry.adapter) : "GPU without a name";
+}
+
+uint32_t RealVendor::ShownVendor(ID3D12Device* device)
+{
+	const uint32_t ids = PciIds(device);
+	return Shown(ids) ? ids >> 16 : Described(device).VendorId;
 }
 
 uint32_t RealVendor::PciIds(ID3D12Device* device)
@@ -299,7 +353,7 @@ uint32_t RealVendor::PciIds(ID3D12Device* device)
 RealVendor::Scope::Scope(ID3D12Device* device)
 {
 	const uint32_t ids = PciIds(device);
-	const bool shown = !disabled && (ids >> 16 == Amd || ids >> 16 == Intel);
+	const bool shown = Shown(ids);
 
 	if (device)
 		LogAdapter(device, ids, shown);

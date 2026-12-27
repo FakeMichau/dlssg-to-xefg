@@ -8,14 +8,15 @@ on AMD, Intel and older Nvidia cards. Inspired by Nukem9's [dlssg-to-fsr3](https
 - Up to 6x frame generation. XeFG normally stops at 4x, and at 2x on non-Intel cards.
 - Works in DirectX 12 and Vulkan games.
 - Optional tweaks for all GPUs: sharper motion, a cleaner UI and lower res MVs/depth (read about them below).
-- RDNA3 and RDNA4 get the biggest boost thanks to reimplementing some shaders on INT8 matrices (WMMA or LinAlg on DX12,
-  cooperative matrices on Vulkan) and optimizing the kernels to take advantage of that. LinAlg can be considered WIP.
+- RDNA3 and RDNA4 get the biggest boost thanks to reimplementing some shaders on INT8 matrices (WMMA on DX12, cooperative
+  matrices on Vulkan) and optimizing the kernels to take advantage of that.
 - RDNA2 runs those kernels on INT8 dot products instead, on DX12 and on Vulkan with RADV.
 - Nvidia RTX cards run them as CUDA kernels on their tensor cores, on DX12 and Vulkan with any driver, vkd3d-proton
-  included. LinAlg takes over on DX12 where the CUDA kernels can't run.
+  included.
 - vkd3d-proton doesn't expose INT8 WMMA, so on RADV XeFG runs on vkd3d-proton's Vulkan device through its
   interop instead. On RDNA3 and RDNA4 that needs ``VK_EXT_cooperative_matrix_maintenance1``, RDNA2 runs the dot
-  products there too, or on vkd3d-proton's D3D12 with the switch below off.
+  products there too, or on vkd3d-proton's D3D12 with the switch below off. Where RDNA3 and RDNA4 end up on that D3D12
+  they run the dot products as well.
 - Its own tab in the OptiScaler menu with a few settings.
 
 ## Installing
@@ -47,53 +48,64 @@ After that you'll find a **dlssg-to-xefg** tab under Plugins in the OptiScaler m
 
 ## Settings
 
-The tab shows whether XeFG is running and how much GPU time it takes. Settings are saved in `OptiScaler.ini`.
+The tab shows whether XeFG is running and how much GPU time it takes. When fake frames can't be generated and the real ones are
+repeated, it says so in yellow, with the reason.
 
-- **Model** (Auto): which of XeFG's networks runs. It's there on Intel GPUs, and on any other GPU with the file for `16`. It
-  replaces the XMX network checkbox. Changing it recreates XeFG.
+A change in the tab works at once, but it's gone when you close the game unless you press **Save Settings** (**Save INI**) in
+OptiScaler's menu, which writes it to `OptiScaler.ini`. The tab reminds you while there is something to save.
+
+- **Model** (Auto): which of XeFG's networks runs. Only there on Intel GPUs. It replaces the XMX network checkbox. Changing
+  it recreates XeFG.
   - `18`: the default network, for every GPU and with all the speedups below.
-  - `17`: the same network on XMX, or on Intel's own kernels on Intel GPUs without it. Intel and DX12 only.
-  - `15`: made for several fake frames per real one. Intel and DX12 only.
-  - `16`: the same as `15` for any GPU, on DX12 and Vulkan. It has none of the speedups below, so expect it to be slower. You have
-    to provide `igxess_fg.dll` from Intel's driver 101.8531 or 101.8626 yourself, no other version has it: take it from the
-    `Graphics` folder of the extracted driver installer and put it next to this dll. Without it `18` runs.
-  - Auto takes `17` on Intel GPUs that can run it and `18` on all others. Only Intel GPUs without XMX that can't run `17` take
-    `16` at 3x and up, if the file is there.
+  - `17`: the same network on XMX, or on Intel's own kernels on Intel GPUs without it. Intel and DX12 only. A third faster
+    than `18` on an Arc B580.
+  - Auto takes `17` on Intel GPUs that can run it and `18` on all others.
 - **Variant**: which kernels run model `18`, the image is the same with all of them. Leave it on Auto.
   - `Stock`: XeFG's own shaders.
-  - `DP4a (AMD)`: INT8 dot products, Auto's pick on RDNA2.
+  - `DP4a (AMD)`: INT8 dot products, Auto's pick on RDNA2, and on RDNA3 and RDNA4 with RADV where the matrices can't run.
   - `WMMA (AMD)`, or `Coop matrix` on Vulkan: INT8 matrices, Auto's pick on RDNA3 and RDNA4.
   - `Cuda (Nvidia)`: the tensor cores of RTX cards, Auto's pick there.
-  - `LinAlg (SM 6.10)`: INT8 matrices on DX12 with the 1.621 Agility SDK, Auto's pick where none of the above run.
-- **Quality tweaks** (on): only for model `18`.
+- **Quality tweaks** (on):
   - Sharper motion: keeps the detail of moving textures that XeFG blurs, most visible on roads in racing games. Slightly
-    slower on its own, but the motion map below needs it, and with that it's 1-11% faster on an RX 9070 XT.
-  - Cleaner UI: removes the faint copies of the UI that move along with the scene in fake frames, while the UI stays
-    interpolated, and numbers that change are never a mix of two. Only in games that give a HUD-less image, and only with
-    motion vectors smaller than the output, which in many games takes **Performance tweaks**. 10-18% more GPU time where it
-    runs. It turns itself off while that image is wrong or a menu covers the screen, the tooltip and the log say so.
-- **Performance tweaks** (on): lower res MVs and depth, for models `15`, `17` and `18`. Half the output resolution, where the
-  game upscales by less than 2x (up to 1.9x). 6-24% faster on an RX 9070 XT, most where the game gives them at the output's
-  size, but edges of moving things are a little less accurate.
+    slower on its own, but the motion map below needs it, and with that it's 1-11% faster on an RX 9070 XT. On model `17`
+    it costs about 11% (Arc B580).
+  - Cleaner UI, only for model `18`: removes the faint copies of the UI that move along with the scene in fake frames, while
+    the UI stays interpolated, and numbers that change are never a mix of two. Only in games that give a HUD-less image, and
+    only with motion vectors smaller than the output, which in many games takes **Performance tweaks**. 10-18% more GPU time
+    where it runs. It turns itself off while that image is wrong or a menu covers the screen, the tooltip and the log say so.
+- **Performance tweaks** (on):
+  - Lower res MVs and depth: half the output resolution, where the game upscales by less than 2x (up to 1.9x). Where the game
+    gives them at the output's size, the motion map repairs the edges that this costs, elsewhere and on `17` edges of moving
+    things are a little less accurate. Turned off they keep the game's size, which takes 10-30% more GPU time on an RX 9070 XT
+    where that is the output's and 5-10% where the game upscales.
+  - Motion map: motion is looked up once per motion vector instead of once per pixel, the image stays the same but for
+    rounding. 10-16% faster on RDNA4 and RDNA3 cards, 26% on a GTX 1080, 4-5% on an Arc B580, not measured on others. Needs
+    **Quality tweaks**,
+    and motion vectors smaller than the output.
 - **UI interpolation** (on): turn it off if UI glitching is distracting to you. Only available in games that give a
   HUD-less image.
 - **Run on vkd3d-proton's Vulkan device** (on): Linux only, shows up where XeFG can run there. Leave it on.
 
-The fake frames between two real ones also share XeFG's flow nets on models `17` and `18`, which makes 3x and up faster and has
-no setting. On `18` objects that left the screen between the two real frames may show artifacts.
+The fake frames between two real ones also share XeFG's flow nets, which makes 3x and up faster and has no setting. On `18`
+objects that left the screen between the two real frames may show artifacts.
 
-Under **Please test**, only for model `18`. Compare the image and the GPU time at the top of the tab with each of them on and
-off, and tell me the numbers with your GPU:
+## Please test
 
-- **Motion map** (Auto): the image stays the same but for rounding. 10-16% faster on RDNA4 and RDNA3 cards, where Auto turns
-  it on. Not measured on other GPUs yet. Needs **Quality tweaks**.
-- **RDNA4 shaders** (Auto): two more shaders tuned on RDNA4, the image stays the same. Slower on RDNA2 and RDNA3, not measured
-  on the others.
-- **UI by alpha** (off): Cleaner UI in games that give no HUD-less image. The UI is found by the back buffer's alpha, where
-  the engine leaves it there: Unreal Engine games and Crimson Desert do. The tab says when the alpha doesn't tell. About 20%
-  more GPU time at 4X. Look at the UI while the camera moves, and at anything in the scene that stops moving smoothly.
-- **Gliding UI** (on, with UI by alpha): UI that moves on its own, like a compass or a marker, is put where it is at each fake
-  frame's time. Off, it is as in the nearer real frame, or as XeFG made it. It can leave specks where it passes other UI.
+Nearly all of this was only measured on an RX 9070 XT. **Run test** at the end of the tab measures it on your GPU: press it,
+close the menu and play on for half a minute, in a scene that stays about the same. It switches parts of the mod off and on
+every few frames, so the image may change a little, times the GPU, and gives you one line to copy. Your settings stay as they
+are.
+
+Please post that line with the game's name in an [issue](https://github.com/FakeMichau/dlssg-to-xefg/issues) or on Discord. The
+numbers decide what gets turned on for GPUs like yours. In it, `XeFG alone` is Intel's XeFG without anything of this mod, and a
+plus means that much slower than your settings.
+
+To play a whole session on plain XeFG as a baseline, set the environment variable `DLSSG_TO_XEFG_STOCK=1`, on Linux in Steam's
+launch options as `DLSSG_TO_XEFG_STOCK=1 %command%`. It turns everything of this mod's own off, whatever is saved, and the tab
+says so. Settings that such a variable holds are gray in the tab.
+
+On Intel GPUs run it once with **Model** on `17` and once on `18`, and post both lines. If the game crashes during the test,
+start it again: the tab then has a line about that to copy, which helps the most.
 
 ## Something's wrong?
 

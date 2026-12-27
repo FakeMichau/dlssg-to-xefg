@@ -1,4 +1,4 @@
-// The four warps of XeFG's stem (see XeFGStem.hlsl) by the motion map (XeFGMotionMap.hlsl), for the two shaders that sample
+// The four warps of XeFG's stem (see XeFGStemMap.hlsl) by the motion map (XeFGMotionMap.hlsl), for the two shaders that sample
 // them: the stem for the network's input (XeFGStemMap.hlsl) and then the blend, instead of keeping them in textures
 // (SharpBlend.hlsl's MAP).
 //
@@ -167,6 +167,27 @@ uint Picked(uint2 corner, out float2 motions[4])
 				if (own)
 					found ^= 255u << (8 * i);
 			}
+
+	// The constants' sameSize bit 1: quarters of a cell can have a vector of their own (XeFGMotionMap.hlsl)
+	[branch] if (sameSize & 2)
+	{
+		[unroll] for (i = 0; i < 4; i++)
+		{
+			const uint2 split = map.Load2((4 * MapPlane() + 2 * at[i]) << 2);
+
+			[branch] if (split.x & 15)
+			{
+				const float2 inCell = frac((texel * Center(corner, i)) * float2(vectorSize) + cellOffset);
+				const uint quarter = (inCell.x >= 0.5 ? 1 : 0) + (inCell.y >= 0.5 ? 2 : 0);
+
+				if ((split.x >> quarter) & 1)
+				{
+					motions[i] = Unpacked(split.y);
+					found = (split.x & 16) ? found & ~(255u << (8 * i)) : found | 255u << (8 * i);
+				}
+			}
+		}
+	}
 
 	return found;
 }
