@@ -43,11 +43,25 @@ rdna3_defines = {"Rdna3": "-DRDNA3=1", "Rdna3Emu": "-DRDNA3=1 -DEMULATE_RDNA3=1"
 ags = "-DLINALG=0"
 
 
+# The AMD intrinsics' kernels whose K loop goes over tap rows (BATCH=3, TAP_ROWS in PortConv.hlsl), whatever their layer's
+# BATCH. Picked by AMD's D3D12 compiler's code for an RX 9070 XT (dev/aco/asdc), not timed on Windows: no fewer waves in
+# flight than the linear loop, the next row's loads out before a row's multiplies, and a shorter path of one wave in a
+# rough model with 100 and 250 cycles per load. Fewer instructions alone say little: a fully unrolled loop has the fewest
+# and waits for each load. Not Stride2In32Large, whose registers would leave 12 waves of 16
+ags_tap_rows = {"In224Medium", "In224Large", "Stride2In32Small", "Stride2In32Medium", "In64Small", "In64Medium", "In64Large"}
+
+
+def with_batch(defines, batch):
+    return re.sub(r"-DBATCH=\d+", f"-DBATCH={batch}", defines)
+
+
 def port_convs(path, extra=""):
     variants = {f"PortConv{path}{layer}{size}": f"{defines} {config} {ags} {extra}".rstrip()
                 for layer, defines in port_layers.items() for size, config in port_configs.items()}
     variants.update({f"PortConv{path}{layer}{size}": f"{defines} {config} -DKSPLIT=1 {ags} {extra}".rstrip()
                      for layer, (defines, sizes) in refine_configs.items() for size, config in sizes.items()})
+    if path == "Ags":
+        variants.update({f"PortConvAgs{name}": with_batch(variants[f"PortConvAgs{name}"], 3) for name in ags_tap_rows})
     return variants
 
 
@@ -58,24 +72,33 @@ unet_layers = [(16, 16, "pool", 0), (16, 32, "pool", 0), (32, 64, "pool", 0), (6
 # MT/NT/WAVES/BATCH per layer, measured best on an RX 9070 XT at 1080p, 1440p, 4K output (dev/port/unet_sweep_*.txt);
 # F: the up layer's input computed in the conv instead of PortUNetUp.hlsl's pass
 unet_configs = {
-    "Ags": [
+    "AgsRdna3": [
         "2/1/2/1 2/2/4/1 2/1/2/3 2/1/2/3 1/1/2/3 2/2/2/2 2/1/2/3 4/1/2/3 1/1/2/2 2/1/8/3 2/1/2/3 4/1/8/3",
         "2/1/2/1 2/2/2/3 2/1/2/2 2/1/4/3 1/1/2/3 2/2/2/3 2/1/2/2 4/2/4/2 4/1/2/2 4/1/4/3 2/1/2/3 4/1/4/3",
         "2/1/2/1 2/2/4/1 2/2/2/2 2/1/4/3 2/1/2/3 4/4/2/2 4/2/2/2 4/2/4/1 2/1/8/3 4/1/2/3 4/1/4/3 F12/1/2/3",
     ],
+    # The same tiles. BATCH is for PortUNetConv.hlsl's BY_BLOCK loop, picked as ags_tap_rows is, not timed on Windows: 3, or
+    # 1 where 3's registers leave fewer waves in flight (4 pixel tiles or 2 pooled ones x 2, with several channel blocks).
+    # The layers of one block (1, 9, 10) keep the unrolled loop, where many multiplies still wait for their loads
+    "Ags": [
+        "2/1/2/1 2/2/4/3 2/1/2/3 2/1/2/3 1/1/2/3 2/2/2/3 2/1/2/3 4/1/2/1 1/1/2/3 2/1/8/3 2/1/2/3 4/1/8/3",
+        "2/1/2/1 2/2/2/3 2/1/2/3 2/1/4/3 1/1/2/3 2/2/2/3 2/1/2/3 4/2/4/1 4/1/2/1 4/1/4/3 2/1/2/3 4/1/4/3",
+        "2/1/2/1 2/2/4/3 2/2/2/1 2/1/4/3 2/1/2/3 4/4/2/1 4/2/2/1 4/2/4/1 2/1/8/3 4/1/2/3 4/1/4/3 F12/1/2/3",
+    ],
 }
 
 
-# The Vulkan cooperative matrix kernels' configurations per layer at 1080p, 1440p, 4K: MT/NT/WAVES/KSPLIT, u the K loop
-# marked for unrolling (UNROLL_K). For RDNA4's layout measured best on an RX 9070 XT (dev/vk/coop64/results.txt, kept
-# where they didn't lose in the frame); RDNA3's (unmeasured, AMD's Vulkan compiler prefers other tiles than its D3D12
-# one) keep the ones dev/vk/sweep.py picked on that card before
+# The Vulkan cooperative matrix kernels' configurations per layer at 1080p, 1440p, 4K: MT/NT/WAVES/KSPLIT[/BATCH, the
+# layer's if absent], u the K loop marked for unrolling (UNROLL_K). For RDNA4's layout measured best on an RX 9070 XT
+# (dev/vk/coop64/results.txt, kept where they didn't lose in the frame), BATCH 3 (TAP_ROWS in PortConv.comp) where it
+# isn't slower: the kernels without it lose 1 to 3% with it, which takes more registers. RDNA3's (unmeasured, AMD's
+# Vulkan compiler prefers other tiles than its D3D12 one) keep the ones dev/vk/sweep.py picked on that card before
 coop_convs = {
     "": {
         "Stride2In112": ["1/2/2/1", "1/2/8/1u", "4/2/1/1u"],
-        "In224": ["2/1/1/1u", "1/2/8/1u", "4/2/1/1u"],
-        "Stride2In32": ["1/2/2/1", "1/4/2/1", "1/4/2/1"],
-        "In64": ["2/2/2/1", "2/2/2/1", "1/4/2/1"],
+        "In224": ["2/1/1/1/3u", "1/2/8/1/3u", "4/2/1/1/3"],
+        "Stride2In32": ["1/2/2/1/3", "1/4/2/1", "1/4/2/1"],
+        "In64": ["2/2/2/1", "2/2/2/1", "1/4/2/1/3"],
     },
     "Rdna3": {
         "Stride2In112": ["1/2/6/3", "1/2/6/3", "2/2/4/1"],
@@ -86,10 +109,11 @@ coop_convs = {
 }
 
 
-def coop_conv_defines(config):
-    """MT/NT/WAVES/KSPLIT[u] -> the defines"""
-    mt, nt, waves, ksplit = config.rstrip("u").split("/")
-    return f"-DMT={mt} -DNT={nt} -DWAVES={waves} -DKSPLIT={ksplit}" + (" -DUNROLL_K=1" if config.endswith("u") else "")
+def coop_conv_defines(layer, config):
+    """A layer's defines and MT/NT/WAVES/KSPLIT[/BATCH][u] -> the kernel's"""
+    mt, nt, waves, ksplit, *batch = config.rstrip("u").split("/")
+    return (f"{with_batch(layer, *batch) if batch else layer} -DMT={mt} -DNT={nt} -DWAVES={waves} -DKSPLIT={ksplit}"
+            + (" -DUNROLL_K=1" if config.endswith("u") else ""))
 
 
 # The 3x3 convs on int8 dot products (PortConvDot.comp) per layer, subgroup size (32, 64) and 1080p, 1440p, 4K,
@@ -121,9 +145,9 @@ unet_dot_dxil_configs = {(32, 2, 4): "o8p4w8B2O4P"}
 # The cooperative matrix kernels', for RDNA4's layout and RDNA3's as coop_convs: r the pool layers' 2x2 max in registers
 # (POOL_REGS, RDNA4's layout only), u the K loop marked for unrolling (no faster in the frame on any U-Net layer)
 unet_configs["Coop"] = [
-    "2/1/2/3r 2/2/1/1r 2/4/8/1r 2/2/4/2r 1/2/1/3 2/2/2/2 2/1/2/2 1/2/2/3 1/1/4/2 2/1/8/3 2/1/4/3 8/1/8/3",
-    "2/1/2/1r 2/2/4/1r 2/4/2/1r 2/2/2/2 1/2/4/3 2/2/2/2 1/2/2/2 4/2/4/1 4/1/2/1 4/1/2/1 4/1/8/3 8/1/2/3",
-    "2/1/1/3r 2/2/8/1r 2/4/4/3r 2/2/8/2 1/2/2/2 1/4/2/2 2/2/2/2 2/2/4/3 2/1/4/1 4/1/8/3 4/1/8/3 4/1/2/3",
+    "2/1/2/3r 2/2/1/1r 2/4/8/1r 2/2/4/2r 1/2/1/3 2/2/2/1 2/1/2/3 1/2/2/3 1/1/4/2 2/1/8/3 2/1/4/3 8/1/8/3",
+    "2/1/2/1r 2/2/4/1r 2/4/2/1r 2/2/2/2 1/2/4/3 2/2/2/1 1/2/2/3 4/2/4/1 4/1/2/1 4/1/2/1 4/1/8/3 8/1/2/3",
+    "2/1/1/3r 2/2/8/1r 2/4/4/3r 2/2/8/2 1/2/2/3 1/4/2/1 2/2/2/1 2/2/4/1 2/1/4/1 4/1/8/3 4/1/8/3 4/1/2/3",
 ]
 unet_configs["CoopRdna3"] = [
     "2/1/2/3 2/1/2/3 2/2/2/3 2/2/2/2 2/2/2/3 2/2/2/2 2/1/2/2 1/2/2/3 1/1/4/2 2/1/8/3 2/1/4/3 F8/1/4/1",
@@ -215,7 +239,7 @@ for layout, defines in rdna3_defines.items():
     headers.update({
         f"PortConv{layout}.h": ("PortConv.hlsl", "cs_6_6", port_convs(layout, defines)),
         f"PortRefine{layout}.h": ("PortRefine.hlsl", "cs_6_6", {f"PortRefineIn{layout}": f"-DKIND=1 {ags} {defines}"}),
-        f"PortUNet{layout}.h": ("PortUNetConv.hlsl", "cs_6_6", *unet_convs(layout, " " + defines, "Ags")),
+        f"PortUNet{layout}.h": ("PortUNetConv.hlsl", "cs_6_6", *unet_convs(layout, " " + defines, "AgsRdna3")),
     })
 
 
@@ -275,7 +299,7 @@ def coop_header(layout=""):
     conv_rs = "RootConstants(num32BitConstants=12, b0), UAV(u1), SRV(t1), SRV(t2), UAV(u0)"
     layers = {**port_layers, **{layer: defines for layer, (defines, _) in refine_configs.items()}}
     kernels = {f"PortConv{path}{layer}{size}": ("PortConv.comp",
-                                                 f"{layers[layer]} {coop_conv_defines(config)} {extra}".rstrip(), conv_rs)
+                                                 f"{coop_conv_defines(layers[layer], config)} {extra}".rstrip(), conv_rs)
                for layer, configs in convs.items() for size, config in zip(port_configs, configs)}
     kernels[f"PortRefineIn{path}"] = ("PortRefineIn.comp", extra, "RootConstants(num32BitConstants=16, b0), "
                                       "DescriptorTable(SRV(t0)), DescriptorTable(SRV(t1)), SRV(t2), SRV(t3), UAV(u0)")
@@ -347,7 +371,7 @@ def coop_header(layout=""):
     for layer in ("In224", "Stride2In112", "In64", "Stride2In32"):
         row = []
         for size, config in zip(port_configs, convs[layer]):
-            d = dict(x[2:].split("=") for x in coop_conv_defines(config).split())
+            d = dict(x[2:].split("=") for x in coop_conv_defines(layers[layer], config).split())
             name = f"PortConv{path}{layer}{size}"
             row.append(f"{{ {name}, sizeof({name}), {d['MT']}, {d['NT']}, {d['WAVES']}, {d['KSPLIT']} }}")
         out.append("\t{ " + ", ".join(row) + " },")
