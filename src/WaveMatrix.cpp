@@ -528,6 +528,8 @@ namespace
 	}
 } // namespace
 
+bool WaveMatrix::IsRdna2(uint32_t device) { return Rdna2(device); }
+
 // Whatever the variant: the network port learns XeFG's pipelines here and the flow upsample is replaced
 bool WaveMatrix::HookPipelines(ID3D12Device* device)
 {

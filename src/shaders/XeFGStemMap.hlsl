@@ -7,7 +7,7 @@
 // Written so that the GPU waits for memory as few times as it can: a quad's reads are asked for together, first all that
 // say where to sample, then the colors in two halves, so that they aren't all in registers at once.
 //
-// WHOLE: see XeFGWarps.hlsli
+// WHOLE, GROUPED: see XeFGWarps.hlsli
 // BUFFER 1: model 17's, whose CM kernels take the features from a buffer: a pixel's 16 bytes one after another, with a border of
 // one pixel that the threads past the picture write. XeFG's view of the flows is one of single bytes there, so they come by
 // their address

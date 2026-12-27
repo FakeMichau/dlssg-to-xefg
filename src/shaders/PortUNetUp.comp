@@ -10,6 +10,14 @@
 #ifndef QUAD
 #define QUAD 0
 #endif
+// Two bytes at once in 16-bit halves, a thread per pixel as without. The arithmetic is Valarck's, for RDNA2
+// (dlssg-to-xefg-vlck, AcoUp.comp)
+#ifndef PACKED
+#define PACKED 0
+#endif
+#if PACKED
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#endif
 
 layout(local_size_x = 64) in;
 
@@ -75,6 +83,21 @@ void main()
 	}
 }
 #else
+#if PACKED
+// Bytes 0 and 2, 1 and 3 of a dword, signed
+i16vec2 Even(uint v) { return unpack16(int(v << 8)) >> int16_t(8); }
+i16vec2 Odd(uint v) { return unpack16(int(v)) >> int16_t(8); }
+
+// Two output bytes in 16-bit halves: skip + (9 nn + 3 (nf + fn) + ff) / 16. The sum is -2048 .. 2032, so the top 4 of a
+// half's 16 bits are the 15 that a negative one needs more to round towards zero, and 0 for the others
+uint Pair(i16vec2 nn, i16vec2 nf, i16vec2 fn, i16vec2 ff, i16vec2 skip)
+{
+	const i16vec2 sum = (nn * int16_t(3) + nf + fn) * int16_t(3) + ff;
+	const i16vec2 v = (sum + i16vec2(u16vec2(sum) >> uint16_t(12))) >> int16_t(4);
+	return uint(pack32(clamp(skip + v, int16_t(0), int16_t(127))));
+}
+#endif
+
 ivec4 Bytes(uint v) { return ivec4(int(v << 24) >> 24, int(v << 16) >> 24, int(v << 8) >> 24, int(v) >> 24); }
 
 uvec4 LowAt(uint cb, int x, int y) { return Low[(cb * lowHB + uint(y + 1)) * lowWP + uint(x + 1)]; }
@@ -94,9 +117,14 @@ void main()
 	uvec4 o;
 	for (uint k = 0; k < 4; k++)
 	{
+#if PACKED
+		o[k] = Pair(Even(nn[k]), Even(nf[k]), Even(fn[k]), Even(ff[k]), Even(skip[k])) |
+			Pair(Odd(nn[k]), Odd(nf[k]), Odd(fn[k]), Odd(ff[k]), Odd(skip[k])) << 8;
+#else
 		const ivec4 v = (Bytes(nn[k]) * 9 + Bytes(ff[k]) + (Bytes(nf[k]) + Bytes(fn[k])) * 3) / 16;
 		const uvec4 u = uvec4(clamp(Bytes(skip[k]) + v, 0, 127));
 		o[k] = u.x | (u.y << 8) | (u.z << 16) | (u.w << 24);
+#endif
 	}
 	Dst[(cb * HB + Y + 1) * WP + X + 1] = o;
 }

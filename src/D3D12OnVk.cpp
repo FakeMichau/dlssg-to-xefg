@@ -325,6 +325,8 @@ namespace
 		bool fuseDots = false;          // see FuseDotAccumulate
 		bool depthColorCopies = false;  // see DeviceInfo::depthColorCopies
 		bool halfFloats = false;        // see D3D12OnVk::HalfFloats
+		bool shortIntegers = false;     // see D3D12OnVk::ShortIntegers
+		std::string driver;             // see D3D12OnVk::DriverInfo
 		bool cudaKernels = false;       // see D3D12OnVk::CudaKernels
 
 		// The game's command buffer of the evaluation in progress. XeFG's own command lists record into it instead of
@@ -3051,6 +3053,9 @@ ID3D12Device* D3D12OnVk::CreateDevice(const DeviceInfo& info)
 	VkPhysicalDeviceProperties2 driverProperties{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &driver };
 	vk.vkGetPhysicalDeviceProperties2(info.physicalDevice, &driverProperties);
 	device->halfFloats = features12.shaderFloat16 && (info.halfFloats || driver.driverID == VK_DRIVER_ID_MESA_RADV);
+	// vkd3d-proton enables what the GPU has of these, a game's own device can't be asked: only RADV compiles them whatever it enabled
+	device->shortIntegers = features.features.shaderInt16 && driver.driverID == VK_DRIVER_ID_MESA_RADV;
+	device->driver = std::format("{}, {}", driver.driverName, driver.driverInfo);
 
 	// For DXIL shaders using Device scope, see Translate
 	// ponytail: like integer dot products, assumes the device enabled the memory model when the GPU has it
@@ -3095,6 +3100,10 @@ ID3D12GraphicsCommandList* D3D12OnVk::WrapCommandBuffer(ID3D12Device* device, Vk
 bool D3D12OnVk::IsDevice(ID3D12Device* device) { return *reinterpret_cast<void***>(device) == Device::VTable(); }
 
 bool D3D12OnVk::HalfFloats(ID3D12Device* device) { return IsDevice(device) && As<Device>(device)->halfFloats; }
+
+std::string D3D12OnVk::DriverInfo(ID3D12Device* device) { return IsDevice(device) ? As<Device>(device)->driver : ""; }
+
+bool D3D12OnVk::ShortIntegers(ID3D12Device* device) { return IsDevice(device) && As<Device>(device)->shortIntegers; }
 
 uint32_t D3D12OnVk::VendorId(ID3D12Device* device) { return IsDevice(device) ? As<Device>(device)->properties.vendorID : 0; }
 

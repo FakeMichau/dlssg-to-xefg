@@ -153,8 +153,8 @@ private:
 	Settings settings;
 	std::shared_ptr<Context> context;
 	// Depth and motion vectors to half the output's size (shaders/HalfInputs.hlsl), once per real frame
-	Pass halfPass{ 16 };
-	Pass halfUintPass{ 16 }; // for a depth of integers that are the floats' bits
+	// The shader's variants: 1 GROUPED, 2 UINT, for a depth of integers that are the floats' bits
+	Pass halfPasses[4]{ { 16 }, { 16 }, { 16 }, { 16 } };
 	// 16-bit HDR to HDR10 and back (shaders/HdrConvert.hlsl), up to 7 times per real frame
 	Pass hdrPass{ 128 };
 	GpuTimer timer;

@@ -74,9 +74,32 @@
 #ifndef SKIP_TEX
 #define SKIP_TEX 0
 #endif
+// For the second set of RDNA4's kernels (ags_early in build.py), whose waves should wait less for memory:
+// POOL_REGS: the 2x2 max in registers, lane l ^ 1 has the pixel next to lane l's. Without: through LDS
+#ifndef POOL_REGS
+#define POOL_REGS 0
+#endif
+// WT_BASE: a staged layer's weights at a base per tile and a constant per step, which AMD's compiler reads all at once
+#ifndef WT_BASE
+#define WT_BASE 0
+#endif
+// LOAD4: scales and biases four at a time. One at a time AMD's compiler reads them in groups that wait for each other
+#ifndef LOAD4
+#define LOAD4 0
+#endif
+#if POOL_REGS && (!POOL || KSPLIT > 1 || !LOAD4)
+#error POOL_REGS needs POOL, KSPLIT 1 and LOAD4
+#endif
+#if LOAD4 && (RDNA3 || (POOL && !POOL_REGS))
+#error LOAD4 needs the RDNA4 layout, and POOL_REGS with POOL
+#endif
+// LANE_XOR: OUT_TEX's exchange by the wave's own lane index. AMD's compiler makes a trip through LDS of tid's
+#ifndef LANE_XOR
+#define LANE_XOR 0
+#endif
 #define VERT (POOL || UP)
 #define STAGE (IN_TEX || UP)
-#define USE_LDS (KSPLIT > 1 || POOL)
+#define USE_LDS (KSPLIT > 1 || (POOL && !POOL_REGS))
 // BY_BLOCK: the K loop goes over the channel blocks with the 9 taps unrolled (the same sums in another order), so an
 // offset is a few constants added to the unit's first one. A loop over single steps divides for each. Neither was timed on
 // Windows, see unet_configs in build.py for what was looked at. KSPLIT needs the steps, the layers on XeFG's textures
@@ -121,6 +144,19 @@ uint Requant(int s, uint oc)
 	const float f = float(s) * asfloat(Scale.Load(oc * 4)) + asfloat(Bias.Load(oc * 4));
 	return uint(clamp(int(f), LO, 127)) & 0xFF;
 }
+
+#if LOAD4
+// 4 output channels oc .. + 3 packed in a dword, from their sums
+uint Requant4(int4 s, uint oc)
+{
+	const int4 v = clamp(int4(float4(s) * asfloat(Scale.Load4(oc * 4)) + asfloat(Bias.Load4(oc * 4))), LO, 127) & 0xFF;
+	return v.x | (v.y << 8) | (v.z << 16) | (v.w << 24);
+}
+uint2 Requant8(uint s[8], uint oc)
+{
+	return uint2(Requant4(int4(s[0], s[1], s[2], s[3]), oc), Requant4(int4(s[4], s[5], s[6], s[7]), oc + 4));
+}
+#endif
 
 uint OutOffset(uint cb, uint x, uint y) { return ((cb * outHB + y + 1) * WP + x + 1) * 16; }
 uint InOffset(uint cb, uint bx, uint by) { return ((cb * inHB + by) * inWP + bx) * 16; }
@@ -223,7 +259,11 @@ uint4 Input(uint cb, int x, int y)
 #define TILE_OFF(m) ((m) * 256)
 #endif
 #else
+#if WT_BASE
+#define W_OFF(s_, n) (wtBase[n] + (s_) * 256)
+#else
 #define W_OFF(s_, n) ((((ng * NT + (n)) * TAPS + (s_) / CB) * CB + (s_) % CB) * 256 + lo)
+#endif
 // Input byte offset of K step s_ for tile m (the pixel tile's first pixel, tap shift applied; the halo makes
 // conv position x read buffer column x + dx)
 #define A_OFF(s_, m) (InOffset((s_) % CB, TILE_X(m) + K_DX(s_), TILE_Y(m) + K_DY(s_)) + loX)
@@ -328,6 +368,11 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 		b0X = b1X;
 	}
 #else
+#if WT_BASE
+	uint wtBase[NT];
+	[unroll] for (uint bn = 0; bn < NT; bn++)
+		wtBase[bn] = (ng * NT + bn) * (KSTEPS * 256) + lo;
+#endif
 	LOAD(b0, k0)
 	uint s = k0;
 	[loop] for (; s + 2 * BATCH <= k1; s += 2 * BATCH)
@@ -362,7 +407,24 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 #endif
 	const bool unitInside = unitAll < unitsX * rows;
 
-#if POOL
+#if POOL && POOL_REGS
+	// Lanes l and l ^ 1 have the 8 channels of two neighbouring conv pixels and after the max the same 8 sums: each stores
+	// 4 of them. No branch around the store, for the reason below
+	[unroll] for (uint n = 0; n < NT; n++)
+	{
+		const uint oc4 = (lane / 16) * 8 + (lane & 1) * 4, x = ux * 8 + (lane % 16) / 2;
+		int4 s;
+		[unroll] for (uint r = 0; r < 4; r++)
+		{
+			const int low = max(int(c[0][n].v[r]), int(c[1][n].v[r])), high = max(int(c[0][n].v[r + 4]), int(c[1][n].v[r + 4]));
+			const int lowMax = max(low, QuadReadAcrossX(low)), highMax = max(high, QuadReadAcrossX(high));
+			s[r] = lane & 1 ? highMax : lowMax;
+		}
+		const uint o = Requant4(s, (ng * NT + n) * 16 + oc4);
+		const bool inside = unitInside && x < outW && row < outH;
+		Out.Store(inside ? OutOffset(ng * NT + n, x, row) + oc4 : NB * outHB * WP * 16 + lane * 4, o);
+	}
+#elif POOL
 	// Lane: pooled pixel q = lane % 8 of the unit, channels (lane / 8) * 4 .. + 3 of oc tile n
 	[unroll] for (uint t = 0; t < (NT + KSPLIT - 1) / KSPLIT; t++)
 	{
@@ -392,13 +454,21 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 		int s8[8];
 		Channels8(c[m][0].v, s8);
 #endif
+#if LOAD4
+		o = Requant8(c[m][0].v, (lane / 16) * 8);
+#else
 		[unroll] for (uint r = 0; r < 8; r++)
 #if RDNA3
 			o[r / 4] |= Requant(s8[r], (lane / 16) * 8 + r) << (8 * (r % 4));
 #else
 			o[r / 4] |= Requant(int(c[m][0].v[r]), (lane / 16) * 8 + r) << (8 * (r % 4));
 #endif
+#endif
+#if LANE_XOR
+		const uint2 p = WaveReadLaneAt(o, WaveGetLaneIndex() ^ 16);
+#else
 		const uint2 p = WaveReadLaneAt(o, lane ^ 16);
+#endif
 		const uint x = TILE_X(m) + lane % 16, y = TILE_Y(m);
 		if (unitInside && x < outW && y < outH)
 			OutTex[uint2(x, y)] = lane < 16 ? uint4(o, p) : uint4(p, o);
@@ -438,8 +508,12 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 		const uint x = TILE_X(m) + lane % 16, y = TILE_Y(m);
 		const uint oc0 = (ng * NT + n) * 16 + (lane / 16) * 8;
 		uint2 o = 0;
+#if LOAD4
+		o = Requant8((uint[8])s8, oc0);
+#else
 		[unroll] for (uint r = 0; r < 8; r++)
 			o[r / 4] |= Requant(s8[r], oc0 + r) << (8 * (r % 4));
+#endif
 		// Every lane stores, the ones outside to scratch bytes after the tensor (a divergent store branch lets the
 		// compiler sink the AGS intrinsics' result reads into it)
 		const bool inside = unitInside && x < outW && y < outH && tile < MT * NT;

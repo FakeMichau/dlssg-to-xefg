@@ -54,6 +54,16 @@
 #define UNROLL 1
 #endif
 #define BATCHES (CBP / UNROLL)
+// The loop over the taps written out, for the kernels whose registers allow it: the weights of a tap are then loaded while
+// the ones before are used, instead of kept over the loop's jump in scalar registers that take turns
+#ifndef UNROLL_TAPS
+#define UNROLL_TAPS 0
+#endif
+// Whether the activations are kept from moving, see keep. RADV's code for RDNA2 has them as early without it with
+// UNROLL_TAPS and in In224's groups, and saves the instructions. Not in Stride2In32's, where they wait for their loads then
+#ifndef PIN
+#define PIN 1
+#endif
 #if TAPS % KSPLIT || CB % BSPLIT || CBP % UNROLL || WAVES % PARTS
 #error KSPLIT must divide the taps, BSPLIT the input blocks, UNROLL a part's, KSPLIT * BSPLIT the waves
 #endif
@@ -139,11 +149,17 @@ void main()
 	// whose only use is the next iteration after the loop's exit test, which comes after the dot products, and a use
 	// right after the load would wait for it there. The weights are left to the compiler: scalar registers are too few
 	// to double buffer them without it shuffling them around.
+#if PIN
 	const uint keep = W >> 31;
+#endif
 	uvec4 xA[UNROLL][PX], xB[UNROLL][PX];
 #define LOAD_X(b, tapOff, i) [[unroll]] for (uint u = 0; u < UNROLL; u++) [[unroll]] for (uint k = 0; k < PX; k++) \
 	x##b[u][k] = In[base[k] + (tapOff) + ((i) * UNROLL + u) * blockStride];
+#if PIN
 #define PIN_X(b) [[unroll]] for (uint u = 0; u < UNROLL; u++) [[unroll]] for (uint k = 0; k < PX; k++) x##b[u][k].x ^= keep;
+#else
+#define PIN_X(b)
+#endif
 #define DOTS(b, tap, i) [[unroll]] for (uint u = 0; u < UNROLL; u++) [[unroll]] for (uint j = 0; j < OC; j++) \
 	[[unroll]] for (uint d = 0; d < 4; d++) \
 	{ \
@@ -163,6 +179,9 @@ void main()
 
 	const uint tap0 = (part / BSPLIT) * (TAPS / KSPLIT), tap1 = tap0 + TAPS / KSPLIT;
 	LOAD_X(A, TAP_OFFSET(tap0), 0) PIN_X(A)
+#if UNROLL_TAPS
+	[[unroll]]
+#endif
 	for (uint tap = tap0; tap < tap1; tap++)
 	{
 		// The last tap loads its own first batch again

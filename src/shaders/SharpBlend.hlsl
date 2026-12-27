@@ -36,6 +36,8 @@
 // in both real frames goes over it in its place. What changes in its place, as a number, is as in the nearer real frame, since
 // both would make another number (XeFGUiMask.hlsl's Stays). What moves stays as the network made it. The idea and how the
 // interface is taken off what shows through it are from Valarck's fork.
+// COUNT 1: CLEAN that writes no picture but counts the quads with interface in reach, for the tab's test
+// GROUPED 1: see XeFGWarps.hlsli
 // BUFFER 1: for model 17, whose blend is a CM kernel that also has the network's last layer in it: that is a pass before this one
 // (XeFGLastLayer.hlsl), whose features are in a buffer. The head's weights are laid out for the CM kernel, and like the flows
 // have views HLSL can't read them by, so all of them come by their addresses. Only for an interpolated interface, UI mode 0
@@ -48,6 +50,9 @@
 #endif
 #ifndef CLEAN
 #define CLEAN 0
+#endif
+#ifndef COUNT
+#define COUNT 0
 #endif
 #ifndef BUFFER
 #define BUFFER 0
@@ -139,13 +144,19 @@ Texture2D<float4> ui : register(t13);
 Texture2D<float4> back : register(t14);
 #endif
 RWTexture2D<float4> output : register(u0);
+#if COUNT
+RWByteAddressBuffer counts : register(u3); // since ever: quads, and with interface in reach
+#define OUTPUT "UAV(u3), "
+#else
+#define OUTPUT "DescriptorTable(UAV(u0)), "
+#endif
 
 #define TABLE(r) "DescriptorTable(SRV(" #r ")), "
 #define SAMPLER "StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, " \
 	"addressV=TEXTURE_ADDRESS_CLAMP, addressW=TEXTURE_ADDRESS_CLAMP)"
 #if CLEAN
 #define RS "RootConstants(num32BitConstants=46, b0), " TABLE(t0) TABLE(t1) TABLE(t2) TABLE(t3) TABLE(t5) TABLE(t6) \
-	TABLE(t9) TABLE(t10) TABLE(t11) TABLE(t12) TABLE(t13) "DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), " SAMPLER
+	TABLE(t9) TABLE(t10) TABLE(t11) TABLE(t12) TABLE(t13) OUTPUT "UAV(u1), UAV(u2), " SAMPLER
 #elif BUFFER
 #define HEAD "UAV(u3), SRV(t9), SRV(t10), SRV(t11), " TABLE(t0) TABLE(t1) TABLE(t2) TABLE(t3) "DescriptorTable(UAV(u0)), "
 #if MAP
@@ -483,8 +494,17 @@ void main(uint3 id : SV_DispatchThreadID)
 	const float4 took = float4(at + toPrevious * picked * toOutput, at - picked * toOutput);
 	const float4 tookFlow = at.xyxy + flowScale * Flow(texelOf.x, texelOf.y);
 
+#if COUNT
+	const uint2 quads = (size + 1) / 2;
+	if (all(id.xy == 0))
+		counts.InterlockedAdd(0, quads.x * quads.y);
+#endif
 	[branch] if (!(UiNear(at) | UiNear(took.xy) | UiNear(took.zw) | UiNear(tookFlow.xy) | UiNear(tookFlow.zw)))
 		return;
+#if COUNT
+	counts.InterlockedAdd(4, 1);
+	return;
+#endif
 #endif
 	bool edge;
 	const float2 motion = Motion(corner, edge) * cellSize;

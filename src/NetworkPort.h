@@ -35,6 +35,16 @@ namespace NetworkPort
 	// flows aren't scaled. why: for the log
 	void ReplacementFailed(ID3D12Device* device, const char* why);
 
+	// The sets of dot product kernels for RDNA2 on RADV beside the ones for every GPU, with the same outputs to the bit. On an
+	// RX 6700M Fewer takes about 6% less time than Present, Tuned 1 to 3%
+	enum class KernelSet : uint32_t
+	{
+		Present,
+		Tuned, // other tiles, upsamples two bytes at a time and more of them inside the conv (shaders/PortDotRdna2.h)
+		Fewer, // these, and U-Net layers with fewer products, made from XeFG's weights (Products.h)
+	};
+	constexpr uint32_t KernelSets = 3;
+
 	// XeFG records into list between Begin and End on this thread; path: the wave matrices or dot products the port's
 	// kernels use, None records XeFG's own dispatches. time: the generated frame's interpolation time when it isn't one of those
 	// XeFG's 2X to 4X use, 0 when it is. XeFG's flow nets are only accurate at those, so for any other time they run
@@ -72,8 +82,59 @@ namespace NetworkPort
 		ID3D12Resource* newer = nullptr;
 		bool first = true; // of the pair's evaluations
 	};
+	//
+	// choice: what runs in the place of what always does, any real frame can have another. All give the same frames. A kernel that
+	// isn't there yet or can't be created leaves what always runs
+	struct Choice
+	{
+		KernelSet kernels = KernelSet::Present; // see DefaultKernels
+		// The AMD intrinsics' second set of kernels for RDNA4 (shaders/PortUNetAgsEarly.h), which nobody has timed
+		bool earlyLoads = false;
+		// The motion map, the stem and the blend with their reads asked for together, and none of Cleaner UI's passes but the check
+		// while the game's image is certain to be refused
+		bool newPasses = false;
+		bool countUi = false; // Cleaner UI counts for CountedQuads, a pass more
+		bool trial = false;   // only a test asks for this: see EndTrials
+
+		bool operator==(const Choice&) const = default;
+	};
 	void Begin(ID3D12GraphicsCommandList* list, WaveMatrix::Path path, float time, Pair pair = {}, bool paddedSplat = false,
-		bool sharp = false, bool motionMap = true, bool quarters = false, bool xefgUpsample = false, Bare bare = {});
+		bool sharp = false, bool motionMap = true, bool quarters = false, bool xefgUpsample = false, Bare bare = {}, Choice choice = {});
+
+	// Whether Choice::newPasses is known to be faster on the device's GPU: on AMD's RDNA2, RDNA3 and RDNA4. By 0.7 to 1.7% in six
+	// tests on an RX 6700M, an RX 6650 XT and an RX 7900 XT, and 1 to 2% on an RX 9070 XT
+	bool NewPasses(ID3D12Device* device);
+
+	// Of the frames with Choice::countUi, a few frames late and until EndTrials: 2x2 pixels of the output, and the ones with
+	// interface in reach, for which Cleaner UI blends the scene again. Not of frames whose image without interface was refused.
+	// All 0 without any
+	struct Quads
+	{
+		uint32_t all = 0;
+		uint32_t reached = 0;
+	};
+	Quads CountedQuads();
+
+	// There are sets beside Present on device for that path
+	bool HasKernelSets(ID3D12Device* device, WaveMatrix::Path path);
+	// The one that is known to be the fastest on the device's GPU
+	KernelSet DefaultKernels(ID3D12Device* device);
+	// The first Begin that asks for one has it made, on the worker. Then what each of its layers writes is compared with the
+	// present kernels' on the GPU, in three generated frames, and a kernel that couldn't be created or gives anything else is
+	// replaced by the present one. Until that is through Present runs, whatever Begin gets, and this is false. Only another size,
+	// device or set asked for is a reason to do it again. True while nobody asked
+	bool KernelSetsSettled();
+	// What that found: how many layers' outputs were alike, and which of them run on present kernels after all and why. Empty while
+	// nobody asked
+	std::string KernelSetsCheck();
+
+	// The test is over. With the next evaluation all goes that only trials asked for: kernels, the sets above, counters
+	void EndTrials();
+
+	// What kernels that couldn't be created on device were for, for the test's line. Lost: another one, not of the port's
+	std::string NotCreated(ID3D12Device* device);
+	void Lost(ID3D12Device* device, const char* what);
+
 	// Begin for XeFG's model 17, whose flow nets are Intel's CM kernels. flows: they run at 0.5 for every frame, the flows are
 	// scaled to time (the generated frame's, always given) and with a key shared like above. Returns the time XeFG has to
 	// be given for it, 0 where it has to run as it is. DLSSG_TO_XEFG_FLOW_TIME=0 turns this off too
@@ -111,6 +172,11 @@ namespace NetworkPort
 		RanScaled = 1u << 7, // flows of nets that ran at 0.5
 		RanShared = 1u << 8, // those of the pair's first evaluation, the nets were left out
 		RanQuarters = 1u << 9, // the splat and the map by quarters of a cell
+		RanTuned = 1u << 10, // kernels only KernelSet::Tuned has
+		RanFewer = 1u << 11, // and Fewer
+		RanEarly = 1u << 12, // kernels of Choice::earlyLoads
+		RanGrouped = 1u << 13, // the motion map and what goes by it with Choice::newPasses
+		RanGroupedInputs = 1u << 14, // and the inputs' lowering
 	};
 	uint32_t End();
 

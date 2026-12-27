@@ -3,7 +3,7 @@ the Vulkan SDK's), the Vulkan ones (PortCoop*.h, PortDot.h) glslang and spirv-op
 building the dll doesn't need any of them.
 
 build.py --extract <header> <folder> writes a header's blobs as files."""
-import os, re, subprocess, sys, tempfile
+import os, re, struct, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 here = os.path.dirname(os.path.abspath(__file__))
@@ -53,6 +53,27 @@ ags_tap_rows = {"In224Medium", "In224Large", "Stride2In32Small", "Stride2In32Med
 
 def with_batch(defines, batch):
     return re.sub(r"-DBATCH=\d+", f"-DBATCH={batch}", defines)
+
+
+# A second set of RDNA4's AMD intrinsics' kernels, for the tab's test: nothing says yet that Windows is faster with them. They
+# wait less for memory in the model of ags_tap_rows. With the first set's tiles and BATCH, and only where the path is at least
+# 30 cycles shorter at 100 and at 250 cycles per load, with no fewer waves in flight. The others are the first set's.
+# 4: scales, biases and params four at a time (LOAD4), r: the pooled layers' max in registers (POOL_REGS), w: base and constant
+# weight offsets (WT_BASE), x: layer 11's exchange by the lane index (LANE_XOR), see PortUNetConv.hlsl
+ags_early_defines = {"4": "LOAD4", "r": "POOL_REGS", "w": "WT_BASE", "x": "LANE_XOR"}
+ags_early_convs = {"Stride2In112Small", "Stride2In112Medium", "Stride2In32Large"}
+ags_early = ["4rw 4r - - 4 4 - - 4 - - 4x",
+             "4rw 4r - - 4 4 - 4 - 4 - 4x",
+             "4rw 4r - - - 4 4 4 - 4 4 4xw"]
+
+
+def early_convs():
+    """PortConvAgsEarly.h's kernels and, by the same names, the first set's where there is no other"""
+    convs = port_convs("Ags")
+    return ({f"PortConvAgsEarly{name}": convs[f"PortConvAgs{name}"] + " -DLOAD4=1" for name in sorted(ags_early_convs)},
+            ['#include "PortConvAgs.h"', ""] +
+            [f"inline constexpr auto& {name.replace('Ags', 'AgsEarly')} = {name};" for name in convs
+             if name.removeprefix("PortConvAgs") not in ags_early_convs] + [""])
 
 
 def port_convs(path, extra=""):
@@ -138,6 +159,23 @@ unet_dot_configs = {
          "o16w4P o16w2P o16w4O2P o16w4O2P o8p4w8B2O4P o16p4w4O2P o16p4w4O2P Fo32w4t16P o16p2w2P Fo16p2w4t16 o16p2w4P "
          "Fo16p2w4t32"],
 }
+# RDNA2's, on RADV, subgroups of 32: 1 to 3% less time per real frame on an RX 6700M. Valarck picked In224's and In64's on an
+# RX 6700M (dlssg-to-xefg-vlck, build_aco.py and build_networks.py), the U-Net's and In64's f are by RADV's code for RDNA2.
+# As dot_convs, then u UNROLL_TAPS, f without PIN
+dot_convs_rdna2 = {
+    "In224": ["16/1/3/3f", "8/1/3/3f", "16/1/6/3f"],
+    "Stride2In112": ["8/1/9/9", "8/1/9/9", "16/1/9/9"],
+    "In64": ["16/1/2/1uf", "16/1/2/1uf", "16/1/2/1uf"],
+    "Stride2In32": ["8/1/2/1", "8/1/2/1", "8/1/2/1"],
+}
+# {size class: {layer: config}} where they differ from unet_dot_configs[32], k PACKED. 7, and 11 at 1440p, are fused
+# where the others have a pass for the upsample: a pass costs about 50 us on an RX 6700M whatever it does. Both leave room for
+# 12 or 16 waves (80 and 64 vector registers)
+unet_dot_configs_rdna2 = {
+    0: {7: "Fo16w4O2t16Pk", 9: "Fo16w4t16Pk", 11: "Fo16p2w4t16Pk"},
+    1: {4: "o8w4O2P", 7: "Fo16w4O2t16Pk", 9: "Fo16w4t16Pk", 11: "Fo16p2w4t16Pk"},
+    2: {7: "Fo16w4O2t16Pk", 11: "Fo16p4w4t16Pk"},
+}
 # The DXIL kernels' (PortUNetConvDot.hlsl) picks where they differ, measured through vkd3d-proton on an RX 9070 XT
 # (dev/d3d12dot/unet_d3d12.py time): (subgroup size, size class, layer): config. 4K's layer 4 on wave32 takes 16.7 us
 # instead of the SPIR-V pick's 19.2
@@ -156,10 +194,12 @@ unet_configs["CoopRdna3"] = [
 ]
 
 
-def unet_convs(path, extra="", configs_of=None):
-    """The U-Net's kernels (one per distinct define set) and the table NetworkPort.cpp picks them from"""
+def unet_convs(path, extra="", configs_of=None, early=None):
+    """The U-Net's kernels (one per distinct define set) and the table NetworkPort.cpp picks them from. early: as
+    ags_early, a table of those kernels and of the first set's for the others"""
     variants, rows = {}, []
-    for configs in unet_configs[configs_of or path]:
+    first = {defines: name for name, defines in unet_convs(configs_of)[0].items()} if early else {}
+    for size, configs in enumerate(unet_configs[configs_of or path]):
         row = []
         for i, config in enumerate(configs.split()):
             fused = config.startswith("F")
@@ -169,10 +209,18 @@ def unet_convs(path, extra="", configs_of=None):
                        f"-DOUT_TEX={int(i == 11)} -DUP={int(fused)} -DSKIP_TEX={int(fused and i == 11)} -DLO={lo} "
                        f"{ags} -DMT={mt} -DNT={nt} -DWAVES={waves} -DKSPLIT=1 -DBATCH={batch}{extra}")
             defines += " -DPOOL_REGS=1" * ("r" in config) + " -DUNROLL_K=1" * ("u" in config)
-            name = next((n for n, d in variants.items() if d == defines), f"PortUNet{path}{len(variants)}")
-            variants[name] = defines
+            more = early[size].split()[i] if early else "-"
+            if early and more == "-":
+                name = first[defines]
+            else:
+                defines += "".join(f" -D{ags_early_defines[c]}=1" for c in more if c != "-")
+                name = next((n for n, d in variants.items() if d == defines), f"PortUNet{path}{len(variants)}")
+                variants[name] = defines
             row.append(f"{{ {name}, sizeof({name}), {mt}, {nt}, {waves}, {str(fused).lower()} }}")
         rows.append("	{ " + ", ".join(row) + " },")
+    if early:
+        return variants, ['#include "PortUNetAgs.h"', "", f"// PortUNet{configs_of}Layers with them",
+                          f"inline constexpr PortUNetVariant PortUNet{path}Layers[3][12] = {{"] + rows + ["};", ""]
     extra = ["#ifndef PORT_UNET_VARIANT", "#define PORT_UNET_VARIANT", "#include <cstddef>",
              "// A U-Net conv kernel and the defines its dispatch depends on",
              "struct PortUNetVariant { const uint8_t* blob; size_t size; uint32_t MT, NT, WAVES; bool fused; };",
@@ -200,8 +248,14 @@ headers = {
         "PortUNetUpQuad": "-DSKIP_TEX=0 -DQUAD=1", "PortUNetUpTexQuad": "-DSKIP_TEX=1 -DQUAD=1",
     }),
     "XeFGFlowUp.h": ("XeFGFlowUp.hlsl", "cs_6_6", {"XeFGFlowUp": ""}),
-    "XeFGMotionMap.h": ("XeFGMotionMap.hlsl", "cs_6_0", {"XeFGMotionMap": "", "XeFGMotionMapInverted": "-DINVERTED=1"}),
-    "XeFGStemMap.h": ("XeFGStemMap.hlsl", "cs_6_4", {"XeFGStemMap": "-DWHOLE=0", "XeFGStemMapWhole": "-DWHOLE=1"}),
+    # GROUPED: the image passes with their reads asked for together, for the same image (NetworkPort::NewPasses). dxc 1.10 gives
+    # the committed bytes of the image passes' headers, the AMD intrinsics' convs are dxc 1.9's
+    "XeFGMotionMap.h": ("XeFGMotionMap.hlsl", "cs_6_0", {
+        "XeFGMotionMap": "", "XeFGMotionMapInverted": "-DINVERTED=1",
+        "XeFGMotionMapGrouped": "-DGROUPED=1", "XeFGMotionMapInvertedGrouped": "-DINVERTED=1 -DGROUPED=1"}),
+    "XeFGStemMap.h": ("XeFGStemMap.hlsl", "cs_6_4", {
+        "XeFGStemMap": "-DWHOLE=0", "XeFGStemMapWhole": "-DWHOLE=1",
+        "XeFGStemMapGrouped": "-DWHOLE=0 -DGROUPED=1", "XeFGStemMapWholeGrouped": "-DWHOLE=1 -DGROUPED=1"}),
     "SharpBlend.h": ("SharpBlend.hlsl", "cs_6_4", {
         "SharpBlend": "-DHALF=0", "SharpBlendHalf": "-DHALF=1 -enable-16bit-types",
         "SharpBlendMap": "-DHALF=0 -DMAP=1", "SharpBlendMapHalf": "-DHALF=1 -DMAP=1 -enable-16bit-types",
@@ -209,10 +263,16 @@ headers = {
         "SharpBlendMapWholeHalf": "-DHALF=1 -DMAP=1 -DWHOLE=1 -enable-16bit-types",
         "SharpBlendClean": "-DHALF=0 -DMAP=1 -DWHOLE=1 -DCLEAN=1",
         "SharpBlendCleanHalf": "-DHALF=1 -DMAP=1 -DWHOLE=1 -DCLEAN=1 -enable-16bit-types",
+        "SharpBlendMapGrouped": "-DHALF=0 -DMAP=1 -DGROUPED=1",
+        "SharpBlendMapHalfGrouped": "-DHALF=1 -DMAP=1 -DGROUPED=1 -enable-16bit-types",
+        "SharpBlendMapWholeGrouped": "-DHALF=0 -DMAP=1 -DWHOLE=1 -DGROUPED=1",
+        "SharpBlendMapWholeHalfGrouped": "-DHALF=1 -DMAP=1 -DWHOLE=1 -DGROUPED=1 -enable-16bit-types",
+        "SharpBlendCount": "-DHALF=0 -DMAP=1 -DWHOLE=1 -DCLEAN=1 -DCOUNT=1",
     }),
     "XeFGUiMask.h": ("XeFGUiMask.hlsl", "cs_6_0", {
         "XeFGUiMask": "-DPASS=0", "XeFGUiMaskCheck": "-DPASS=1", "XeFGUiMaskStays": "-DPASS=2", "XeFGUiMaskNear": "-DPASS=3"}),
-    "HalfInputs.h": ("HalfInputs.hlsl", "cs_6_0", {"HalfInputs": "", "HalfInputsUint": "-DUINT=1"}),
+    "HalfInputs.h": ("HalfInputs.hlsl", "cs_6_0", {
+        "HalfInputs": "", "HalfInputsUint": "-DUINT=1", "HalfInputsGrouped": "-DGROUPED=1", "HalfInputsUintGrouped": "-DUINT=1 -DGROUPED=1"}),
     "HdrConvert.h": ("HdrConvert.hlsl", "cs_6_0", {"HdrConvert": ""}),
     "XeFGSplatPadded.h": ("XeFGSplatPadded.hlsl", "cs_6_0", {"XeFGSplatPadded": ""}),
     "XeFGSplatPaddedInverted.h": ("XeFGSplatPadded.hlsl", "cs_6_0", {"XeFGSplatPaddedInverted": "-DINVERTED=1"}),
@@ -234,6 +294,8 @@ headers = {
         "SharpBlend17MapWholeHalf": "-DHALF=1 -DBUFFER=1 -DMAP=1 -DWHOLE=1 -enable-16bit-types",
     }),
     "PortUNetAgs.h": ("PortUNetConv.hlsl", "cs_6_6", *unet_convs("Ags")),
+    "PortConvAgsEarly.h": ("PortConv.hlsl", "cs_6_6", *early_convs()),
+    "PortUNetAgsEarly.h": ("PortUNetConv.hlsl", "cs_6_6", *unet_convs("AgsEarly", configs_of="Ags", early=ags_early)),
 }
 for layout, defines in rdna3_defines.items():
     headers.update({
@@ -379,6 +441,17 @@ def coop_header(layout=""):
     write_header(f"PortCoop{layout}.h", out)
 
 
+def dot_conv_pick(layer, config, lanes):
+    """A layer of dot_layers' config of dot_convs -> its kernel's defines and the rest of its PortDotConv"""
+    numbers, flags = re.fullmatch(r"([\d/]+)(.*)", config).groups()
+    oc, px, waves, ksplit = map(int, numbers.split("/"))
+    cin, cout, stride = dot_layers[layer]
+    defines = (f"-DCIN={cin} -DCOUT={cout} -DSTRIDE={stride} -DLANES={lanes} -DOC={oc} -DPX={px} "
+               f"-DWAVES={waves} -DKSPLIT={ksplit}")
+    defines += " -DUNROLL_TAPS=1" * ("u" in flags) + " -DPIN=0" * ("f" in flags)
+    return defines, f"{oc}, {px}, {lanes}, {waves}, {ksplit}"
+
+
 def unet_dot_pick(i, config, lanes):
     """U-Net layer i's config of unet_dot_configs -> its kernel's defines and the rest of its PortUNetDotVariant"""
     c = {k: int(v) for k, v in re.findall(r"([opwBOt])(\d+)", config)}
@@ -389,13 +462,16 @@ def unet_dot_pick(i, config, lanes):
     d = {"CIN": cin, "COUT": cout, "POOL": int(kind == "pool"), "IN_TEX": int(i == 0), "OUT_TEX": int(i == 11),
          "UP": int(fused), "SKIP_TEX": int(fused and i == 11), "LO": lo, "LANES": lanes, "OC": oc, "PX": px,
          "WAVES": waves, "BSPLIT": bsplit, "OSPLIT": osplit, "PATCH": int(patch), "TW": tw}
+    if "k" in config:
+        d["PACKED"] = 1
     return d, f"{oc}, {px}, {lanes}, {waves}, {osplit}, {bsplit}, {tw}, {str(patch).lower()}, {str(fused).lower()}"
 
 
 def dot_header():
     """PortDot.h: the port's 3x3 convs and U-Net convs on int8 dot products for D3D12OnVk as SPIR-V, written against
     the cooperative matrix kernels' root signatures (PortCoop.h's), and the tables NetworkPort.cpp dispatches them by:
-    per kernel the defines its group count depends on, LANES being the subgroup size its pipeline needs"""
+    per kernel the defines its group count depends on, LANES being the subgroup size its pipeline needs.
+    PortDotRdna2.h: the same tables for RDNA2, with the kernels that PortDot.h doesn't have"""
     coop = open(os.path.join(here, "PortCoop.h")).read()
     signature = lambda rs: re.search(rf"// {re.escape(rs)}\ninline constexpr uint8_t (\w+)\[\]", coop).group(1)
     out = ["// Generated by build.py from PortConvDot.comp and PortUNetConvDot.comp, don't edit", "#pragma once",
@@ -423,36 +499,51 @@ def dot_header():
         compiled[comp, defines] = name
         return name
 
+    def conv_row(layer, configs, lanes, prefix):
+        row = []
+        for size, config in zip(port_configs, configs):
+            defines, entry = dot_conv_pick(layer, config, lanes)
+            name = kernel("PortConvDot.comp", defines, lanes, f"{prefix}{layer}{size}",
+                          "RootConstants(num32BitConstants=12, b0), UAV(u1), SRV(t1), SRV(t2), UAV(u0)")
+            row.append(f"{{ {name}, sizeof({name}), {entry} }}")
+        return row
+
+    def unet_row(configs, lanes, prefix):
+        row = []
+        for i, config in enumerate(configs):
+            d, entry = unet_dot_pick(i, config, lanes)
+            defines = " ".join(f"-D{k}={v}" for k, v in d.items())
+            # Without spirv-opt: it runs out of memory (over 8 GB) on the PATCH variants, and the driver
+            # unrolls the loops itself, so the others' code is no better with it
+            unet_names = [n for (comp, _), n in compiled.items() if comp == "PortUNetConvDot.comp"]
+            name = kernel("PortUNetConvDot.comp", defines, lanes, f"{prefix}_{len(unet_names)}",
+                          unet_rs({k: str(v) for k, v in d.items()}), optimize=False)
+            row.append(f"{{ {name}, sizeof({name}), {entry} }}")
+        return row
+
     convs, unet = [], []
     with tempfile.TemporaryDirectory() as tmp:
         for lanes, wave in ((32, 0), (64, 1)):
             rows = []
-            for layer, (cin, cout, stride) in dot_layers.items():
-                row = []
-                for size, config in zip(port_configs, dot_convs[layer][wave]):
-                    oc, px, waves, ksplit = map(int, config.split("/"))
-                    defines = (f"-DCIN={cin} -DCOUT={cout} -DSTRIDE={stride} -DLANES={lanes} -DOC={oc} -DPX={px} "
-                               f"-DWAVES={waves} -DKSPLIT={ksplit}")
-                    name = kernel("PortConvDot.comp", defines, lanes, f"PortConvDot{lanes}{layer}{size}",
-                                  "RootConstants(num32BitConstants=12, b0), UAV(u1), SRV(t1), SRV(t2), UAV(u0)")
-                    row.append(f"{{ {name}, sizeof({name}), {oc}, {px}, {lanes}, {waves}, {ksplit} }}")
-                rows.append("\t\t{ " + ", ".join(row) + " },")
+            for layer in dot_layers:
+                rows.append("\t\t{ " + ", ".join(conv_row(layer, dot_convs[layer][wave], lanes, f"PortConvDot{lanes}")) + " },")
             convs += ["\t{"] + rows + ["\t},"]
 
             rows = []
             for configs in unet_dot_configs[lanes]:
-                row = []
-                for i, config in enumerate(configs.split()):
-                    d, entry = unet_dot_pick(i, config, lanes)
-                    defines = " ".join(f"-D{k}={v}" for k, v in d.items())
-                    # Without spirv-opt: it runs out of memory (over 8 GB) on the PATCH variants, and the driver
-                    # unrolls the loops itself, so the others' code is no better with it
-                    unet_names = [n for (comp, _), n in compiled.items() if comp == "PortUNetConvDot.comp"]
-                    name = kernel("PortUNetConvDot.comp", defines, lanes, f"PortUNetDot{lanes}_{len(unet_names)}",
-                                  unet_rs({k: str(v) for k, v in d.items()}), optimize=False)
-                    row.append(f"{{ {name}, sizeof({name}), {entry} }}")
-                rows.append("\t\t{ " + ", ".join(row) + " },")
+                rows.append("\t\t{ " + ", ".join(unet_row(configs.split(), lanes, f"PortUNetDot{lanes}")) + " },")
             unet += ["\t{"] + rows + ["\t},"]
+        base, out, base_kernels, kernels = out, [], kernels, []
+        convs_rdna2 = ["\t{ " + ", ".join(conv_row(layer, dot_convs_rdna2[layer], 32, "PortConvDotRdna2")) + " },"
+                       for layer in dot_layers]
+        unet_rdna2 = []
+        for size, configs in enumerate(unet_dot_configs[32]):
+            picks = [unet_dot_configs_rdna2[size].get(i, config) for i, config in enumerate(configs.split())]
+            unet_rdna2.append("\t{ " + ", ".join(unet_row(picks, 32, "PortUNetDotRdna2")) + " },")
+        up_rs = "RootConstants(num32BitConstants=12, b0), UAV(u1), UAV(u2), UAV(u0)"
+        kernel("PortUNetUp.comp", "-DSKIP_TEX=0 -DPACKED=1", 0, "PortUNetUpPacked", up_rs)
+        kernel("PortUNetUp.comp", "-DSKIP_TEX=1 -DPACKED=1", 0, "PortUNetUpTexPacked", up_rs + ", DescriptorTable(SRV(t2))")
+        rdna2, out, rdna2_kernels, kernels = out, base, kernels, base_kernels
     out += ["// A kernel's root signature", "inline constexpr PortCoopKernel PortDotKernels[] = {"]
     out += [f"\t{{ {name}, {rs}, sizeof({rs}) }}," for name, rs in kernels]
     out += ["};", "", "// A 3x3 conv kernel on dot products and the defines its dispatch depends on, LANES its subgroup size",
@@ -466,6 +557,97 @@ def dot_header():
             "// [subgroups of 32, of 64][1080p, 1440p, 4K][layer]",
             "inline constexpr PortUNetDotVariant PortUNetDotLayers[2][3][12] = {"] + unet + ["};", ""]
     write_header("PortDot.h", out)
+    out = ["// Generated by build.py from PortConvDot.comp, PortUNetConvDot.comp and PortUNetUp.comp, don't edit",
+           "#pragma once", '#include "PortDot.h"', ""] + rdna2
+    out += ["// A kernel's root signature", "inline constexpr PortCoopKernel PortDotRdna2Kernels[] = {"]
+    out += [f"\t{{ {name}, {rs}, sizeof({rs}) }}," for name, rs in rdna2_kernels]
+    out += ["};", "", "// As PortDotConvs[0] and PortUNetDotLayers[0], for RDNA2 on RADV",
+            "inline constexpr PortDotConv PortDotRdna2Convs[4][3] = {"] + convs_rdna2 + ["};", "",
+            "inline constexpr PortUNetDotVariant PortUNetDotRdna2Layers[3][12] = {"] + unet_rdna2 + ["};", ""]
+    write_header("PortDotRdna2.h", out)
+
+
+def hash_header():
+    """PortTensorHash.h: the comparison of what the kernel sets write (NetworkPort.cpp's CompareSets)"""
+    coop = open(os.path.join(here, "PortCoop.h")).read()
+    out, kernels = ["// Generated by build.py from PortTensorHash.comp, don't edit", "#pragma once", '#include "PortCoop.h"', ""], []
+    for name, tex, rs in (("PortTensorHash", 0, "RootConstants(num32BitConstants=12, b0), UAV(u1), UAV(u2), UAV(u0)"),
+                          ("PortTextureHash", 1, unet_rs({"IN_TEX": "0", "SKIP_TEX": "0", "UP": "0", "OUT_TEX": "1"}))):
+        with tempfile.TemporaryDirectory() as tmp:
+            spv = os.path.join(tmp, "a.spv")
+            subprocess.run(["glslang", "-V", "--quiet", "--target-env", "vulkan1.3", "-g0", f"-DTEX={tex}", "-o", spv,
+                            os.path.join(here, "PortTensorHash.comp")], check=True)
+            subprocess.run(["spirv-opt", "-O", spv, "-o", spv], check=True)
+            out += array(name, open(spv, "rb").read(), None, True)
+        kernels.append((name, re.search(rf"// {re.escape(rs)}\ninline constexpr uint8_t (\w+)\[\]", coop).group(1)))
+    out += ["inline constexpr PortCoopKernel PortTensorHashKernels[] = {"]
+    out += [f"\t{{ {name}, {rs}, sizeof({rs}) }}," for name, rs in kernels] + ["};", ""]
+    write_header("PortTensorHash.h", out)
+
+
+# The U-Net's layers with fewer products (PortUNetProducts.comp): layer: threads, pixels tall per thread, what a pooled thread's
+# two rows (or a strip's) are to the driver, 1 one after another, for speed, or 2 a loop, for fewer registers. The fork's picks for
+# RADV, "measured on Navi 22" by its author, without figures
+product_layers = {0: (32, 1, 1), 1: (32, 1, 1), 2: (32, 1, 2), 7: (128, 1, 1), 9: (64, 2, 2), 10: (64, 2, 1), 11: (128, 2, 1)}
+
+
+def product_template(i):
+    """Layer i's kernel with a made up weight for every product, where Products.h puts XeFG's. From Valarck's fork,
+    build_unet_products.py"""
+    cin, cout, kind, lo = unet_layers[i]
+    threads, tall, control = product_layers[i]
+    sums = ["LESS(a0[{w}], a2[{w}])", "LESS(a1[{w}], a3[{w}])", "PLUS(a1[{w}], a2[{w}])", "LESS(a2[{w}], a1[{w}])"]
+    code, mark = [], 0x5E000000  # Products.h's Mark
+    for b in range(cin // 16):
+        for t in range(3):
+            code += ["{"] + [f"INPUT({k}, {t}, {b})" for k in range(4)]
+            for m in range(4):
+                for w in range(4):
+                    code.append(f"{{ const int x = {sums[m].format(w=w)};"
+                                + "".join(f" ADD({m}, {j}, {mark + j})" for j in range(16)) + " }")
+                    mark += 16
+            code.append("}")
+    defines = dict(CIN=cin, POOL=int(kind == "pool"), UP=int(kind == "up"), IN_TEX=int(i == 0), OUT_TEX=int(i == 11), LO=lo,
+                   PH=tall, THREADS=threads)
+    with tempfile.TemporaryDirectory() as tmp:
+        source, spv = os.path.join(tmp, "a.comp"), os.path.join(tmp, "a.spv")
+        open(source, "w").write(open(os.path.join(here, "PortUNetProducts.comp")).read().replace("//PRODUCTS", "\n".join(code)))
+        subprocess.run(["glslang", "-V", "--quiet", "--target-env", "vulkan1.3", "-g0"]
+                       + [f"-D{k}={v}" for k, v in defines.items()] + ["-o", spv, source], check=True)
+        # Every sum one instruction after another, which Products.h goes by. The rows' loop stays
+        subprocess.run(["spirv-opt", "--target-env=vulkan1.3", "--strip-debug", "--inline-entry-points-exhaustive", "--loop-unroll",
+                        "--scalar-replacement=0", "--ssa-rewrite", "-O", spv, "-o", spv], check=True)
+        data = open(spv, "rb").read()
+        words, at, found = list(struct.unpack(f"<{len(data) // 4}I", data)), 5, 0
+        while at < len(words):
+            if words[at] & 0xFFFF == 246 and words[at + 3] == 2:  # OpLoopMerge, the loop that asked to stay
+                words[at + 3], found = control, found + 1
+            at += words[at] >> 16
+        assert found == 1, found
+        open(spv, "wb").write(struct.pack(f"<{len(words)}I", *words))
+        subprocess.run(["spirv-val", "--target-env", "vulkan1.3", spv], check=True)
+    return words
+
+
+def products_header():
+    """PortUNetProducts.h: the templates and what NetworkPort.cpp dispatches them by"""
+    coop = open(os.path.join(here, "PortCoop.h")).read()
+    out = ["// Generated by build.py from PortUNetProducts.comp, don't edit", "#pragma once", "#include <cstdint>", "#include <span>",
+           '#include "PortCoop.h"', ""]
+    entries = []
+    for i, (threads, tall, _) in product_layers.items():
+        cin, cout, kind, _ = unet_layers[i]
+        words = product_template(i)
+        out += [f"inline constexpr uint32_t PortUNetProducts{i}[] = {{"]
+        out += ["\t" + ",".join(map(str, words[k:k + 24])) + "," for k in range(0, len(words), 24)] + ["};", ""]
+        rs = unet_rs({"IN_TEX": str(int(i == 0)), "SKIP_TEX": str(int(i == 11)), "UP": str(int(kind == "up")), "OUT_TEX": str(int(i == 11))})
+        signature = re.search(rf"// {re.escape(rs)}\ninline constexpr uint8_t (\w+)\[\]", coop).group(1)
+        wide, high = (32, threads // 16 * tall) if kind == "up" else (8 if kind == "pool" else 16, threads // 8 * tall)
+        entries.append(f"\t{{ {i}, {cin}, {cout}, {wide}, {high}, PortUNetProducts{i}, {signature} }},")
+    out += ["// wide, tall: the output pixels of a group", "struct PortUNetProduct", "{", "\tuint32_t layer, cin, cout, wide, tall;",
+            "\tstd::span<const uint32_t> code;", "\tstd::span<const uint8_t> rootSignature;", "};",
+            "inline constexpr PortUNetProduct PortUNetProducts[] = {"] + entries + ["};", ""]
+    write_header("PortUNetProducts.h", out)
 
 
 def dxil(target, hlsl, defines):
@@ -540,10 +722,14 @@ for layout in coop_layouts:
     if not only or f"PortCoop{layout}.h" in only:
         coop_header(layout)
 # PortDot.h names PortCoop.h's root signatures, whose numbers follow PortCoop.h's kernels
-if not only or "PortDot.h" in only or "PortCoop.h" in only:
+if not only or {"PortDot.h", "PortDotRdna2.h", "PortCoop.h"} & set(only):
     dot_header()
+if not only or "PortTensorHash.h" in only:
+    hash_header()
 if not only or "PortDotDxil.h" in only:
     dot_dxil_header()
+if not only or "PortUNetProducts.h" in only or "PortCoop.h" in only:
+    products_header()
 for header, (hlsl, target, variants, *extra) in headers.items():
     if only and header not in only:
         continue

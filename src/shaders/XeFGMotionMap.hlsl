@@ -7,9 +7,14 @@
 // optical warp in composition).
 //
 // For motion vectors and depth smaller than the output. INVERTED 1: depth 1 is near
+// GROUPED 1: the same map with one cell a thread instead of four, and the depths that stand for holes read together: a wait for
+// each costs more than the reads
 
 #ifndef INVERTED
 #define INVERTED 0
+#endif
+#ifndef GROUPED
+#define GROUPED 0
 #endif
 
 #include "XeFGStemConstants.hlsli"
@@ -57,6 +62,12 @@ int2 Pick(int2 cell, uint center, uint4 around)
 	{
 		const int2 from = depthBase, to = depthBase + vectorSize - 1;
 		const int2 lower = clamp(cell + depthBase - 1, from, to), upper = clamp(cell + depthBase + 1, from, to);
+#if GROUPED
+		const float own = HoleDepth(cell + depthBase);
+		const float4 holes = float4(HoleDepth(lower), HoleDepth(int2(upper.x, lower.y)), HoleDepth(int2(lower.x, upper.y)), HoleDepth(upper));
+		here = center == 0 ? own : here;
+		there = select(around == 0, holes, there);
+#else
 		if (center == 0)
 			here = HoleDepth(cell + depthBase);
 		if (around.x == 0)
@@ -67,6 +78,7 @@ int2 Pick(int2 cell, uint center, uint4 around)
 			there.z = HoleDepth(int2(lower.x, upper.y));
 		if (around.w == 0)
 			there.w = HoleDepth(upper);
+#endif
 	}
 
 	const float top = max(-there.x, -there.y), bottom = max(-there.z, -there.w);
@@ -74,8 +86,10 @@ int2 Pick(int2 cell, uint center, uint4 around)
 	return max(top, bottom) > -here ? to : 0;
 }
 
+#define WIDE (GROUPED ? 1 : 2) // cells a thread has, per axis
+
 [RootSignature(RS)]
-[numthreads(8, 8, 1)]
+[numthreads(16 / WIDE, 16 / WIDE, 1)]
 void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint index : SV_GroupIndex)
 {
 	const int2 first = int2(group.xy) * Cells - 1, origin = first - 1;
@@ -105,10 +119,9 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint index :
 
 	GroupMemoryBarrierWithGroupSync();
 
-	// 2x2 cells a thread
-	[unroll] for (i = 0; i < 4; i++)
+	[unroll] for (i = 0; i < WIDE * WIDE; i++)
 	{
-		const int2 cell = first + int2(local.xy) * 2 + int2(i & 1, i >> 1), in0 = cell - origin;
+		const int2 cell = first + int2(local.xy) * WIDE + int2(i & 1, i >> 1), in0 = cell - origin;
 
 		if (any(cell > vectorSize))
 			continue;

@@ -3,10 +3,17 @@
 // (SharpBlend.hlsl's MAP).
 //
 // WHOLE 1: the two frames are all of their textures, the sampler clamps
+// GROUPED 1: the reads of the flow and of the quarters are asked for together, with the same result. One that waits for a branch
+// costs a trip to memory of its own, and nearly every wave has a quad that takes the branch. AMD's D3D12 compiler moves a read
+// down into the branch that uses it, so it also has to be needed before
 //
 // The shader declares before it: previous, next, flows, vectors, dither, map, linearClamp and the stem's constants
 
 #include "XeFGMotionMap.hlsli"
+
+#ifndef GROUPED
+#define GROUPED 0
+#endif
 
 static const float Inside = 0.500100017; // of the frame's border, for a bilinear sample
 
@@ -33,6 +40,14 @@ FlowQuad FlowOf(uint2 corner)
 	const bool2 crosses = uint2(floor(at1)) != cell0;
 	const uint3 xs = min(cell0.x + uint3(0, 1, 2), flowSize.x - 1), ys = min(cell0.y + uint3(0, 1, 2), flowSize.y - 1);
 	float4 flow[3][3];
+#if GROUPED
+	// Those that no pixel of the quad takes too
+	uint2 texels[9];
+	[unroll] for (uint t = 0; t < 9; t++)
+		texels[t] = flows.Load2((flowWidth * ys[t / 3] + xs[t % 3]) << 3);
+	[unroll] for (uint n = 0; n < 9; n++)
+		flow[n / 3][n % 3] = float4(f16tof32(texels[n].x), f16tof32(texels[n].x >> 16), f16tof32(texels[n].y), f16tof32(texels[n].y >> 16));
+#else
 	flow[0][0] = Flow(xs.x, ys.x);
 	flow[0][1] = Flow(xs.y, ys.x);
 	flow[1][0] = Flow(xs.x, ys.y);
@@ -53,6 +68,7 @@ FlowQuad FlowOf(uint2 corner)
 
 	[branch] if (all(crosses))
 		flow[2][2] = Flow(xs.z, ys.z);
+#endif
 
 	FlowQuad quad;
 	quad.flow = flow;
@@ -171,9 +187,20 @@ uint Picked(uint2 corner, out float2 motions[4])
 	// The constants' sameSize bit 1: quarters of a cell can have a vector of their own (XeFGMotionMap.hlsl)
 	[branch] if (sameSize & 2)
 	{
+#if GROUPED
+		uint2 splits[4];
+		[unroll] for (i = 0; i < 4; i++)
+			splits[i] = map.Load2((4 * MapPlane() + 2 * at[i]) << 2);
+
+		[branch] if ((splits[0].x | splits[1].x | splits[2].x | splits[3].x) & 15)
+#endif
 		[unroll] for (i = 0; i < 4; i++)
 		{
+#if GROUPED
+			const uint2 split = splits[i];
+#else
 			const uint2 split = map.Load2((4 * MapPlane() + 2 * at[i]) << 2);
+#endif
 
 			[branch] if (split.x & 15)
 			{

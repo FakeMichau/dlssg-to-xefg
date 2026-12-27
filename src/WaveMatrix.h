@@ -14,6 +14,9 @@
 // dot products (Shader Model 6.6), see Support::dots
 namespace WaveMatrix
 {
+	// AMD's RDNA2 GPUs by PCI device id
+	bool IsRdna2(uint32_t device);
+
 	enum class Path : int32_t
 	{
 		None, // XeFG's own shaders

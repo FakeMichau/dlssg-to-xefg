@@ -10,7 +10,9 @@ on AMD, Intel and older Nvidia cards. Inspired by Nukem9's [dlssg-to-fsr3](https
 - Optional tweaks for all GPUs: sharper motion, a cleaner UI and lower res MVs/depth (read about them below).
 - RDNA3 and RDNA4 get the biggest boost thanks to reimplementing some shaders on INT8 matrices (WMMA on DX12, cooperative
   matrices on Vulkan) and optimizing the kernels to take advantage of that.
-- RDNA2 runs those kernels on INT8 dot products instead, on DX12 and on Vulkan with RADV.
+- RDNA2 runs those kernels on INT8 dot products instead, on DX12 and on Vulkan with RADV. With RADV seven of
+  the U-Net's twelve layers take kernels with fewer products, which are Valarck's, from a
+  [fork](https://github.com/Valarck82/xefg-FakeMichau-tuned-by-Valarck) of this mod: about 6% less GPU time on an RX 6700M.
 - Nvidia RTX cards run them as CUDA kernels on their tensor cores, on DX12 and Vulkan with any driver, vkd3d-proton
   included.
 - vkd3d-proton doesn't expose INT8 WMMA, so on RADV XeFG runs on vkd3d-proton's Vulkan device through its
@@ -71,7 +73,7 @@ OptiScaler's menu, which writes it to `OptiScaler.ini`. The tab reminds you whil
     it costs about 11% (Arc B580).
   - Cleaner UI, only for model `18`: removes the faint copies of the UI that move along with the scene in fake frames, while
     the UI stays interpolated, and numbers that change are never a mix of two. Only in games that give a HUD-less image, and
-    only with motion vectors smaller than the output, which in many games takes **Performance tweaks**. 10-18% more GPU time
+    only with motion vectors smaller than the output, which in many games takes **Performance tweaks**. 10-20% more GPU time
     where it runs. It turns itself off while that image is wrong or a menu covers the screen, the tooltip and the log say so.
 - **Performance tweaks** (on):
   - Lower res MVs and depth: half the output resolution, where the game upscales by less than 2x (up to 1.9x). Where the game
@@ -79,9 +81,8 @@ OptiScaler's menu, which writes it to `OptiScaler.ini`. The tab reminds you whil
     things are a little less accurate. Turned off they keep the game's size, which takes 10-30% more GPU time on an RX 9070 XT
     where that is the output's and 5-10% where the game upscales.
   - Motion map: motion is looked up once per motion vector instead of once per pixel, the image stays the same but for
-    rounding. 10-16% faster on RDNA4 and RDNA3 cards, 26% on a GTX 1080, 4-5% on an Arc B580, not measured on others. Needs
-    **Quality tweaks**,
-    and motion vectors smaller than the output.
+    rounding. 10-17% faster on RDNA4 and RDNA3 cards, 15-25% on RDNA2, 26% on a GTX 1080, 4-5% on an Arc B580, not measured on
+    others. Needs **Quality tweaks**, and motion vectors smaller than the output.
 - **UI interpolation** (on): turn it off if UI glitching is distracting to you. Only available in games that give a
   HUD-less image.
 - **Run on vkd3d-proton's Vulkan device** (on): Linux only, shows up where XeFG can run there. Leave it on.
@@ -92,13 +93,23 @@ objects that left the screen between the two real frames may show artifacts.
 ## Please test
 
 Nearly all of this was only measured on an RX 9070 XT. **Run test** at the end of the tab measures it on your GPU: press it,
-close the menu and play on for half a minute, in a scene that stays about the same. It switches parts of the mod off and on
-every few frames, so the image may change a little, times the GPU, and gives you one line to copy. Your settings stay as they
-are.
+close the menu and play on, in a scene that stays about the same. The tab says how long it still takes, usually a bit over a
+minute. The test switches parts of the mod off and on every few frames, so the image may change a little, times the GPU, and
+gives you two lines to copy. Your settings stay as they are.
 
-Please post that line with the game's name in an [issue](https://github.com/FakeMichau/dlssg-to-xefg/issues) or on Discord. The
-numbers decide what gets turned on for GPUs like yours. In it, `XeFG alone` is Intel's XeFG without anything of this mod, and a
-plus means that much slower than your settings.
+Please post both lines with the game's name in an [issue](https://github.com/FakeMichau/dlssg-to-xefg/issues) or on Discord.
+The numbers decide what gets turned on for GPUs like yours.
+
+- The first line compares. `XeFG alone` is Intel's XeFG without anything of this mod, and a plus means that much slower than your
+  settings. Some of the rows are newer ways to do the same work that are off until someone measured them on such a GPU: `early
+  loads` (RX 9000 on Windows) and `new passes` (Nvidia, Intel and AMD before RDNA2). Where the newer way is on already the row
+  is what it replaced: `old passes` (RDNA2, RDNA3 and RDNA4), `old kernels` and the step between, `RDNA2 kernels` (RDNA2 on
+  Linux). Rows that wouldn't change anything on your GPU or in your game are left out, and `not created` names what your driver
+  didn't take.
+- The second line says where the time of a fake frame goes with your settings. It's measured at the end with a time stamp around
+  every pass, which costs a little itself, so its sum is above the first line's time. On model `17` there is none.
+
+If a setting changes or the game stops generating frames, the test stops too. Run it again then.
 
 To play a whole session on plain XeFG as a baseline, set the environment variable `DLSSG_TO_XEFG_STOCK=1`, on Linux in Steam's
 launch options as `DLSSG_TO_XEFG_STOCK=1 %command%`. It turns everything of this mod's own off, whatever is saved, and the tab

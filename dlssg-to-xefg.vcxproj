@@ -31,7 +31,7 @@
     <OutDir>$(SolutionDir)bin\$(Configuration)\</OutDir>
     <IntDir>$(SolutionDir)obj\$(Configuration)\</IntDir>
     <DxilSpirvBuild>$(SolutionDir)obj\dxil-spirv</DxilSpirvBuild>
-    <!-- src\Build.h: a release's number and commit, given by .github/workflows/release.yml -->
+    <!-- src\Build.cpp: a release's number and commit, given by .github/workflows/release.yml, or what dev/linux/build.sh says -->
     <BuildNumber Condition="'$(BuildNumber)'==''">dev</BuildNumber>
     <BuildCommit Condition="'$(BuildCommit)'==''">dev</BuildCommit>
   </PropertyGroup>
@@ -41,7 +41,7 @@
       <WarningLevel>Level3</WarningLevel>
       <SDLCheck>true</SDLCheck>
       <ConformanceMode>true</ConformanceMode>
-      <PreprocessorDefinitions>WIN32_LEAN_AND_MEAN;NOMINMAX;BUILD_NUMBER=$(BuildNumber);BUILD_COMMIT=$(BuildCommit);%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>WIN32_LEAN_AND_MEAN;NOMINMAX;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <AdditionalIncludeDirectories>third_party\Vulkan-Headers\include;third_party\dxil-spirv;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <!-- Static CRT: we can be loaded from any folder, a dll we'd depend on might not be found there -->
       <RuntimeLibrary Condition="'$(Configuration)'=='Debug'">MultiThreadedDebug</RuntimeLibrary>
@@ -66,6 +66,9 @@
     <ClCompile Include="src\D3D12OnVk.cpp" />
     <ClCompile Include="src\Diagnostics.cpp" />
     <ClCompile Include="src\BarrierHook.cpp" />
+    <ClCompile Include="src\Build.cpp">
+      <PreprocessorDefinitions>BUILD_NUMBER=$(BuildNumber);BUILD_COMMIT=$(BuildCommit);%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
     <ClCompile Include="src\Exports.cpp" />
     <ClCompile Include="src\FrameGenerator.cpp" />
     <ClCompile Include="src\Log.cpp" />
@@ -92,6 +95,7 @@
     <ClInclude Include="src\NGX.h" />
     <ClInclude Include="src\optiscaler_plugin.h" />
     <ClInclude Include="src\Plugin.h" />
+    <ClInclude Include="src\Products.h" />
     <ClInclude Include="src\Settings.h" />
     <ClInclude Include="src\SpeedTest.h" />
     <ClInclude Include="src\Timing.h" />

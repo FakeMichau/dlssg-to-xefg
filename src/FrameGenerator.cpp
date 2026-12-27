@@ -132,20 +132,19 @@ static bool Ensure(ID3D12Device* device, ComPtr<ID3D12Resource>& texture, const 
 	return texture != nullptr;
 }
 
-// The UNORM twin of an 8-bit sRGB format. XeFG reads its inputs through views of their own format: an sRGB copy would
-// give it linear values, which it writes to its UNORM outputs as they are, darkening the generated frames
+// The format of a color's or motion vectors' copy. XeFG and Cleaner UI read the copies through views of their own format:
+// - an sRGB one would give XeFG linear values, which it writes to its UNORM outputs as they are, darkening the generated
+//   frames;
+// - a view of a typeless one is invalid, for which Windows removes the device (887A0001).
 static DXGI_FORMAT StoredFormat(DXGI_FORMAT format)
 {
 	switch (format)
 	{
-	case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-		return DXGI_FORMAT_R8G8B8A8_UNORM;
-	case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
-		return DXGI_FORMAT_B8G8R8A8_UNORM;
+	case DXGI_FORMAT_B8G8R8X8_TYPELESS:
 	case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
 		return DXGI_FORMAT_B8G8R8X8_UNORM;
 	default:
-		return format;
+		return TypedFormat(format);
 	}
 }
 
@@ -260,7 +259,8 @@ bool FrameGenerator::HalfUsable(ID3D12Resource* depth, ID3D12Resource* mvecs, co
 // A view can't make floats of a texture of integers, the shader does then
 FrameGenerator::Pass& FrameGenerator::InputsPass(ID3D12Resource* depth)
 {
-	return depth->GetDesc().Format == DXGI_FORMAT_R32_UINT ? halfUintPass : halfPass;
+	const auto passes = halfPasses + (depth->GetDesc().Format == DXGI_FORMAT_R32_UINT ? 2 : 0);
+	return passes[tweaks.choice.newPasses && !passes[1].failed];
 }
 
 // Creates pass from a shader with its root signature in it, for sets of so many views
@@ -442,16 +442,24 @@ bool FrameGenerator::CaptureInputs(ID3D12GraphicsCommandList* cmdList, ID3D12Res
 {
 	auto& data = frame.data;
 	auto& pass = InputsPass(depth);
-	const D3D12_SHADER_BYTECODE shader = &pass == &halfUintPass ? D3D12_SHADER_BYTECODE{ HalfInputsUint, sizeof(HalfInputsUint) }
-		: D3D12_SHADER_BYTECODE{ HalfInputs, sizeof(HalfInputs) };
+	static constexpr D3D12_SHADER_BYTECODE Shaders[] = { { HalfInputs, sizeof(HalfInputs) },
+		{ HalfInputsGrouped, sizeof(HalfInputsGrouped) }, { HalfInputsUint, sizeof(HalfInputsUint) },
+		{ HalfInputsUintGrouped, sizeof(HalfInputsUintGrouped) } };
 	const auto depthSize = data.depth.size, vectorSize = data.motionVectors.size;
 	const DXGI_FORMAT depthFormat = DepthViewFormat(depth->GetDesc().Format);
 	const DXGI_FORMAT vectorFormat = VectorViewFormat(mvecs->GetDesc().Format);
 
 	if (!pass.pipeline)
 	{
-		if (HRESULT hr = CreatePass(pass, shader, 4); FAILED(hr))
+		if (HRESULT hr = CreatePass(pass, Shaders[&pass - halfPasses], 4); FAILED(hr))
 		{
+			// The other variant, if that was the grouped one
+			if (&InputsPass(depth) != &pass)
+			{
+				NetworkPort::Lost(device.Get(), "new inputs pass");
+				return CaptureInputs(cmdList, depth, mvecs, depthInverted, size, frame);
+			}
+			NetworkPort::Lost(device.Get(), "inputs pass");
 			Log::Warn("Resized depth and motion vectors: the pass couldn't be created ({:X}), copying them", (uint32_t)hr);
 			return false;
 		}
@@ -493,6 +501,9 @@ bool FrameGenerator::CaptureInputs(ID3D12GraphicsCommandList* cmdList, ID3D12Res
 
 			cpu.ptr += increment;
 		};
+
+	if ((&pass - halfPasses) & 1)
+		ran |= NetworkPort::RanGroupedInputs;
 
 	view(depth, depthFormat, false);
 	view(mvecs, vectorFormat, false);
@@ -1070,6 +1081,11 @@ void FrameGenerator::CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const 
 		if (desc.Width == settings.width && desc.Height == settings.height && !region.base.x && !region.base.y &&
 			region.size.x == settings.width && region.size.y == settings.height)
 			frame.bareValid = CaptureColor(cmdList, bare, InputState, {}, frame.bare, frame.exactHudless, false);
+
+		static DXGI_FORMAT logged = DXGI_FORMAT_UNKNOWN;
+		if (std::exchange(logged, desc.Format) != desc.Format)
+			Log::Info("The game's HUDless image: {}x{}, format {}{}", desc.Width, desc.Height, (uint32_t)desc.Format,
+				frame.bareValid ? "" : ", Cleaner UI can't use it");
 	}
 
 	if (!captured)
@@ -1229,7 +1245,8 @@ FrameGenerator::InterpolateResult FrameGenerator::Interpolate(ID3D12GraphicsComm
 			{ scaleFlows && tweaks.share && frameCount > 1 ? context.get() : nullptr, frameIndex == 1 }, padSplat,
 			!model.cm && tweaks.sharpBlend, tweaks.motionMap, newer.quarters, tweaks.ownFlows,
 			older.bareValid && newer.bareValid
-				? NetworkPort::Bare{ older.bare.Get(), newer.bare.Get(), frameIndex == 1 } : NetworkPort::Bare{});
+				? NetworkPort::Bare{ older.bare.Get(), newer.bare.Get(), frameIndex == 1 } : NetworkPort::Bare{},
+			tweaks.choice);
 	}
 
 	const auto result = [&]
@@ -1238,6 +1255,7 @@ FrameGenerator::InterpolateResult FrameGenerator::Interpolate(ID3D12GraphicsComm
 			return XeFG::Execute(context->handle, cmdList, params, time);
 		}();
 	ran |= NetworkPort::End();
+	Timing::Enter(cmdList, Timing::Rest);
 
 	if (uploads && frameIndex == frameCount)
 		uploads->EndSet(frameCount);
@@ -1329,7 +1347,7 @@ NGXResult FrameGenerator::Evaluate(ID3D12GraphicsCommandList* cmdList, const NGX
 	if (first)
 	{
 		Timing::RealFrame();
-		tweaks = SpeedTest::BeginSet(this, Timing::CurrentFrame());
+		tweaks = SpeedTest::BeginSet(this, device.Get(), Timing::CurrentFrame());
 		ran = generated = timed = 0;
 	}
 
@@ -1354,6 +1372,12 @@ NGXResult FrameGenerator::Evaluate(ID3D12GraphicsCommandList* cmdList, const NGX
 	DeferredDestroy::currentDone = progress->Reached(true);
 	DeferredDestroy::currentTracked = progress->Tracks();
 
+	// After a test the variant that only it ran goes, unless that's what stands in for one that couldn't be created
+	if (first && !SpeedTest::Running())
+		for (size_t i = tweaks.choice.newPasses ? 0 : 1; i < std::size(halfPasses); i += 2)
+			if (halfPasses[i].pipeline && !halfPasses[i ^ 1].failed)
+				DeferredDestroy::Add(std::make_shared<Pass>(std::exchange(halfPasses[i], Pass{ halfPasses[i].sets })));
+
 	// Everything recorded from here on, whichever way out
 	struct Timed
 	{
@@ -1361,7 +1385,7 @@ NGXResult FrameGenerator::Evaluate(ID3D12GraphicsCommandList* cmdList, const NGX
 		ID3D12GraphicsCommandList* list;
 		uint32_t slot;
 		~Timed() { timer.End(list, slot); }
-	} evaluation{ timer, cmdList, timer.Begin(device.Get(), cmdList, true) };
+	} evaluation{ timer, cmdList, timer.Begin(device.Get(), cmdList, true, tweaks.split) };
 	timed += evaluation.slot != GpuTimer::None;
 
 	// Where the real frame is read from: the game's back buffer, or for a cooperative caller once the set's first

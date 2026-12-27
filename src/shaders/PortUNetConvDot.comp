@@ -88,6 +88,13 @@
 #ifndef PATCH
 #define PATCH 0
 #endif
+// UP: the input's bytes two at once in 16-bit halves, as PortUNetUp.comp's PACKED
+#ifndef PACKED
+#define PACKED 0
+#endif
+#if PACKED
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#endif
 // Tile width: 0 for rows of pixels (not UP)
 #ifndef TW
 #if UP
@@ -200,6 +207,18 @@ uvec4 Texel(ivec2 at)
 #define SH (TILE_H + 2)
 shared uvec4 Stage[CB * SH * SW];
 
+#if PACKED
+// Bytes 0 and 2, 1 and 3 of a dword, signed, and two bytes of the input from them: see PortUNetUp.comp
+i16vec2 Even(uint v) { return unpack16(int(v << 8)) >> int16_t(8); }
+i16vec2 Odd(uint v) { return unpack16(int(v)) >> int16_t(8); }
+uint Pair(i16vec2 nn, i16vec2 nf, i16vec2 fn, i16vec2 ff, i16vec2 skip)
+{
+	const i16vec2 sum = (nn * int16_t(3) + nf + fn) * int16_t(3) + ff;
+	const i16vec2 v = (sum + i16vec2(u16vec2(sum) >> uint16_t(12))) >> int16_t(4);
+	return uint(pack32(clamp(skip + v, int16_t(0), int16_t(127))));
+}
+#endif
+
 ivec4 Bytes(uint v) { return ivec4(int(v << 24) >> 24, int(v << 16) >> 24, int(v << 8) >> 24, int(v) >> 24); }
 
 // Pixel (x, y) of channel block cb of the up layer's input: skip + the low-res tensor upsampled, 0 outside. The far
@@ -221,9 +240,14 @@ uvec4 Input(uint cb, int x, int y)
 	uvec4 o;
 	[[unroll]] for (uint k = 0; k < 4; k++)
 	{
+#if PACKED
+		o[k] = Pair(Even(nn[k]), Even(nf[k]), Even(fn[k]), Even(ff[k]), Even(skip[k])) |
+			Pair(Odd(nn[k]), Odd(nf[k]), Odd(fn[k]), Odd(ff[k]), Odd(skip[k])) << 8;
+#else
 		const ivec4 sum = Bytes(nn[k]) * 9 + Bytes(ff[k]) + (Bytes(nf[k]) + Bytes(fn[k])) * 3;
 		const ivec4 u = clamp(Bytes(skip[k]) + ((sum + ((sum >> 31) & 15)) >> 4), 0, 127);
 		o[k] = uint(u.x) | uint(u.y) << 8 | uint(u.z) << 16 | uint(u.w) << 24;
+#endif
 	}
 	return o;
 }

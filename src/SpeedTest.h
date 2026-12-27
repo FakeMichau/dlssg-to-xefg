@@ -1,7 +1,10 @@
-// The tab's test: what each part of the dll costs or saves on this GPU, in one line to post. While the game runs every few
-// real frames get another variant of the settings, in turns, and the GPU is timed around everything the dll records
+// The tab's test: what each part of the dll costs or saves on this GPU, in two lines to post. While the game runs every few
+// real frames get another variant of the settings, in turns, and the GPU is timed around everything the dll records.
+// Then for some seconds the settings as they are run with a timestamp around every pass
 #pragma once
 
+#include "NetworkPort.h"
+#include "Timing.h"
 #include "WaveMatrix.h"
 #include "XmxUploads.h"
 
@@ -31,6 +34,10 @@ namespace SpeedTest
 		bool share = true;
 		// XeFG's flow nets get each frame's own time, whatever it is, and its flow upsample is its own shader
 		bool ownFlows = false;
+		// What was only tried so far, or is only on for the GPUs it's known to be faster on
+		NetworkPort::Choice choice;
+		// Its evaluations are timed by pass (GpuTimer::Begin)
+		bool split = false;
 
 		bool operator==(const Tweaks&) const = default;
 	};
@@ -46,7 +53,7 @@ namespace SpeedTest
 	bool Running();
 
 	// A set's first evaluation of real frame (Timing::CurrentFrame), before anything is recorded
-	Tweaks BeginSet(const void* generator, uint64_t frame);
+	Tweaks BeginSet(const void* generator, ID3D12Device* device, uint64_t frame);
 
 	// What the set runs on, once its real frame is captured
 	struct Situation
@@ -74,6 +81,8 @@ namespace SpeedTest
 
 	// Timing has all the GPU times of a real frame. True: it's one of the test's, not for the tab's average
 	bool Timed(uint64_t frame, float ms, uint32_t intervals);
+	// Before that, for each of its evaluations that was split
+	void TimedPasses(uint64_t frame, const float (&ms)[Timing::Passes]);
 
 	// The tab's side
 	enum class State
@@ -82,6 +91,7 @@ namespace SpeedTest
 		Waiting,   // for generated frames
 		Preparing, // every variant runs until it's steady, with all of its kernels there
 		Measuring,
+		Splitting, // the settings as they are once more, timed by pass. What was measured is a result from here on
 		Reading, // the last times are on their way
 	};
 
@@ -95,13 +105,15 @@ namespace SpeedTest
 	struct View
 	{
 		State state = State::Idle;
-		float progress = 0.0f; // of Measuring, 0 to 1
+		float progress = 0.0f; // of all from Measuring on, 0 to 1
+		uint32_t seconds = 0;  // left, about. 0: not known yet
 		std::string message;   // why the last test ended without a result
 		std::vector<Row> rows; // the last result
 		std::string what;      // what it was measured on
 		std::string noise;     // how far the same settings are apart
 		bool noisy = false;    // too far to tell small differences
 		std::string line;
+		std::string passes; // the second line, the frame's time by pass
 		std::string stopped; // the note of a test the game didn't survive, see Note in SpeedTest.cpp
 	};
 

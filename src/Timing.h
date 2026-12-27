@@ -19,6 +19,27 @@ namespace Timing
 	void RealFrame();
 	uint64_t CurrentFrame();
 
+	// What an evaluation's GPU time is split into, where that is asked for
+	enum Pass : uint32_t
+	{
+		Rest, // all the others
+		FlowNets,
+		UNet,
+		Splat,
+		MotionMap,
+		Stem,
+		Blend, // the sharp one or XeFG's
+		UiMask, // Cleaner UI's from here on
+		UiCheck,
+		UiStays,
+		UiNear,
+		UiBlend,
+		Passes,
+	};
+
+	// What this thread records into list from here on is pass's. Does nothing in an evaluation that isn't split
+	void Enter(ID3D12GraphicsCommandList* list, Pass pass);
+
 	// GPU time of one evaluation of real frame, or of what its first one recorded into a capture list
 	void Add(uint64_t frame, float ms, bool evaluation);
 
@@ -41,22 +62,30 @@ class GpuTimer
 public:
 	static constexpr uint32_t None = ~0u; // a slot where nothing is timed
 
-	// Gives what End takes. evaluation: list is the evaluation's own, not a capture list
-	uint32_t Begin(ID3D12Device* device, ID3D12GraphicsCommandList* list, bool evaluation);
+	// Gives what End takes. evaluation: list is the evaluation's own, not a capture list. split: by pass too, for SpeedTest, with
+	// a timestamp wherever another pass begins. Those may cost some time themselves
+	uint32_t Begin(ID3D12Device* device, ID3D12GraphicsCommandList* list, bool evaluation, bool split = false);
 	void End(ID3D12GraphicsCommandList* list, uint32_t slot);
 
 private:
 	// Lists between recording one and reading its timestamps: DeferredDestroy's 32 evaluations, each with a capture list
 	static constexpr uint32_t Slots = 64;
+	// An evaluation has about 15 passes in a row, one that goes over this isn't split
+	static constexpr uint32_t Stamps = 32;
 
 	struct Slot
 	{
 		uint64_t frame = 0;
 		bool pending = false;
 		bool evaluation = false;
+		uint32_t count = 0;            // timestamps
+		uint8_t passes[Stamps]{};      // what ran before each but the first, only of a split one
+		bool split = false;
 	};
 
+	friend void Timing::Enter(ID3D12GraphicsCommandList* list, Timing::Pass pass);
 	bool Create(ID3D12Device* device);
+	void Read(uint32_t index);
 
 	Microsoft::WRL::ComPtr<ID3D12QueryHeap> heap;
 	Microsoft::WRL::ComPtr<ID3D12Resource> readback;
@@ -64,6 +93,7 @@ private:
 	Slot slots[Slots];
 	uint32_t next = 0;
 	bool failed = false;
+	Timing::Pass pass = Timing::Rest; // of the split evaluation being recorded, now
 };
 
 // How far the GPU is through the lists of the evaluations: each ends with a write of its number to a buffer the CPU reads.

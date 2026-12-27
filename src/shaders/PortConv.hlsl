@@ -48,6 +48,11 @@
 // does per load. Neither loop was timed on Windows, see ags_tap_rows in build.py for what was looked at. RDNA3's kernels
 // keep the linear one
 #define TAP_ROWS (BATCH == KS && KSPLIT == 1 && !RDNA3)
+// LOAD4: two channels' params at a time, for the second set of RDNA4's kernels (ags_early in build.py). One at a time AMD's
+// compiler reads them in groups that wait for each other
+#ifndef LOAD4
+#define LOAD4 0
+#endif
 
 #define RS "RootConstants(num32BitConstants=12, b0), UAV(u1), SRV(t1), SRV(t2), UAV(u0), UAV(u0, space=2147420894)"
 
@@ -76,9 +81,16 @@ uint InOffset(uint cb, uint bx, uint by) { return ((cb * (inH + 2) + by) * inWP 
 uint Pack4(int4 s, uint oc0)
 {
 	uint r = 0;
+#if LOAD4
+	const int4 params[2] = { asint(Params.Load4(oc0 * 8)), asint(Params.Load4(oc0 * 8 + 16)) };
+#endif
 	[unroll] for (uint k = 0; k < 4; k++)
 	{
+#if LOAD4
+		int2 p = k % 2 ? params[k / 2].zw : params[k / 2].xy;
+#else
 		int2 p = asint(Params.Load2((oc0 + k) * 8));
+#endif
 		r |= (uint(Requant(s[k] + p.x, p.y)) & 0xFF) << (8 * k);
 	}
 	return r;

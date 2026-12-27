@@ -15,6 +15,7 @@
 
 #include <functional>
 #include <span>
+#include <string>
 
 namespace D3D12OnVk
 {
@@ -47,6 +48,12 @@ namespace D3D12OnVk
 	// Shaders can take 16-bit floats: the device is known to have enabled them, or is RADV's, which compiles SPIR-V by
 	// what the GPU can do
 	bool HalfFloats(ID3D12Device* device);
+
+	// and 16-bit integers, on RADV alone
+	bool ShortIntegers(ID3D12Device* device);
+
+	// The driver's name and version, like "radv, Mesa 26.3.2"
+	std::string DriverInfo(ID3D12Device* device);
 
 	// The PCI vendor of the device's GPU, as Vulkan reports it
 	uint32_t VendorId(ID3D12Device* device);

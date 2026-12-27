@@ -576,7 +576,7 @@ namespace
 
 		if (view.state == SpeedTest::State::Idle)
 		{
-			api->Text("What each speedup is worth on your GPU, measured in half a minute while you play.");
+			api->Text("What each speedup is worth on your GPU, measured in about a minute while you play.");
 			api->Text("The numbers people post decide what gets turned on for GPUs like theirs.");
 			if (api->Button(view.line.empty() ? "Run test" : "Run it again##Run test"))
 				SpeedTest::Start();
@@ -589,7 +589,7 @@ namespace
 		{
 			api->Text(view.state == SpeedTest::State::Waiting ? "Waiting for fake frames, close the menu and play"
 				: view.state == SpeedTest::State::Preparing ? "Preparing, keep playing"
-				: std::format("Testing, {:.0f}%, keep playing", view.progress * 100.0f).c_str());
+				: std::format("Testing, {:.0f}%, about {} s left, keep playing", view.progress * 100.0f, view.seconds).c_str());
 			if (api->Button("Stop"))
 				SpeedTest::Stop();
 		}
@@ -608,11 +608,12 @@ namespace
 			}
 			api->Text(std::format("Noise: {}{}", view.noise, view.noisy ? ", run it again in a steadier scene if you can" : "").c_str());
 			api->ItemTooltip("How far the same settings are apart when they're measured twice. Smaller differences say nothing.");
+			const std::string lines = view.passes.empty() ? view.line : view.line + "\n" + view.passes;
 			if (api->Button("Copy"))
-				CopyText(view.line);
-			api->ItemTooltip(view.line.c_str());
+				CopyText(lines);
+			api->ItemTooltip(lines.c_str());
 			api->SameLine();
-			api->Text("Please post it with the game's name, on Discord or at");
+			api->Text("Please post both lines with the game's name, on Discord or at");
 			api->Text("github.com/FakeMichau/dlssg-to-xefg/issues");
 			if (Plugin::cmModel)
 				api->Text("Run it once with Model on 17 and once on 18, and post both lines.");
