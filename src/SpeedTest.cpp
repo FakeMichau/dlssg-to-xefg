@@ -37,9 +37,8 @@ namespace
 	constexpr ULONGLONG PrepareLimitMs = 120000;
 	// Sets to wait for the last times, longer than GpuTimer keeps them
 	constexpr uint32_t ReadingSets = 100;
-	// Splitting: whole sets with a timestamp around every pass, and how long it takes. Every CountEvery-th set counts what Cleaner UI
-	// has to do instead, which is a pass of its own
-	constexpr uint32_t SplitSets = 40, CountEvery = 5;
+	// Splitting: whole sets with a timestamp around every pass, and how long it takes
+	constexpr uint32_t SplitSets = 40;
 	constexpr ULONGLONG SplitMs = 5000, SplitLimitMs = 15000;
 	// Both lines have to fit into a message on Discord, which takes 2000 characters
 	constexpr size_t LineLimit = 1250, PassesLimit = 620;
@@ -84,6 +83,8 @@ namespace
 		bool uiInterpolation;
 		bool vkd3dVulkan;
 		bool debugLines;
+		int32_t cleanUiStrength;
+		bool cleanUiOverlay;
 
 		bool operator==(const Settings&) const = default;
 	};
@@ -114,7 +115,7 @@ namespace
 	bool inSet = false;    // its end hasn't come
 	uint32_t readingSets = 0;
 	std::string driver;
-	uint32_t splitSets = 0, splitDone = 0; // begun, and recorded whole
+	uint32_t splitDone = 0; // sets recorded whole
 	std::vector<std::array<double, Timing::Passes>> splits; // us per generated frame, Rest is all of it
 	uint32_t random = 12345;
 	ULONGLONG lastSetAt = 0, startedAt = 0, splitAt = 0;
@@ -152,13 +153,12 @@ namespace
 		tweaks.cmSharpBlend = o.cmSharpBlend;
 		static const auto newPasses = ::Settings::Switch("NEW_PASSES");
 		static const auto kernelSet = ::Settings::Number("KERNEL_SET");
-		static const bool countUi = ::Settings::Switch("COUNT_UI").value_or(false), earlyLoads = ::Settings::Switch("EARLY_LOADS").value_or(false);
+		static const bool earlyLoads = ::Settings::Switch("EARLY_LOADS").value_or(false);
 		static uint32_t frames = 0;
 		tweaks.choice.newPasses = newPasses ? *newPasses : NetworkPort::NewPasses(device);
 		// 3: turns of 4 real frames
 		tweaks.choice.kernels = kernelSet ? NetworkPort::KernelSet((*kernelSet >= 3 ? frames++ / 4 : uint32_t(*kernelSet)) % NetworkPort::KernelSets)
 			: NetworkPort::DefaultKernels(device);
-		tweaks.choice.countUi = countUi;
 		tweaks.choice.earlyLoads = earlyLoads;
 		return o.stock ? XeFGAlone(tweaks) : tweaks;
 	}
@@ -166,7 +166,7 @@ namespace
 	Settings CurrentSettings(const Tweaks& own)
 	{
 		const auto& o = Plugin::options;
-		return { own, o.waveMatrices, o.model, o.uiInterpolation, o.vkd3dVulkan, o.debugLines };
+		return { own, o.waveMatrices, o.model, o.uiInterpolation, o.vkd3dVulkan, o.debugLines, o.cleanUiStrength, o.cleanUiOverlay };
 	}
 
 	bool Cm() { return XeFGModels::Get(situation.model).cm; }
@@ -418,22 +418,11 @@ namespace
 		add("stem", mean({ Stem }));
 		add(now & NetworkPort::RanSharp ? "sharp blend" : "blend", mean({ Blend }));
 		if (now & NetworkPort::RanClean)
-		{
-			add("Cleaner UI", mean({ UiMask, UiCheck, UiStays, UiNear, UiBlend }));
-			text.resize(text.size() - 2);
-			text += std::format(" (mask {:.1f}, check {:.1f}, stays {:.1f}, near {:.1f}, blend {:.1f}), ", mean({ UiMask }), mean({ UiCheck }),
-				mean({ UiStays }), mean({ UiNear }), mean({ UiBlend }));
-		}
+			add(std::format("Cleaner UI at {}%", Plugin::options.cleanUiStrength.load()).c_str(), mean({ StillUi }));
 		// Rest holds the whole time, see Timed
 		const double whole = mean({ Rest });
 		text += std::format("rest {:.0f}, all {:.0f}", whole - named, whole);
 
-		if (now & NetworkPort::RanClean)
-		{
-			const auto quads = NetworkPort::CountedQuads();
-			text += quads.all ? std::format(" | interface near {:.1f}% of the screen", 100.0 * quads.reached / quads.all)
-				: Plugin::hudlessRejected ? " | Cleaner UI didn't take the game's image at the end" : " | interface near wasn't counted";
-		}
 		if (!driver.empty())
 			text += " | " + Short(driver, 60);
 		// Last, it can be long
@@ -609,7 +598,7 @@ namespace
 			{
 				// Not on model 17: every pass more in its lists is one more thing that could hang
 				state = Cm() ? State::Reading : State::Splitting;
-				readingSets = splitSets = splitDone = 0;
+				readingSets = splitDone = 0;
 				splitAt = now;
 				return;
 			}
@@ -692,10 +681,7 @@ Tweaks SpeedTest::BeginSet(const void* caller, ID3D12Device* device, uint64_t re
 		frame = lastFrame = realFrame;
 		inSet = true;
 		Tweaks tweaks = own;
-		if ((variants[0].ran & NetworkPort::RanClean) && splitSets++ % CountEvery == 0)
-			tweaks.choice.countUi = tweaks.choice.trial = true;
-		else
-			tweaks.split = true;
+		tweaks.split = true;
 		return tweaks;
 	}
 	if (state != State::Preparing && state != State::Measuring)
@@ -776,8 +762,7 @@ void SpeedTest::EndSet(const void* caller, bool complete, const std::string& fai
 
 	if (state == State::Splitting)
 	{
-		// A set that counted has other passes
-		if (complete && ran == variants[0].ran && !((variants[0].ran & NetworkPort::RanClean) && (splitSets - 1) % CountEvery == 0))
+		if (complete && ran == variants[0].ran)
 		{
 			tags[frame] = { .round = 0, .variant = 0, .intervals = intervals, .split = true };
 			splitDone++;
@@ -803,7 +788,7 @@ void SpeedTest::EndSet(const void* caller, bool complete, const std::string& fai
 		variant.failures++;
 		variant.failure = failure;
 	}
-	// One that ran something else, after a cut or while a menu took the HUDless image away, isn't of its variant
+	// One that ran something else, after a cut, isn't of its variant
 	else if (complete && variant.ran == ran)
 		tags[frame] = { .round = rounds.size() - 1, .variant = current, .intervals = intervals };
 }

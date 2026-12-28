@@ -87,12 +87,8 @@ namespace WaveMatrix
 	// A Scope is alive on any thread
 	bool InScope();
 
-	// Descriptor index of the ones that XeFG's heaps have for the dll, in the heap that table, one of XeFG's, is in: a list only
-	// reads from one heap. False: not a heap of XeFG's that was made larger
-	constexpr uint32_t RoomSize = 128;
-	bool Room(D3D12_GPU_DESCRIPTOR_HANDLE table, uint32_t index, D3D12_CPU_DESCRIPTOR_HANDLE& cpu, D3D12_GPU_DESCRIPTOR_HANDLE& gpu);
 	// Lets go of the heaps XeFG released
 	void DropReleased();
-	// Where the CPU writes the descriptor that table, one of XeFG's, points to. False as above
+	// Where the CPU writes the descriptor that table, one of XeFG's, points to. False: not in a heap of XeFG's
 	bool Cpu(D3D12_GPU_DESCRIPTOR_HANDLE table, D3D12_CPU_DESCRIPTOR_HANDLE& cpu);
 } // namespace WaveMatrix

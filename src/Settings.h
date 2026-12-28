@@ -9,16 +9,17 @@
 // TWEAKS           0, 1: both QualityTweaks and PerformanceTweaks
 // SHARP, CLEAN_UI, HALF_INPUTS, MOTION_MAP
 //                  0, 1: one of the tweaks in those two, whatever they and TWEAKS say
+// CLEAN_UI_STRENGTH 0 to 200: the ini's CleanUiStrength, in %
 // UI_INTERPOLATION 0, 1: the ini's UiInterpolation
 // VKD3D_INTEROP    0, 1: the ini's Vkd3dVulkan, and 0 also makes no device over vkd3d-proton's Vulkan one
 // CM_FLOWS         0, 1: the ini's CmFlows. 18, for development: model 18 goes the same way (NetworkPort::CmFlowsOnHlsl)
 // CM_SHARP         0, 1: the ini's CmSharpBlend, model 17's sharp blend and motion map// XMX_UPLOADS      0 to 3, XMX_TIME_TEST 0, 1: the ini's XmxUploads and XmxTimeTest
 //
 // Without a key in the ini, to compare and for development:
+// CLEAN_UI_OVERLAY 1: the tab's Show, next to Cleaner UI's strength
 // SHARE_FLOWS, FLOW_TIME, PADDED_SPLAT, PORT
 //                  0 turns off sharing the flow nets at 3X and 4X, running them at 0.5, the padded splat, the port's kernels
-// NEW_PASSES 0, 1; COUNT_UI 1
-//                  NetworkPort::Choice's newPasses, which else goes by the GPU (NetworkPort::NewPasses), and countUi
+// NEW_PASSES       0, 1: NetworkPort::Choice's newPasses, which else goes by the GPU (NetworkPort::NewPasses)
 // QUAD_UPS 0, 1; DOT 0, 1; DOT_WAVE 32, 64; CUDA 0; COOPERATIVE_MATRIX 0; COOP_RDNA3_EMU 1
 //                  which kernels run
 // KERNEL_SET       0, 1, 2, 3: one of NetworkPort::KernelSet instead of the GPU's own or turns of all, on RDNA2 through Vulkan

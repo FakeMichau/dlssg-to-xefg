@@ -98,6 +98,8 @@ namespace
 		return Settings::Switch(variable).value_or(Saved(key, byDefault));
 	}
 
+	void SetCleanUiStrength(int32_t percent) { Plugin::options.cleanUiStrength = std::clamp(percent, 0, 200); }
+
 	// All of Plugin::options but the debug lines. The one place where they come from, besides the tab
 	void Load()
 	{
@@ -116,6 +118,9 @@ namespace
 		const bool tweaks = Saved("Tweaks", true);
 		SetQualityTweaks(!options.stock && Start("TWEAKS", "QualityTweaks", tweaks));
 		SetPerformanceTweaks(!options.stock && Start("TWEAKS", "PerformanceTweaks", tweaks));
+		SetCleanUiStrength(Settings::Number("CLEAN_UI_STRENGTH").value_or(Saved("CleanUiStrength", 100)));
+		if (const auto overlay = Settings::Switch("CLEAN_UI_OVERLAY"))
+			options.cleanUiOverlay = *overlay;
 		SetTweak(options.shareFlows, true, "SHARE_FLOWS");
 		SetTweak(options.cmFlows, Saved("CmFlows", true), "CM_FLOWS");
 		SetTweak(options.cmSharpBlend, Saved("CmSharpBlend", true), "CM_SHARP");		options.uiInterpolation = Start("UI_INTERPOLATION", "UiInterpolation", true);
@@ -454,15 +459,12 @@ namespace
 			Save("QualityTweaks", qualityTweaks);
 		}
 
-		// Whether Cleaner UI can run is up to the game
 		const std::string cleanUi = !model.cleanUi ? notForModel + "."
-			: !Plugin::hudlessProvided ? "Not in this game, it gives no HUDless image to find the UI by."
 			: !Plugin::options.uiInterpolation ? "Only for interpolated UI, turn on UI interpolation."
-			: Plugin::cleanUiRan && Plugin::hudlessShare == 0 ? "It found no UI yet: there's none now, or the game's HUDless image has it too."
+			: !Plugin::options.cleanUi ? "Off, Quality tweaks are off."
+			: Plugin::options.cleanUiStrength == 0 ? "Off, its strength is 0."
 			: Plugin::cleanUiRan ? "It ran in the last fake frame."
-			: Plugin::hudlessRejected ? std::format("Off for now, {}% of what moves differs from the game's HUDless image: a menu, or a wrong image.",
-				Plugin::hudlessShare.load())
-			: !Plugin::options.halfInputs ? "It needs MVs smaller than the output, here that takes Performance tweaks."
+			: !Plugin::options.halfInputs ? "It needs MVs smaller than the output, here that may take Performance tweaks."
 			: "It didn't run in the last fake frame.";
 		// One of the two can be held alone
 		const auto one = [&](const char* variable) -> std::string
@@ -473,8 +475,38 @@ namespace
 		const std::string offFor17 = Held("CM_SHARP").empty() ? "Off for model 17: CmSharpBlend in OptiScaler.ini." : "Off for model 17: " + Held("CM_SHARP") + ".";
 		api->ItemTooltip((Fixed(held) + (!sharpBlend ? offFor17 : std::format(
 			"Sharper motion: keeps the detail of moving textures. Slightly slower.\n{}"
-			"Cleaner UI: removes the faint copies of the UI that move along with the scene in fake frames. Slower.\n{}"
+			"Cleaner UI: UI that stands still over a moving scene no longer fades or flickers in fake frames. Slightly slower.\n{}"
 			"  {}", one("SHARP"), one("CLEAN_UI"), cleanUi))).c_str());
+		api->Disabled(false);
+
+		const int32_t strengthBefore = Plugin::options.cleanUiStrength;
+		int32_t strength = strengthBefore;
+		held = HeldByStock().empty() ? Held("CLEAN_UI_STRENGTH") : HeldByStock();
+		const bool cleans = model.cleanUi && Plugin::options.cleanUi && Plugin::options.uiInterpolation;
+		api->Disabled(!cleans || !held.empty());
+
+		if (api->SliderInt("Cleaner UI strength", &strength, 0, 200, "%d%%"))
+		{
+			SetCleanUiStrength(strength);
+			Save("CleanUiStrength", strengthBefore, Plugin::options.cleanUiStrength);
+		}
+
+		api->ItemTooltip((Fixed(held) + "How strongly Cleaner UI holds UI that stands still. 100% is the default, 0% is off.\n"
+			"Higher finds more UI, like see-through panels, but may take parts of the scene for UI.\n"
+			"Show colors what it finds.\n  " + cleanUi).c_str());
+		api->Disabled(false);
+
+		// The label is short, the slider's is on the line too
+		api->SameLine();
+		bool overlay = Plugin::options.cleanUiOverlay;
+		api->Disabled(!cleans);
+
+		if (api->Checkbox("Show", &overlay))
+			Plugin::options.cleanUiOverlay = overlay;
+
+		api->ItemTooltip(("Colors what Cleaner UI marked, only in fake frames, so it flickers. Not saved.\n"
+			"Green: UI that is held. Yellow: marked too, but it changes or is next to UI, XeFG interpolates it.\n"
+			"Purple: a see-through panel, taken off the scene and put back. Blue: scene that a copy of the UI is kept out of.\n  " + cleanUi).c_str());
 		api->Disabled(false);
 
 		bool performanceTweaks = Plugin::options.performanceTweaks;

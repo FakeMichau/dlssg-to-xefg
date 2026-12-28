@@ -29,11 +29,7 @@ namespace Timing
 		MotionMap,
 		Stem,
 		Blend, // the sharp one or XeFG's
-		UiMask, // Cleaner UI's from here on
-		UiCheck,
-		UiStays,
-		UiNear,
-		UiBlend,
+		StillUi, // Cleaner UI's own, the rest of it is in the stem and the blend
 		Passes,
 	};
 

@@ -63,12 +63,12 @@ private:
 		ComPtr<ID3D12Resource> hudless;
 		ComPtr<ID3D12Resource> depth;
 		ComPtr<ID3D12Resource> mvecs;
-		// The HUDless color for Cleaner UI, while the UI is interpolated and XeFG doesn't get it
-		ComPtr<ID3D12Resource> bare;
-		bool bareValid = false;
 		// The game's own 16-bit HDR colors where the two above are HDR10 ones, only where they're needed (CaptureColor)
 		ComPtr<ID3D12Resource> exactBackbuffer;
 		ComPtr<ID3D12Resource> exactHudless;
+		// For Cleaner UI the middle of the game's HUDless color, a buffer of rows without gaps. centre.side 0: there is none
+		ComPtr<ID3D12Resource> centreBare;
+		NetworkPort::Centre centre;
 		xefgd_frame_t data{};
 		bool valid = false;
 		bool resized = false;   // depth and mvecs are ones CaptureInputs wrote

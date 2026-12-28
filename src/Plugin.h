@@ -59,9 +59,11 @@ namespace Plugin
 		// sharpBlend, and motion vectors smaller than the output. 10 to 16% faster on RDNA4, 15% on RDNA3 (RX 7900 XTX), 26%
 		// on Pascal (GTX 1080, XeFG's own shaders), not measured on other GPUs
 		std::atomic_bool motionMap = true;
-		// While the UI is interpolated and the game gives a HUDless color: no copies of the UI carried along with the scene, and
-		// the UI that doesn't change stays in its place (shaders/SharpBlend.hlsl's CLEAN). Goes with the motion map
+		// While the UI is interpolated: what of it stays in its place is kept as it is, and no copies of it are carried along with
+		// the scene (shaders/XeFGStillUi.hlsl). Goes with the motion map
 		std::atomic_bool cleanUi = true;
+		// How strongly, in %, 0 to 200. Over 100 it takes less to count as UI, and UI that changes more is kept. 0 is off
+		std::atomic<int32_t> cleanUiStrength = 100;
 		// Model 17: its flow nets run at 0.5 and may be shared, as model 18's (NetworkPort::BeginCm). Not in the tab, for
 		// testers: CmFlows in the ini
 		std::atomic_bool cmFlows = true;
@@ -78,8 +80,9 @@ namespace Plugin
 		std::atomic_bool xmxTimeTest = false;
 		// DLSSG_TO_XEFG_STOCK=1: plain XeFG, the tweaks above are off and with them what has no setting (SpeedTest::XeFGAlone)
 		std::atomic_bool stock = false;
-		// Not saved
+		// Not saved. The second colors what Cleaner UI marked
 		std::atomic_bool debugLines = false;
+		std::atomic_bool cleanUiOverlay = false;
 	};
 
 	inline Options options;
@@ -109,12 +112,8 @@ namespace Plugin
 	inline std::atomic<Xmx> cuda = Xmx::Unknown;
 	// The last generated frame went by the motion map
 	inline std::atomic_bool motionMapRan = false;
-	// and Cleaner UI's pass
+	// and Cleaner UI's passes
 	inline std::atomic_bool cleanUiRan = false;
-	// It found the game's HUDless color to be of no use, and how much of what moves differs there from the shown frame, in %. -1:
-	// nothing has moved yet
-	inline std::atomic_bool hudlessRejected = false;
-	inline std::atomic<int32_t> hudlessShare = -1;
 	// The game gave a HUDless color with its last real frame
 	inline std::atomic_bool hudlessProvided = false;
 	// The game's device is vkd3d-proton's and Options::vkd3dVulkan decides where XeFG runs

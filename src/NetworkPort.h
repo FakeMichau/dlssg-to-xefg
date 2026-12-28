@@ -67,20 +67,40 @@ namespace NetworkPort
 	// sharp: the generated frame's final blend is the dll's (shaders/SharpBlend.hlsl), which keeps the detail of moving
 	// textures
 	//
-	// motionMap: with sharp, motion is looked up in a map where that can run. Cleaner UI needs it, with bare it does whatever
-	// this says
+	// motionMap: with sharp, motion is looked up in a map where that can run. Cleaner UI needs it, with stillUi it does
+	// whatever this says
 	//
 	// quarters: the depth says which quarters of a cell its pixels cover (shaders/HalfInputs.hlsl), for the padded splat and the
 	// motion map. Only where QuartersUsable says so
 	//
 	// xefgUpsample: XeFG's flow upsample is its own shader, not the dll's (Replacement). For flows that aren't scaled
 	//
-	// bare: the two real frames without interface, for Cleaner UI
-	struct Bare
+	// stillUi: Cleaner UI. Interface that stays in its place between the two real frames is kept as it is and not taken along with the
+	// scene (shaders/XeFGStillUi.hlsl), with sharp and where the map can run
+	//
+	// centre: of the game's image without interface where it gives one, the middle square, for crosshairs and hit markers
+	// (shaders/XeFGCentre.hlsl). side 0: none
+	struct Centre
 	{
 		ID3D12Resource* older = nullptr;
 		ID3D12Resource* newer = nullptr;
+		uint32_t from[2]{}; // its first pixel in the output
+		uint32_t side = 0;
+		uint32_t format = 0; // XeFGCentre.hlsl's
+	};
+	// The square's side for an output: 256 at 1440p. Rows of whole 256 bytes, what a copy to a buffer takes. 0: too small for one
+	constexpr uint32_t CentreSide(uint32_t width, uint32_t height)
+	{
+		const uint32_t side = (height * 8 / 45 + 32) / 64 * 64;
+		return side < 128 ? (height >= 256 && width >= 256 ? 128u : 0u) : side > width ? 0u : side;
+	}
+	struct StillUi
+	{
+		bool on = false;
 		bool first = true; // of the pair's evaluations
+		uint32_t strength = 100; // the tab's, in %, up to 200
+		bool overlay = false; // colors what is marked
+		Centre centre;
 	};
 	//
 	// choice: what runs in the place of what always does, any real frame can have another. All give the same frames. A kernel that
@@ -90,30 +110,18 @@ namespace NetworkPort
 		KernelSet kernels = KernelSet::Present; // see DefaultKernels
 		// The AMD intrinsics' second set of kernels for RDNA4 (shaders/PortUNetAgsEarly.h), which nobody has timed
 		bool earlyLoads = false;
-		// The motion map, the stem and the blend with their reads asked for together, and none of Cleaner UI's passes but the check
-		// while the game's image is certain to be refused
+		// The motion map, the stem and the blend with their reads asked for together
 		bool newPasses = false;
-		bool countUi = false; // Cleaner UI counts for CountedQuads, a pass more
 		bool trial = false;   // only a test asks for this: see EndTrials
 
 		bool operator==(const Choice&) const = default;
 	};
 	void Begin(ID3D12GraphicsCommandList* list, WaveMatrix::Path path, float time, Pair pair = {}, bool paddedSplat = false,
-		bool sharp = false, bool motionMap = true, bool quarters = false, bool xefgUpsample = false, Bare bare = {}, Choice choice = {});
+		bool sharp = false, bool motionMap = true, bool quarters = false, bool xefgUpsample = false, StillUi stillUi = {}, Choice choice = {});
 
 	// Whether Choice::newPasses is known to be faster on the device's GPU: on AMD's RDNA2, RDNA3 and RDNA4. By 0.7 to 1.7% in six
 	// tests on an RX 6700M, an RX 6650 XT and an RX 7900 XT, and 1 to 2% on an RX 9070 XT
 	bool NewPasses(ID3D12Device* device);
-
-	// Of the frames with Choice::countUi, a few frames late and until EndTrials: 2x2 pixels of the output, and the ones with
-	// interface in reach, for which Cleaner UI blends the scene again. Not of frames whose image without interface was refused.
-	// All 0 without any
-	struct Quads
-	{
-		uint32_t all = 0;
-		uint32_t reached = 0;
-	};
-	Quads CountedQuads();
 
 	// There are sets beside Present on device for that path
 	bool HasKernelSets(ID3D12Device* device, WaveMatrix::Path path);
@@ -167,7 +175,7 @@ namespace NetworkPort
 		RanPart = 1u << 0, // the port's kernels for the network's first part, the next bits for the others
 		RanSharp = 1u << 3,
 		RanMap = 1u << 4,
-		RanClean = 1u << 5, // Cleaner UI's passes, whether or not they found the game's image of use
+		RanClean = 1u << 5, // Cleaner UI, whether or not it found any
 		RanSplat = 1u << 6, // the padded one
 		RanScaled = 1u << 7, // flows of nets that ran at 0.5
 		RanShared = 1u << 8, // those of the pair's first evaluation, the nets were left out

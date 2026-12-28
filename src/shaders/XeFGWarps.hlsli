@@ -122,12 +122,17 @@ float3 Sample(Texture2D<float4> frame, float2 position, float2 base, float2 exte
 #endif
 }
 
+#if CENTRE // SharpBlend.hlsl's
+float3 FromPrevious(float2 position) { return Bare(0, position); }
+float3 FromNext(float2 position) { return Bare(1, position); }
+#else
 float3 FromPrevious(float2 position)
 {
 	return Sample(previous, position, float2(previousBase), float2(previousSize), previousTexel);
 }
 
 float3 FromNext(float2 position) { return Sample(next, position, float2(nextBase), float2(nextSize), nextTexel); }
+#endif
 
 float2 Center(uint2 corner, uint i) { return float2(corner | uint2(i & 1, i >> 1)) + 0.5; }
 

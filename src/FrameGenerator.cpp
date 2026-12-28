@@ -383,6 +383,48 @@ bool FrameGenerator::CaptureColor(ID3D12GraphicsCommandList* cmdList, ID3D12Reso
 	return true;
 }
 
+// The middle of the game's HUDless color for Cleaner UI, which XeFG doesn't get while it interpolates the UI. In a buffer: the port
+// has no descriptors of its own. Only of whole frames in formats that have the back buffer's values
+static void CaptureCentre(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList, ID3D12Resource* hudless,
+	const xefgd_resource_t& region, ID3D12Resource* backbuffer, const xefgd_resource_t& shown, ComPtr<ID3D12Resource>& copy, NetworkPort::Centre& centre)
+{
+	centre = {};
+	const auto desc = hudless->GetDesc(), shownDesc = backbuffer->GetDesc();
+	const DXGI_FORMAT format = TypedFormat(StoredFormat(desc.Format));
+	const bool ten = format == DXGI_FORMAT_R10G10B10A2_UNORM, blue = format == DXGI_FORMAT_B8G8R8A8_UNORM || format == DXGI_FORMAT_B8G8R8X8_UNORM;
+
+	if ((!ten && !blue && format != DXGI_FORMAT_R8G8B8A8_UNORM) || desc.SampleDesc.Count != 1 ||
+		ten != (TypedFormat(StoredFormat(shownDesc.Format)) == DXGI_FORMAT_R10G10B10A2_UNORM) || shown.base.x || shown.base.y ||
+		region.size.x != shown.size.x || region.size.y != shown.size.y || region.base.x + region.size.x > desc.Width ||
+		region.base.y + region.size.y > desc.Height)
+		return;
+
+	const uint32_t side = NetworkPort::CentreSide(shown.size.x, shown.size.y);
+	const D3D12_RESOURCE_DESC bufferDesc{ D3D12_RESOURCE_DIMENSION_BUFFER, 0, uint64_t(side) * side * 4, 1, 1, 1, DXGI_FORMAT_UNKNOWN,
+		{ 1, 0 }, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE };
+	if (copy && copy->GetDesc().Width != bufferDesc.Width)
+		DeferredDestroy::Add(std::make_shared<ComPtr<ID3D12Resource>>(std::move(copy)));
+
+	const D3D12_HEAP_PROPERTIES heap{ D3D12_HEAP_TYPE_DEFAULT };
+	if (!side || (!copy && FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bufferDesc, D3D12_RESOURCE_STATE_COMMON,
+		nullptr, IID_PPV_ARGS(&copy)))))
+		return;
+
+	// On whole tiles and quads
+	centre = { nullptr, nullptr, { (shown.size.x - side) / 2 & ~7u, (shown.size.y - side) / 2 & ~7u }, side, ten ? 2u : blue ? 1u : 0u };
+	const uint32_t left = region.base.x + centre.from[0], top = region.base.y + centre.from[1];
+	const D3D12_BOX box{ left, top, 0, left + side, top + side, 1 };
+	D3D12_TEXTURE_COPY_LOCATION to{ copy.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
+	to.PlacedFootprint = { 0, { format, side, side, 1, side * 4 } };
+	const D3D12_TEXTURE_COPY_LOCATION from{ hudless, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
+
+	// A buffer is in no state at the start of a command list, and becomes a copy's destination by being one
+	Barrier(cmdList, hudless, InputState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+	cmdList->CopyTextureRegion(&to, 0, 0, 0, &from, &box);
+	Barrier(cmdList, hudless, D3D12_RESOURCE_STATE_COPY_SOURCE, InputState);
+	Barrier(cmdList, copy.Get(), D3D12_RESOURCE_STATE_COPY_DEST, XeFGInputState);
+}
+
 // A generated frame of XeFG's into the game's output, false when a texture it takes can't be created. real: the real frame,
 // for a letterboxed game: XeFG writes nothing outside of the back buffer's region, there its texture has whatever it had
 bool FrameGenerator::WriteOutput(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* output, ID3D12Resource* generated,
@@ -914,10 +956,10 @@ void FrameGenerator::CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const 
 	auto hudless = params.GetOr<ID3D12Resource*>("DLSSG.HUDLess", nullptr);
 	Plugin::hudlessProvided = hudless != nullptr;
 
-	// XeFG doesn't get it while it interpolates the UI, but Cleaner UI finds the UI by it
-	const bool cleanUi = Plugin::options.uiInterpolation && tweaks.cleanUi && tweaks.sharpBlend;
-	const auto bare = cleanUi && hudless != backbuffer ? hudless : nullptr;
+	const bool cleanUi = Plugin::options.uiInterpolation && tweaks.cleanUi && tweaks.sharpBlend && Plugin::options.cleanUiStrength > 0;
 
+	// XeFG doesn't get it while it interpolates the UI, only Cleaner UI some of it
+	const auto bare = cleanUi ? hudless : nullptr;
 	if (Plugin::options.uiInterpolation)
 		hudless = nullptr;
 
@@ -1070,23 +1112,9 @@ void FrameGenerator::CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const 
 
 	CaptureColor(cmdList, hudless, InputState, data.hudlessColor.base, frame.hudless, frame.exactHudless, false);
 
-	// Only a whole one of the output's size, whose pixels are the shown ones', and for a model that Cleaner UI can run with
-	const bool wholeFrame = !data.backBuffer.base.x && !data.backBuffer.base.y && data.backBuffer.size.x == settings.width &&
-		data.backBuffer.size.y == settings.height;
-	frame.bareValid = false;
-	if (bare && wholeFrame && XeFGModels::Get(settings.model).cleanUi)
-	{
-		const auto region = Subrect(params, "HUDLess", bare);
-		const auto desc = bare->GetDesc();
-		if (desc.Width == settings.width && desc.Height == settings.height && !region.base.x && !region.base.y &&
-			region.size.x == settings.width && region.size.y == settings.height)
-			frame.bareValid = CaptureColor(cmdList, bare, InputState, {}, frame.bare, frame.exactHudless, false);
-
-		static DXGI_FORMAT logged = DXGI_FORMAT_UNKNOWN;
-		if (std::exchange(logged, desc.Format) != desc.Format)
-			Log::Info("The game's HUDless image: {}x{}, format {}{}", desc.Width, desc.Height, (uint32_t)desc.Format,
-				frame.bareValid ? "" : ", Cleaner UI can't use it");
-	}
+	frame.centre = {};
+	if (bare && captured && !Hdr16() && XeFGModels::Get(settings.model).cleanUi)
+		CaptureCentre(device.Get(), cmdList, bare, Subrect(params, "HUDLess", bare), backbuffer, data.backBuffer, frame.centreBare, frame.centre);
 
 	if (!captured)
 		data.backBuffer = data.depth = data.motionVectors = data.hudlessColor = {};
@@ -1241,11 +1269,20 @@ FrameGenerator::InterpolateResult FrameGenerator::Interpolate(ID3D12GraphicsComm
 	}
 	else
 	{
+		// Both real frames' have to be alike
+		NetworkPort::Centre centre;
+		if (older.centre.side && older.centre.side == newer.centre.side && older.centre.format == newer.centre.format)
+		{
+			centre = newer.centre;
+			centre.older = older.centreBare.Get();
+			centre.newer = newer.centreBare.Get();
+		}
+
 		NetworkPort::Begin(cmdList, tweaks.kernels ? settings.waveMatrix : WaveMatrix::Path::None, scaleFlows ? flowTime : 0.0f,
 			{ scaleFlows && tweaks.share && frameCount > 1 ? context.get() : nullptr, frameIndex == 1 }, padSplat,
 			!model.cm && tweaks.sharpBlend, tweaks.motionMap, newer.quarters, tweaks.ownFlows,
-			older.bareValid && newer.bareValid
-				? NetworkPort::Bare{ older.bare.Get(), newer.bare.Get(), frameIndex == 1 } : NetworkPort::Bare{},
+			{ model.cleanUi && tweaks.cleanUi && Plugin::options.uiInterpolation && Plugin::options.cleanUiStrength > 0, frameIndex == 1,
+				uint32_t(Plugin::options.cleanUiStrength), Plugin::options.cleanUiOverlay, centre },
 			tweaks.choice);
 	}
 

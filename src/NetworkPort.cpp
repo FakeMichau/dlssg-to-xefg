@@ -49,7 +49,9 @@
 #include "shaders/XeFGMotionMap.h"
 #include "shaders/XeFGStemMap.h"
 #include "shaders/XeFGStemMapCm.h"
-#include "shaders/XeFGUiMask.h"
+#include "shaders/XeFGCentre.h"
+#include "shaders/XeFGPanels.h"
+#include "shaders/XeFGStillUi.h"
 
 #include <Windows.h>
 #include <wrl/client.h>
@@ -520,7 +522,8 @@ namespace
 		Capture stem;       // XeFG's stem: the sharp blend needs what it was bound to
 		bool motionMap = true;
 		KernelSet kernels = KernelSet::Present; // that run, choice.kernels is what was asked for
-		NetworkPort::Bare bare; // Cleaner UI's
+		NetworkPort::StillUi stillUi; // Cleaner UI's
+		bool still = false;     // port.stillUi is this pair's, and the blend's kernel that takes it is there
 		NetworkPort::Choice choice;
 		bool grouped = false;   // the map and the stem ran with choice.newPasses, the blend's kernel for it is there
 		bool mapped = false; // it went by the motion map (RecordStem) and stored no warps
@@ -734,15 +737,10 @@ namespace
 		Sets sets;
 		ComPtr<ID3D12Resource> motionMap; // XeFGMotionMap.hlsl's
 		ComPtr<ID3D12Resource> lastLayer; // XeFGLastLayer.hlsl's
-		ComPtr<ID3D12Resource> uiMask;    // XeFGUiMask.hlsl's, of the pair being recorded once uiMasked
-		ComPtr<ID3D12Resource> uiCheck, uiCheckReadback; // and whether the image without interface is of use, for all pairs
-		const volatile uint32_t* uiChecked = nullptr;    // the latter, mapped
-		bool uiMasked = false;
-		bool uiIdle = false;                             // that pair's image is refused for certain, see PrepareClean
-		ComPtr<ID3D12Resource> uiCounts, uiCountsReadback; // NetworkPort::Quads, only once they're counted
-		const volatile uint32_t* uiCounted = nullptr;      // mapped
-		ComPtr<ID3D12DescriptorHeap> bareHeap; // the views of Recording::bare
-		uint32_t bareNext = 0;
+		ComPtr<ID3D12Resource> stillUi; // XeFGStillUi.hlsl's, of the pair being recorded once stillMade
+		bool stillMade = false;
+		bool centreMade = false; // and has XeFGCentre.hlsl's square
+		uint32_t stillTurn = 0; // which of its two states is the last pair's
 		std::shared_ptr<Failures> failures; // the device's
 		std::function<bool()> done;         // whether the GPU is through the last evaluation that used the port
 		bool tracked = false;               // and whether that is more than a guess (DeferredDestroy::Entry)
@@ -1617,9 +1615,6 @@ namespace
 			s = {};
 		}
 		s.asked = s.kept;
-		old->uiCounts = std::move(port.uiCounts);
-		old->uiCountsReadback = std::move(port.uiCountsReadback);
-		port.uiCounted = nullptr;
 		if (const size_t count = old->kernels.size())
 			Log::Info("Network port: {} kernels that only the test ran are freed", count);
 		Retire(std::make_shared<Retired>(Retired{ port.device, nullptr, std::move(old) }), port.done, port.tracked);
@@ -3077,6 +3072,15 @@ namespace
 		return half ? B(SharpBlendMapHalf) : B(SharpBlendMap);
 	}
 
+	// The one with Cleaner UI, only for whole frames with a motion map
+	Blob StillBlendFor(ID3D12Device* device, bool grouped)
+	{
+		const bool half = HalfFloats(device);
+		if (grouped)
+			return half ? B(SharpBlendStillHalfGrouped) : B(SharpBlendStillGrouped);
+		return half ? B(SharpBlendStillHalf) : B(SharpBlendStill);
+	}
+
 	// The two real frames are all of their textures, by the stem's constants
 	bool WholeFrames(const std::vector<uint32_t>& s)
 	{
@@ -3103,14 +3107,14 @@ namespace
 
 	// XeFG's stem by a motion map (shaders/XeFGMotionMap.hlsl), without the textures it stores its four warps in: the sharp
 	// blend samples the ones it reads itself. XeFG's own blend couldn't run after it, so only once the sharp one ran after
-	// this stem, which says that all it takes is there. Cleaner UI (r.bare) needs it whatever the setting says. Done: r has
+	// this stem, which says that all it takes is there. Cleaner UI needs it whatever the setting says. Done: r has
 	// XeFG's state no more. Else nothing was recorded
 	Result RecordStem(Recording& r)
 	{
 		ComPtr<ID3D12Device> device;
 		const auto* s = Constants(r.stem, 6);
 		if (!r.stem.shader->map || !r.stem.shader->blended || !s ||
-			!(r.bare.older || r.motionMap) || s->size() < 51 || FAILED(r.list->GetDevice(IID_PPV_ARGS(&device))))
+			!(r.stillUi.on || r.motionMap) || s->size() < 51 || FAILED(r.list->GetDevice(IID_PPV_ARGS(&device))))
 			return Result::Mismatch;
 		Prepare(device.Get());
 
@@ -3144,6 +3148,28 @@ namespace
 			if (const Result ready = Ready(device.Get(), kernels, "motion map"); ready != Result::Done)
 				return ready;
 
+		// Cleaner UI, without it until its kernels are there
+		bool still = r.stillUi.on && whole && !r.cm;
+		if (r.stillUi.first)
+			port.stillMade = port.centreMade = false;
+		const uint32_t side = NetworkPort::CentreSide((*s)[8], (*s)[9]);
+		if (still)
+		{
+			still = Ready(device.Get(), { B(XeFGStillUi), B(XeFGStillUiKnown), B(XeFGStillUiGrown), B(XeFGPanels), B(XeFGPanelsFound), StillBlendFor(device.Get(), grouped) },
+				"Cleaner UI") == Result::Done;
+			// Twenty words for each 16x16 pixels, and for the panels eight for each 4x4
+			// And the middle square's tiles and two images
+			const uint64_t size = uint64_t(((*s)[8] + 15) / 16) * (((*s)[9] + 15) / 16) * 20 * 4 +
+				uint64_t(((*s)[8] + 3) / 4) * (((*s)[9] + 3) / 4) * 8 * 4 + (uint64_t(side / 8) * (side / 8) + uint64_t(side) * side * 2) * 4;
+			if (still && (!port.stillUi || port.stillUi->GetDesc().Width < size))
+			{
+				Retire(port.stillUi);
+				port.stillUi = CreateBuffer(size);
+				port.stillMade = port.centreMade = false;
+				still = port.stillUi != nullptr;
+			}
+		}
+
 		constexpr auto Cbv = D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
 		const D3D12_GPU_DESCRIPTOR_HANDLE mapInputs[] = { Descriptor(r.stem, Srv, 4), Descriptor(r.stem, Srv, 5),
 			Descriptor(r.stem, Srv, 8) };
@@ -3161,6 +3187,8 @@ namespace
 		const uint64_t size = uint64_t(width + 2) * (height + 2) * (r.quarters ? 24 : 16);
 		auto constants = *s;
 		constants[49] |= r.quarters ? 2u : 0u;
+		if (still)
+			constants[49] |= r.stillUi.strength << 8 | (port.stillTurn ^ 1) << 17;
 		if (!port.motionMap || port.motionMap->GetDesc().Width < size)
 		{
 			Retire(port.motionMap);
@@ -3182,6 +3210,58 @@ namespace
 		setUav(r.list, 1 + UINT(std::size(mapInputs)), port.motionMap->GetGPUVirtualAddress());
 		// Groups of 16x16 cells
 		dispatch(r.list, (width + 2 + 15) / 16, (height + 2 + 15) / 16, 1);
+		if (still && !std::exchange(port.stillMade, true))
+		{
+			// Beside the map, neither reads the other's
+			const D3D12_GPU_DESCRIPTOR_HANDLE stillInputs[] = { Descriptor(r.stem, Srv, 2), Descriptor(r.stem, Srv, 3), Descriptor(r.stem, Srv, 4) };
+			Timing::Enter(r.list, Timing::StillUi);
+			Use(r.list, K(XeFGStillUi));
+			setConstants(r.list, 0, 51, constants.data(), 0);
+			for (UINT i = 0; i < std::size(stillInputs); i++)
+				setTable(r.list, 1 + i, stillInputs[i]);
+			setUav(r.list, 1 + UINT(std::size(stillInputs)), port.stillUi->GetGPUVirtualAddress());
+			const uint32_t columns = ((*s)[8] + 15) / 16, rows = ((*s)[9] + 15) / 16;
+			dispatch(r.list, (columns + 1) / 2, rows, 1);
+			Use(r.list, K(XeFGPanels));
+			setConstants(r.list, 0, 51, constants.data(), 0);
+			for (UINT i = 0; i < std::size(stillInputs); i++)
+				setTable(r.list, 1 + i, stillInputs[i]);
+			setUav(r.list, 1 + UINT(std::size(stillInputs)), port.stillUi->GetGPUVirtualAddress());
+			dispatch(r.list, (((*s)[8] + 3) / 4 + 15) / 16, (((*s)[9] + 3) / 4 + 7) / 8, 1);
+			const auto& centre = r.stillUi.centre;
+			if (centre.older && centre.newer && centre.side == side &&
+				Ready(device.Get(), { B(XeFGCentre), B(SharpBlendCentre) }, "Cleaner UI's middle") == Result::Done)
+			{
+				const uint32_t square[] = { (*s)[8], (*s)[9], centre.from[0], centre.from[1], side, centre.format };
+				Use(r.list, K(XeFGCentre));
+				setConstants(r.list, 0, UINT(std::size(square)), square, 0);
+				setTable(r.list, 1, stillInputs[0]);
+				setTable(r.list, 2, stillInputs[1]);
+				setSrv(r.list, 3, centre.older->GetGPUVirtualAddress());
+				setSrv(r.list, 4, centre.newer->GetGPUVirtualAddress());
+				setUav(r.list, 5, port.stillUi->GetGPUVirtualAddress());
+				dispatch(r.list, side / 8, side / 8, 1);
+				port.centreMade = true;
+			}
+			const uint32_t known[] = { (*s)[8], (*s)[9], port.stillTurn ^= 1 };
+			// The panels' cells are 4x4 pixels, and their passes and these don't read each other's
+			const uint32_t panelColumns = ((*s)[8] + 3) / 4, panelRows = ((*s)[9] + 3) / 4;
+			for (const uint8_t* kernel : { XeFGStillUiKnown, XeFGStillUiGrown })
+			{
+				UavBarrier(r.list);
+				if (kernel == XeFGStillUiKnown)
+				{
+					Use(r.list, K(XeFGPanelsFound));
+					setConstants(r.list, 0, 3, known, 0);
+					setUav(r.list, 1, port.stillUi->GetGPUVirtualAddress());
+					dispatch(r.list, (panelColumns + 15) / 16, (panelRows + 7) / 8, 1);
+				}
+				Use(r.list, K(kernel));
+				setConstants(r.list, 0, 3, known, 0);
+				setUav(r.list, 1, port.stillUi->GetGPUVirtualAddress());
+				dispatch(r.list, (columns + 7) / 8, (rows + 7) / 8, 1);
+			}
+		}
 		UavBarrier(r.list);
 
 		Timing::Enter(r.list, Timing::Stem);
@@ -3194,6 +3274,12 @@ namespace
 		setUav(r.list, 1 + UINT(std::size(inputs)), port.motionMap->GetGPUVirtualAddress());
 		dispatch(r.list, r.stem.groups[0], r.stem.groups[1], r.stem.groups[2]);
 		r.grouped = grouped;
+		r.still = still;
+		if (still)
+		{
+			ran |= NetworkPort::RanClean;
+			Plugin::cleanUiRan = true;
+		}
 		return Result::Done;
 	}
 
@@ -3210,7 +3296,8 @@ namespace
 			(*s)[12], (*s)[13], (*s)[32], (*s)[33], // the motion vectors' size and base
 			(*s)[16], (*s)[17], (*s)[20], (*s)[21], // the splat's size, the vectors' scale to it
 			(*s)[26], (*s)[27], (*s)[22], (*s)[23], // a cell in output pixels, their offset
-			std::bit_cast<uint32_t>(t / (1.0f - t)), (r.stem.shader->layer == Layer::Stem ? 1u : 0u) | (r.mapped && r.quarters ? 2u : 0u),
+			std::bit_cast<uint32_t>(t / (1.0f - t)), (r.stem.shader->layer == Layer::Stem ? 1u : 0u) | (r.mapped && r.quarters ? 2u : 0u) |
+				(r.still ? r.stillUi.strength << 8 | (r.stillUi.overlay ? 1u << 16 : 0u) : 0u),
 			(*b)[0], (*b)[1], (*b)[2], (*b)[3],     // the back buffer's and the UI's base
 			(*b)[4], (*b)[5], (*b)[14] };           // the HUD-less color's, the UI mode
 		if (r.mapped)
@@ -3224,226 +3311,10 @@ namespace
 		return constants;
 	}
 
-	// check in XeFGUiMask.hlsl: the third to the fifth are what ReportUiCheck reads
-	constexpr uint32_t UiCheckWords = 5;
-
-	// A buffer of the GPU's of so many bytes and the one its words are read from, words
-	bool CreateRead(ComPtr<ID3D12Resource>& buffer, ComPtr<ID3D12Resource>& readback, const volatile uint32_t*& words, uint32_t size)
-	{
-		void* mapped = nullptr;
-		buffer = CreateBuffer(size);
-		readback = CreateBuffer(size, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE);
-		if (!buffer || !readback || FAILED(readback->Map(0, nullptr, &mapped)))
-			return false;
-
-		words = static_cast<const volatile uint32_t*>(mapped);
-		return true;
-	}
-
-	// What a pass just wrote into such a buffer, to be read some frames later
-	void Read(ID3D12GraphicsCommandList* list, ID3D12Resource* buffer, ID3D12Resource* readback, uint32_t size)
-	{
-		D3D12_RESOURCE_BARRIER b{ D3D12_RESOURCE_BARRIER_TYPE_TRANSITION };
-		b.Transition = { buffer, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE };
-		barrier(list, 1, &b);
-		list->CopyBufferRegion(readback, 0, buffer, 0, size);
-		std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
-		barrier(list, 1, &b);
-	}
-
-	// Says whether the GPU takes the game's image without interface, which it decides itself for the very pair of frames
-	void ReportUiCheck()
-	{
-		const uint32_t wait = port.uiChecked[2], share = port.uiChecked[3];
-		Plugin::hudlessShare = port.uiChecked[4] ? int32_t(share) : -1;
-		if (Plugin::hudlessRejected.exchange(wait != 0) == (wait != 0))
-			return;
-		if (wait)
-			Log::Info("Cleaner UI: the game's HUDless image isn't used for now, it differs from the frame in {}% of what moves. A menu "
-				"covers the screen, or it's another frame's or from before the game's last effects", share);
-		else
-			Log::Info("Cleaner UI: the game's HUDless image is used again, it differs from the frame in {}% of what moves", share);
-	}
-
-	// What Cleaner UI's passes for one evaluation take
-	struct Clean
-	{
-		D3D12_GPU_DESCRIPTOR_HANDLE bare[2]{}; // the two images without interface
-		std::vector<uint32_t> constants;       // the blend's
-	};
-
-	// Whether Cleaner UI runs: a second pass over the sharp blend's output, where there's interface (SharpBlend.hlsl's CLEAN).
-	// Records nothing. The views of the two images without it are in XeFG's heap (WaveMatrix::Room). On D3D12OnVk a table can
-	// point into any
-	bool PrepareClean(Recording& r, ID3D12Device* device, const std::vector<uint32_t>& constants, Clean& clean)
-	{
-		if (!r.bare.older || !r.bare.newer || !r.mapped || !WholeFrames(*Constants(r.stem, 6)))
-			return false;
-
-		const bool onVk = D3D12OnVk::IsDevice(device);
-		const Blob kernel = HalfFloats(device) ? B(SharpBlendCleanHalf) : B(SharpBlendClean);
-		if (Ready(device, { B(XeFGUiMask), B(XeFGUiMaskCheck), B(XeFGUiMaskStays), B(XeFGUiMaskNear), kernel }, "Cleaner UI") !=
-			Result::Done)
-			return false;
-
-		constexpr uint32_t Slots = WaveMatrix::RoomSize / 2;
-		if (onVk && !port.bareHeap)
-		{
-			const D3D12_DESCRIPTOR_HEAP_DESC desc{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, Slots * 2,
-				D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE };
-			if (FAILED(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&port.bareHeap))))
-				return false;
-		}
-		const uint32_t slot = port.bareNext++ % Slots;
-		for (uint32_t i = 0; i < 2; i++)
-		{
-			ID3D12Resource* image = i ? r.bare.newer : r.bare.older;
-			D3D12_SHADER_RESOURCE_VIEW_DESC view{ image->GetDesc().Format, D3D12_SRV_DIMENSION_TEXTURE2D,
-				D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING };
-			view.Texture2D.MipLevels = 1;
-			const uint32_t index = slot * 2 + i;
-			D3D12_CPU_DESCRIPTOR_HANDLE cpu{};
-			if (onVk)
-			{
-				const uint64_t offset = uint64_t(index) * port.increment;
-				cpu = { port.bareHeap->GetCPUDescriptorHandleForHeapStart().ptr + SIZE_T(offset) };
-				clean.bare[i] = { port.bareHeap->GetGPUDescriptorHandleForHeapStart().ptr + offset };
-			}
-			else if (!WaveMatrix::Room(Descriptor(r.stem, Srv, 2), index, cpu, clean.bare[i]))
-				return false;
-			device->CreateShaderResourceView(image, &view, cpu);
-		}
-
-		// Two words a cell: its bits, and those of the cells around it too (XeFGUiMask.hlsl)
-		const uint64_t size = uint64_t((constants[0] + 7) / 8) * ((constants[1] + 7) / 8) * 2 * 4;
-		if (!port.uiMask || port.uiMask->GetDesc().Width < size)
-		{
-			Retire(port.uiMask);
-			port.uiMask = CreateBuffer(size);
-			port.uiMasked = false;
-			if (!port.uiMask)
-				return false;
-		}
-
-		if (!port.uiChecked && !CreateRead(port.uiCheck, port.uiCheckReadback, port.uiChecked, UiCheckWords * 4))
-			return false;
-
-		if (!port.uiMasked)
-		{
-			ReportUiCheck();
-			// The check says for how many pairs more the image isn't used, some frames late. With so many left it isn't for this one
-			// either, and all but the check itself would find nothing to do
-			constexpr uint32_t Late = 30;
-			port.uiIdle = r.choice.newPasses && port.uiChecked[2] > Late;
-		}
-		clean.constants = constants;
-		return true;
-	}
-
-	// Once per pair where the two real frames have interface, for the passes below, and whether the image without is of use.
-	// Only the latter for a pair that is uiIdle
-	void RecordMask(Recording& r, const Clean& clean)
-	{
-		if (std::exchange(port.uiMasked, true))
-			return;
-
-		const auto& constants = clean.constants;
-		const auto& bare = clean.bare;
-		const uint32_t width = constants[0], height = constants[1];
-		const uint32_t columns = (width + 7) / 8, rows = (height + 7) / 8;
-		Timing::Enter(r.list, Timing::UiMask);
-		Use(r.list, K(XeFGUiMask));
-		setConstants(r.list, 0, 2, constants.data(), 0);
-		setTable(r.list, 1, Descriptor(r.stem, Srv, 2));
-		setTable(r.list, 2, Descriptor(r.stem, Srv, 3));
-		setTable(r.list, 3, bare[0]);
-		setTable(r.list, 4, bare[1]);
-		setUav(r.list, 5, port.uiMask->GetGPUVirtualAddress());
-		setUav(r.list, 6, port.uiCheck->GetGPUVirtualAddress());
-		dispatch(r.list, columns, rows, 1);
-		UavBarrier(r.list);
-		Timing::Enter(r.list, Timing::UiCheck);
-		Use(r.list, K(XeFGUiMaskCheck));
-		setConstants(r.list, 0, 2, constants.data(), 0);
-		setUav(r.list, 1, port.uiMask->GetGPUVirtualAddress());
-		setUav(r.list, 2, port.uiCheck->GetGPUVirtualAddress());
-		dispatch(r.list, 1, 1, 1);
-		if (!port.uiIdle)
-		{
-			UavBarrier(r.list);
-			// What changes in its place
-			Timing::Enter(r.list, Timing::UiStays);
-			Use(r.list, K(XeFGUiMaskStays));
-			setConstants(r.list, 0, UINT(constants.size()), constants.data(), 0);
-			setTable(r.list, 1, Descriptor(r.stem, Srv, 2));
-			setTable(r.list, 2, Descriptor(r.stem, Srv, 3));
-			setTable(r.list, 3, bare[0]);
-			setTable(r.list, 4, bare[1]);
-			setTable(r.list, 5, Descriptor(r.stem, Srv, 0));
-			setUav(r.list, 6, port.uiMask->GetGPUVirtualAddress());
-			setUav(r.list, 7, port.uiCheck->GetGPUVirtualAddress());
-			setUav(r.list, 8, port.motionMap->GetGPUVirtualAddress());
-			dispatch(r.list, (width + 15) / 16, (height + 15) / 16, 1);
-			UavBarrier(r.list);
-			Timing::Enter(r.list, Timing::UiNear);
-			Use(r.list, K(XeFGUiMaskNear));
-			setConstants(r.list, 0, 2, constants.data(), 0);
-			setUav(r.list, 1, port.uiMask->GetGPUVirtualAddress());
-			setUav(r.list, 2, port.uiCheck->GetGPUVirtualAddress());
-			dispatch(r.list, (columns + 7) / 8, (rows + 7) / 8, 1);
-		}
-
-		// For ReportUiCheck, some frames later
-		Read(r.list, port.uiCheck.Get(), port.uiCheckReadback.Get(), UiCheckWords * 4);
-	}
-
-	// What SharpBlend.hlsl's CLEAN takes, behind kernel's root signature: Cleaner UI's own blend, or COUNT, which has a buffer
-	// (counts) in the place of the picture
-	void SetClean(Recording& r, const Capture& blend, const Clean& clean, Blob kernel, ID3D12Resource* counts)
-	{
-		Use(r.list, K(kernel.data));
-		setConstants(r.list, 0, UINT(clean.constants.size()), clean.constants.data(), 0);
-		const D3D12_GPU_DESCRIPTOR_HANDLE inputs[] = { clean.bare[0], clean.bare[1], Descriptor(r.stem, Srv, 4), Descriptor(r.stem, Srv, 6),
-			Descriptor(blend, Srv, 0), Descriptor(r.stem, Srv, 0), Descriptor(blend, Srv, 5), Descriptor(blend, Srv, 6),
-			Descriptor(blend, Srv, 7), Descriptor(r.stem, Srv, 2), Descriptor(r.stem, Srv, 3) };
-		for (UINT i = 0; i < std::size(inputs); i++)
-			setTable(r.list, 1 + i, inputs[i]);
-		if (counts)
-			setUav(r.list, 12, counts->GetGPUVirtualAddress());
-		else
-			setTable(r.list, 12, Descriptor(blend, Uav, 0));
-		setUav(r.list, 13, port.motionMap->GetGPUVirtualAddress());
-		setUav(r.list, 14, port.uiMask->GetGPUVirtualAddress());
-	}
-
-	// Cleaner UI's blend, after the sharp one. All it reads is written
-	void RecordClean(Recording& r, ID3D12Device* device, const Capture& blend, const Clean& clean)
-	{
-		const uint32_t x = (clean.constants[0] + 15) / 16, y = (clean.constants[1] + 15) / 16;
-		Timing::Enter(r.list, Timing::UiBlend);
-		SetClean(r, blend, clean, HalfFloats(device) ? B(SharpBlendCleanHalf) : B(SharpBlendClean), nullptr);
-		dispatch(r.list, x, y, 1);
-
-		// NetworkPort::Quads
-		if (!r.choice.countUi || port.uiChecked[2])
-			return;
-		constexpr uint32_t Size = 2 * 4;
-		if (!port.uiCounted && !CreateRead(port.uiCounts, port.uiCountsReadback, port.uiCounted, Size))
-			return;
-		if (Ready(device, { B(SharpBlendCount) }, "Cleaner UI's counts") != Result::Done)
-			return;
-		SetClean(r, blend, clean, B(SharpBlendCount), port.uiCounts.Get());
-		dispatch(r.list, x, y, 1);
-		Read(r.list, port.uiCounts.Get(), port.uiCountsReadback.Get(), Size);
-	}
-
 	// XeFG's blend as the dll's sharp one (shaders/SharpBlend.hlsl), which warps with the motion vectors again. All but
 	// Done: XeFG's has to run. After a mapped stem its kernel is there, whatever failed since
 	Result RecordBlend(Recording& r, const Capture& blend)
 	{
-		if (r.bare.first)
-			port.uiMasked = false;
-
 		ComPtr<ID3D12Device> device;
 		if (!r.stem.shader || FAILED(r.list->GetDevice(IID_PPV_ARGS(&device))))
 			return Result::Mismatch;
@@ -3481,7 +3352,8 @@ namespace
 			return Result::Mismatch;
 
 		// Last: a stem the passes belong to can have the map also where this very kernel is missing, which it doesn't take
-		const Blob kernel = SharpBlendFor(device.Get(), r.mapped, r.mapped && WholeFrames(*s), false, r.grouped);
+		const Blob kernel = r.still ? StillBlendFor(device.Get(), r.grouped)
+			: SharpBlendFor(device.Get(), r.mapped, r.mapped && WholeFrames(*s), false, r.grouped);
 		if (const Result ready = Ready(device.Get(), { kernel }, "sharp blend"); ready != Result::Done)
 			return ready;
 
@@ -3491,14 +3363,6 @@ namespace
 			Log::Info("Sharp blend: {}x{}, motion vectors {}x{}, {} bit floats", constants[0], constants[1], constants[16],
 				constants[17], HalfFloats(device.Get()) ? 16 : 32);
 
-		Clean clean;
-		const bool cleans = PrepareClean(r, device.Get(), constants, clean);
-		if (cleans)
-		{
-			ran |= NetworkPort::RanClean;
-			Plugin::cleanUiRan = !Plugin::hudlessRejected;
-		}
-
 		Use(r.list, K(kernel.data));
 		setConstants(r.list, 0, UINT(constants.size()), constants.data(), 0);
 		for (UINT i = 0; i < inputs.size(); i++)
@@ -3506,18 +3370,30 @@ namespace
 		setTable(r.list, 1 + UINT(inputs.size()), output);
 		if (r.mapped)
 			setUav(r.list, 2 + UINT(inputs.size()), port.motionMap->GetGPUVirtualAddress());
+		if (r.still)
+			setUav(r.list, 3 + UINT(inputs.size()), port.stillUi->GetGPUVirtualAddress());
 		// 8x8 threads of 2x2 pixels
 		dispatch(r.list, (constants[0] + 15) / 16, (constants[1] + 15) / 16, 1);
 
-		if (cleans)
+		// The middle again where there is interface, over what that wrote
+		if (r.still && port.centreMade && constants[36] < 2)
 		{
-			RecordMask(r, clean);
-			if (!port.uiIdle)
-			{
-				UavBarrier(r.list);
-				RecordClean(r, device.Get(), blend, clean);
-			}
+			const auto& centre = r.stillUi.centre;
+			auto middle = constants;
+			middle[30] = centre.from[0];
+			middle[31] = centre.from[1];
+			middle[32] = centre.side;
+			UavBarrier(r.list);
+			Use(r.list, K(SharpBlendCentre));
+			setConstants(r.list, 0, UINT(middle.size()), middle.data(), 0);
+			for (UINT i = 0; i < inputs.size(); i++)
+				setTable(r.list, 1 + i, inputs[i]);
+			setTable(r.list, 1 + UINT(inputs.size()), output);
+			setUav(r.list, 2 + UINT(inputs.size()), port.motionMap->GetGPUVirtualAddress());
+			setUav(r.list, 3 + UINT(inputs.size()), port.stillUi->GetGPUVirtualAddress());
+			dispatch(r.list, centre.side / 16, centre.side / 16, 1);
 		}
+
 		return Result::Done;
 	}
 
@@ -4686,7 +4562,7 @@ void NetworkPort::ReplacementFailed(ID3D12Device* device, const char* why)
 }
 
 void NetworkPort::Begin(ID3D12GraphicsCommandList* list, Path path, float time, Pair pair, bool paddedSplat, bool sharp,
-	bool motionMap, bool quarters, bool xefgUpsample, Bare bare, Choice choice)
+	bool motionMap, bool quarters, bool xefgUpsample, StillUi stillUi, Choice choice)
 {
 	ran = 0;
 	for (uint32_t part = 0; part < Parts; part++)
@@ -4746,7 +4622,7 @@ void NetworkPort::Begin(ID3D12GraphicsCommandList* list, Path path, float time, 
 	r.failures = failed;
 	r.sharp = sharp;
 	r.motionMap = motionMap;
-	r.bare = bare;
+	r.stillUi = stillUi;
 	r.choice = choice;
 	Plugin::cleanUiRan = false;
 	recording = &r;
@@ -4775,13 +4651,6 @@ bool NetworkPort::NewPasses(ID3D12Device* device)
 		known = { device, ids >> 16 == RealVendor::Amd && (WaveMatrix::IsRdna2(id) || IsRdna3(id) || IsRdna4(device)) };
 	}
 	return known.second;
-}
-
-NetworkPort::Quads NetworkPort::CountedQuads()
-{
-	std::scoped_lock guard(lock);
-	const auto words = port.uiCounted;
-	return words ? Quads{ words[0], words[1] } : Quads{};
 }
 
 bool NetworkPort::CmFlowsOnHlsl()

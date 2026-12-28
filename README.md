@@ -71,10 +71,15 @@ OptiScaler's menu, which writes it to `OptiScaler.ini`. The tab reminds you whil
   - Sharper motion: keeps the detail of moving textures that XeFG blurs, most visible on roads in racing games. Slightly
     slower on its own, but the motion map below needs it, and with that it's 1-11% faster on an RX 9070 XT. On model `17`
     it costs about 11% (Arc B580).
-  - Cleaner UI, only for model `18`: removes the faint copies of the UI that move along with the scene in fake frames, while
-    the UI stays interpolated, and numbers that change are never a mix of two. Only in games that give a HUD-less image, and
-    only with motion vectors smaller than the output, which in many games takes **Performance tweaks**. 10-20% more GPU time
-    where it runs. It turns itself off while that image is wrong or a menu covers the screen, the tooltip and the log say so.
+  - Cleaner UI, only for model `18`: UI that stands still over a moving scene no longer fades or flickers in fake frames, and
+    see-through panels, like maps and dials, keep their shape and tint. It learns a panel within a second or so of movement.
+    UI that moves or changes is interpolated by XeFG as before. Smoke and flashes behind a panel can leave it patchy. Where
+    the game gives a HUD-less image, crosshairs and hit markers in the middle of the screen stay whole too. The rest works
+    without one, but only with motion vectors smaller than the output, which in many games takes **Performance
+    tweaks**. About 8% more GPU time at 4x and 7-11% at 2x on an RX 9070 XT.
+  - Cleaner UI strength: 100% is the default, 0% turns it off. Higher finds more UI, but may take parts of the scene for UI.
+    **Show**, next to it, colors what it finds in the fake frames: green is held, purple is a see-through panel, yellow is marked
+    but left to XeFG, blue is scene that a copy of the UI is kept out of.
 - **Performance tweaks** (on):
   - Lower res MVs and depth: half the output resolution, where the game upscales by less than 2x (up to 1.9x). Where the game
     gives them at the output's size, the motion map repairs the edges that this costs, elsewhere and on `17` edges of moving
