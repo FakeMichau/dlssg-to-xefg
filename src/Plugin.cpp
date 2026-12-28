@@ -69,22 +69,6 @@ namespace
 		tweak = !Plugin::options.stock && Settings::Switch(variable).value_or(on);
 	}
 
-	// The tab's Quality tweaks
-	void SetQualityTweaks(bool on)
-	{
-		Plugin::options.qualityTweaks = on;
-		SetTweak(Plugin::options.sharpBlend, on, "SHARP");
-		SetTweak(Plugin::options.cleanUi, on, "CLEAN_UI");
-	}
-
-	// and its Performance tweaks
-	void SetPerformanceTweaks(bool on)
-	{
-		Plugin::options.performanceTweaks = on;
-		SetTweak(Plugin::options.halfInputs, on, "HALF_INPUTS");
-		SetTweak(Plugin::options.motionMap, on, "MOTION_MAP");
-	}
-
 	// What OptiScaler.ini has for a key, the default without OptiScaler
 	bool Saved(const char* key, bool byDefault) { return api ? api->GetBool(self, key, byDefault) : byDefault; }
 	int32_t Saved(const char* key, int32_t byDefault) { return api ? api->GetInt(self, key, byDefault) : byDefault; }
@@ -110,11 +94,13 @@ namespace
 		if (!model && options.model == 0 && !Saved("XmxNetwork", true))
 			options.model = XeFGModels::Hlsl;
 
-		// Tweaks is the older switch for both. The ones before it, ShareFlows, HalfInputs and SharpBlend, and CleanUi, MotionMap,
-		// UiByAlpha and UiGlide aren't read anymore
-		const bool tweaks = Saved("Tweaks", true);
-		SetQualityTweaks(!options.stock && Start("TWEAKS", "QualityTweaks", tweaks));
-		SetPerformanceTweaks(!options.stock && Start("TWEAKS", "PerformanceTweaks", tweaks));
+		// Always on, only variables turn them off. Not from the ini: the tab has no switch for them, so what older builds saved
+		// there (QualityTweaks, PerformanceTweaks, Tweaks and the ones before) must not hold
+		const bool tweaks = Settings::Switch("TWEAKS").value_or(true);
+		SetTweak(options.sharpBlend, tweaks, "SHARP");
+		SetTweak(options.cleanUi, tweaks, "CLEAN_UI");
+		SetTweak(options.halfInputs, tweaks, "HALF_INPUTS");
+		SetTweak(options.motionMap, tweaks, "MOTION_MAP");
 		SetCleanUiStrength(Settings::Number("CLEAN_UI_STRENGTH").value_or(Saved("CleanUiStrength", 100)));
 		if (const auto overlay = Settings::Switch("CLEAN_UI_OVERLAY"))
 			options.cleanUiOverlay = *overlay;
@@ -145,17 +131,6 @@ namespace
 	}
 
 	std::string HeldByStock() { return Plugin::options.stock ? Held("STOCK") : ""; }
-
-	// The same for the tab's two tweaks, each of them two settings with a variable of their own
-	std::string HeldTweaks(const char* first, const char* second)
-	{
-		std::string held = HeldByStock();
-		if (held.empty())
-			held = Held("TWEAKS");
-		if (held.empty() && !Held(first).empty() && !Held(second).empty())
-			held = Held(first) + " and " + Held(second);
-		return held;
-	}
 
 	std::string Fixed(const std::string& held)
 	{
@@ -226,6 +201,8 @@ namespace
 			Yellow("Plain XeFG, without anything of dlssg-to-xefg");
 			api->ItemTooltip(Fixed(HeldByStock()).c_str());
 		}
+		else
+			api->TextDisabled("Quality and performance don't represent original XeFG");
 
 		if (state != XeFG::LoadState::Loaded)
 			return;
@@ -316,9 +293,9 @@ namespace
 			}
 
 			api->ItemTooltip((Fixed(held) + std::format("Which of XeFG's networks runs. The image is the same but for Cleaner UI and the\n"
-				"repair of edges with lower res MVs, see the tweaks below. Those are only for 18.\n"
+				"repair of edges with lower res MVs, which are only for 18.\n"
 				"17: on {}, DX12 only.\n"
-				"18: the one every GPU can run, with all the speedups below.\n"
+				"18: the one every GPU can run, with all of the mod's speedups.\n"
 				"Auto: 17, or 18 where 17 can't run.\n"
 				"Changing it recreates XeFG's context at once. A grayed 17 can't run here or couldn't start, see the log.",
 				Plugin::hasXmx ? "the GPU's XMX units" : "Intel's own kernels")).c_str());
@@ -394,36 +371,12 @@ namespace
 			api->Disabled(false);
 		}
 
-		bool qualityTweaks = Plugin::options.qualityTweaks;
-		held = HeldTweaks("SHARP", "CLEAN_UI");
-		const bool sharpBlend = !model.cm || Plugin::options.cmSharpBlend;
-		api->Disabled(!sharpBlend || !held.empty());
-
-		if (api->Checkbox("Quality tweaks", &qualityTweaks))
-		{
-			SetQualityTweaks(qualityTweaks);
-			api->SetBool(self, "QualityTweaks", qualityTweaks);
-		}
-
 		const std::string cleanUi = !model.cleanUi ? notForModel + "."
 			: !Plugin::options.uiInterpolation ? "Only for interpolated UI, turn on UI interpolation."
-			: !Plugin::options.cleanUi ? "Off, Quality tweaks are off."
+			: !Plugin::options.cleanUi ? "Off by an environment variable."
 			: Plugin::options.cleanUiStrength == 0 ? "Off, its strength is 0."
 			: Plugin::cleanUiRan ? "It ran in the last fake frame."
-			: !Plugin::options.halfInputs ? "It needs MVs smaller than the output, here that may take Performance tweaks."
-			: "It didn't run in the last fake frame.";
-		// One of the two can be held alone
-		const auto one = [&](const char* variable) -> std::string
-			{
-				const std::string own = Held(variable);
-				return own.empty() || Plugin::options.stock || held.find(own) != held.npos ? "" : "  " + Fixed(own);
-			};
-		const std::string offFor17 = Held("CM_SHARP").empty() ? "Off for model 17: CmSharpBlend in OptiScaler.ini." : "Off for model 17: " + Held("CM_SHARP") + ".";
-		api->ItemTooltip((Fixed(held) + (!sharpBlend ? offFor17 : std::format(
-			"Sharper motion: keeps the detail of moving textures. Slightly slower.\n{}"
-			"Cleaner UI: UI that stands still over a moving scene no longer fades or flickers in fake frames. Slightly slower.\n{}"
-			"  {}", one("SHARP"), one("CLEAN_UI"), cleanUi))).c_str());
-		api->Disabled(false);
+			: "It didn't run in the last fake frame. It needs MVs smaller than the output.";
 
 		int32_t strength = Plugin::options.cleanUiStrength;
 		held = HeldByStock().empty() ? Held("CLEAN_UI_STRENGTH") : HeldByStock();
@@ -436,8 +389,8 @@ namespace
 			api->SetInt(self, "CleanUiStrength", Plugin::options.cleanUiStrength);
 		}
 
-		api->ItemTooltip((Fixed(held) + "How strongly Cleaner UI holds UI that stands still. 100% is the default, 0% is off.\n"
-			"Higher finds more UI, like see-through panels, but may take parts of the scene for UI.\n"
+		api->ItemTooltip((Fixed(held) + "UI that stands still over a moving scene no longer fades or flickers in fake frames.\n"
+			"100% is the default, 0% is off. Higher finds more UI, like see-through panels, but may take parts of the scene for UI.\n"
 			"Show colors what it finds.\n  " + cleanUi).c_str());
 		api->Disabled(false);
 
@@ -452,31 +405,6 @@ namespace
 		api->ItemTooltip(("Colors what Cleaner UI marked, only in fake frames, so it flickers. Not saved.\n"
 			"Green: UI that is held. Yellow: marked too, but it changes or is next to UI, XeFG interpolates it.\n"
 			"Purple: a see-through panel, taken off the scene and put back. Blue: scene that a copy of the UI is kept out of.\n  " + cleanUi).c_str());
-		api->Disabled(false);
-
-		bool performanceTweaks = Plugin::options.performanceTweaks;
-		held = HeldTweaks("HALF_INPUTS", "MOTION_MAP");
-		api->Disabled(!held.empty());
-
-		if (api->Checkbox("Performance tweaks", &performanceTweaks))
-		{
-			SetPerformanceTweaks(performanceTweaks);
-			api->SetBool(self, "PerformanceTweaks", performanceTweaks);
-		}
-
-		std::string performance = Fixed(held) + "Lower res MVs and depth: half the output's, if upscaling less than 2x. ";
-		// 17 has no splat for the depth that the repair takes
-		performance += model.cm ? "Slightly faster, edges of\nmoving things are a little less accurate.\n"
-			: "Where the game gives them at\nthe output's size the motion map repairs the edges. Off: the game's size, 10-30% more GPU time\n"
-			  "there, 5-10% when upscaling.\n";
-		performance += one("HALF_INPUTS");
-		if (sharpBlend)
-			performance += std::format("Motion map: looks motion up once per motion vector instead of once per pixel, for the same image.\n"
-				"Faster, needs Quality tweaks and MVs smaller than the output.\n{}  {}\n", one("MOTION_MAP"),
-				!Plugin::options.sharpBlend ? "Off, Quality tweaks are off."
-				: Plugin::motionMapRan ? "It ran in the last fake frame." : "It didn't run in the last fake frame.");
-		performance += Plugin::options.stock ? "" : "Fake frames also share their flow nets at 3x and up, which is always on whatever this is set to.";
-		api->ItemTooltip(performance.c_str());
 		api->Disabled(false);
 
 		// Without a HUDless image the UI is interpolated whatever the setting says

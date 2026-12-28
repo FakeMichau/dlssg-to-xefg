@@ -6,9 +6,9 @@
 //                  the tweaks' own variables. The model, 16-bit HDR and how model 17's constants get to the GPU aren't its business
 // MODEL            0 (Auto), 17, 18: the ini's Model
 // VARIANT          0 to 6, Plugin::WaveMatrices: the ini's WaveMatrices
-// TWEAKS           0, 1: both QualityTweaks and PerformanceTweaks
+// TWEAKS           0: the four below off. They have no key in the ini and are on otherwise
 // SHARP, CLEAN_UI, HALF_INPUTS, MOTION_MAP
-//                  0, 1: one of the tweaks in those two, whatever they and TWEAKS say
+//                  0, 1: one of the tweaks, whatever TWEAKS says
 // CLEAN_UI_STRENGTH 0 to 200: the ini's CleanUiStrength, in %
 // UI_INTERPOLATION 0, 1: the ini's UiInterpolation
 // VKD3D_INTEROP    0, 1: the ini's Vkd3dVulkan, and 0 also makes no device over vkd3d-proton's Vulkan one

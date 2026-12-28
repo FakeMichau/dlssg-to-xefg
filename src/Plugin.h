@@ -42,10 +42,6 @@ namespace Plugin
 		// XeFG interpolates the UI with the scene. Off lets it composite the UI from the game's HUDless color, where
 		// the game gives one
 		std::atomic_bool uiInterpolation = true;
-		// The tab's two switches for tweaks that have no setting of their own: sharpBlend and cleanUi, and halfInputs
-		// and motionMap (Plugin.cpp's SetQualityTweaks and SetPerformanceTweaks)
-		std::atomic_bool qualityTweaks = true;
-		std::atomic_bool performanceTweaks = true;
 		// 3X and 4X: XeFG's flow nets run at 0.5 like they do above 4X and at chosen times, so that the generated frames of
 		// a pair share them (NetworkPort::Pair). Default network. Always on, there's only a variable to compare (Settings.h)
 		std::atomic_bool shareFlows = true;
@@ -110,9 +106,7 @@ namespace Plugin
 	inline std::atomic<Xmx> dotProducts = Xmx::Unknown;
 	// and for the CUDA kernels of NVIDIA GPUs with tensor cores (NvCuda)
 	inline std::atomic<Xmx> cuda = Xmx::Unknown;
-	// The last generated frame went by the motion map
-	inline std::atomic_bool motionMapRan = false;
-	// and Cleaner UI's passes
+	// Cleaner UI's passes ran in the last generated frame
 	inline std::atomic_bool cleanUiRan = false;
 	// The game gave a HUDless color with its last real frame
 	inline std::atomic_bool hudlessProvided = false;

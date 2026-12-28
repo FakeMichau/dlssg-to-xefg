@@ -3733,7 +3733,6 @@ namespace
 				std::scoped_lock guard(lock);
 				r.mapped = RecordStem(r) == Result::Done;
 			}
-			Plugin::motionMapRan = r.mapped;
 			if (!r.mapped)
 				return false;
 			ran |= NetworkPort::RanMap;
@@ -4083,7 +4082,6 @@ namespace
 					std::scoped_lock guard(lock);
 					r->mapped = RecordStem(*r) == Result::Done;
 				}
-				Plugin::motionMapRan = r->mapped;
 				quartersUsable = r->mapped && r->canQuarter;
 				if (r->mapped)
 					ran |= NetworkPort::RanMap | (r->quarters ? NetworkPort::RanQuarters : 0) | (r->grouped ? NetworkPort::RanGrouped : 0);

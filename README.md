@@ -7,7 +7,7 @@ on AMD, Intel and older Nvidia cards. Inspired by Nukem9's [dlssg-to-fsr3](https
 
 - Up to 6x frame generation. XeFG normally stops at 4x, and at 2x on non-Intel cards.
 - Works in DirectX 12 and Vulkan games.
-- Optional tweaks for all GPUs: sharper motion, a cleaner UI and lower res MVs/depth (read about them below).
+- Quality and performance tweaks for all GPUs, always on. Quality and performance don't represent original XeFG.
 - RDNA3 and RDNA4 get the biggest boost thanks to reimplementing some shaders on INT8 matrices (WMMA on DX12, cooperative
   matrices on Vulkan) and optimizing the kernels to take advantage of that.
 - RDNA2 runs those kernels on INT8 dot products instead, on DX12 and on Vulkan with RADV. With RADV seven of
@@ -73,7 +73,7 @@ OptiScaler's menu, which writes it to `OptiScaler.ini`.
 
 - **Model** (Auto): which of XeFG's networks runs. Only there on Intel GPUs. It replaces the XMX network checkbox. Changing
   it recreates XeFG.
-  - `18`: the default network, for every GPU and with all the speedups below.
+  - `18`: the default network, for every GPU and with all of this mod's speedups.
   - `17`: the same network on XMX, or on Intel's own kernels on Intel GPUs without it. Intel and DX12 only. A third faster
     than `18` on an Arc B580.
   - Auto takes `17` on Intel GPUs that can run it and `18` on all others.
@@ -82,27 +82,10 @@ OptiScaler's menu, which writes it to `OptiScaler.ini`.
   - `DP4a (AMD)`: INT8 dot products, Auto's pick on RDNA2, and on RDNA3 and RDNA4 with RADV where the matrices can't run.
   - `WMMA (AMD)`, or `Coop matrix` on Vulkan: INT8 matrices, Auto's pick on RDNA3 and RDNA4.
   - `Cuda (Nvidia)`: the tensor cores of RTX cards, Auto's pick there.
-- **Quality tweaks** (on):
-  - Sharper motion: keeps the detail of moving textures that XeFG blurs, most visible on roads in racing games. Slightly
-    slower on its own, but the motion map below needs it, and with that it's 1-11% faster on an RX 9070 XT, 17-19% in a game
-    at 4K 2x. On model `17` it costs about 11% (Arc B580).
-  - Cleaner UI, only for model `18`: UI that stands still over a moving scene no longer fades or flickers in fake frames, and
-    see-through panels, like maps and dials, keep their shape and tint. It learns a panel within a second or so of movement.
-    UI that moves or changes is interpolated by XeFG as before. Smoke and flashes behind a panel can leave it patchy. Where
-    the game gives a HUD-less image, crosshairs and hit markers in the middle of the screen stay whole too. The rest works
-    without one, but only with motion vectors smaller than the output, which in many games takes **Performance
-    tweaks**. About 8% more GPU time at 4x and 7-11% at 2x on an RX 9070 XT.
-  - Cleaner UI strength: 100% is the default, 0% turns it off. Higher finds more UI, but may take parts of the scene for UI.
-    **Show**, next to it, colors what it finds in the fake frames: green is held, purple is a see-through panel, yellow is marked
-    but left to XeFG, blue is scene that a copy of the UI is kept out of.
-- **Performance tweaks** (on):
-  - Lower res MVs and depth: half the output resolution, where the game upscales by less than 2x (up to 1.9x). Where the game
-    gives them at the output's size, the motion map repairs the edges that this costs, elsewhere and on `17` edges of moving
-    things are a little less accurate. Turned off they keep the game's size, which takes 10-30% more GPU time on an RX 9070 XT
-    where that is the output's and 5-10% where the game upscales.
-  - Motion map: motion is looked up once per motion vector instead of once per pixel, the image stays the same but for
-    rounding. 10-17% faster on RDNA4 and RDNA3 cards, 15-25% on RDNA2, 26% on a GTX 1080, 4-5% on an Arc B580, not measured on
-    others. Needs **Quality tweaks**, and motion vectors smaller than the output.
+- **Cleaner UI strength** (100%), only for model `18`: UI that stands still over a moving scene no longer fades or flickers in
+  fake frames. 0% turns it off. Higher finds more UI, but may take parts of the scene for UI. **Show**, next to it, colors what
+  it finds in the fake frames: green is held, purple is a see-through panel, yellow is marked but left to XeFG, blue is scene
+  that a copy of the UI is kept out of.
 - **UI interpolation** (on): turn it off if UI glitching is distracting to you. Only available in games that give a
   HUD-less image.
 - **Run on vkd3d-proton's Vulkan device** (on): Linux only, shows up where XeFG can run there. Leave it on.
