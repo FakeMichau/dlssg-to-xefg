@@ -120,8 +120,9 @@ namespace NetworkPort
 	void Begin(ID3D12GraphicsCommandList* list, WaveMatrix::Path path, float time, Pair pair = {}, bool paddedSplat = false,
 		bool sharp = false, bool motionMap = true, bool quarters = false, bool xefgUpsample = false, StillUi stillUi = {}, Choice choice = {});
 
-	// Whether Choice::newPasses is known to be faster on the device's GPU: on AMD's RDNA2, RDNA3 and RDNA4. By 0.7 to 1.7% in six
-	// tests on an RX 6700M, an RX 6650 XT and an RX 7900 XT, and 1 to 2% on an RX 9070 XT
+	// Whether Choice::newPasses is known to be faster on the device's GPU: on AMD's RDNA2, RDNA3 and RDNA4 and NVIDIA's RTX 50. By
+	// 0.7 to 1.7% in six tests on an RX 6700M, an RX 6650 XT and an RX 7900 XT, 1 to 2% on an RX 9070 XT, and 2.2% in one test on an
+	// RTX 5070 Ti
 	bool NewPasses(ID3D12Device* device);
 
 	// There are sets beside Present on device for that path

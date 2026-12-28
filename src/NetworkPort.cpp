@@ -210,6 +210,10 @@ namespace
 			id == 0x1586 || id == 0x1114 || id == 0x1902;
 	}
 
+	// By PCI device: NVIDIA's GB202, GB203, GB206 and GB207, then GB205, with their laptop and workstation cards. Not GB20B, which
+	// shares the CPU's memory
+	bool IsRtx50(uint32_t id) { return (id >= 0x2B80 && id <= 0x2DFF) || (id >= 0x2F00 && id <= 0x2F7F); }
+
 	// DLSSG_TO_XEFG_QUAD_UPS, 0 or 1, decides for any GPU, to compare
 	bool QuadUps(bool byDefault)
 	{
@@ -4668,7 +4672,8 @@ bool NetworkPort::NewPasses(ID3D12Device* device)
 	if (known.first != device)
 	{
 		const uint32_t ids = RealVendor::PciIds(device), id = ids & 0xFFFF;
-		known = { device, ids >> 16 == RealVendor::Amd && (WaveMatrix::IsRdna2(id) || IsRdna3(id) || IsRdna4(device)) };
+		known = { device, (ids >> 16 == RealVendor::Amd && (WaveMatrix::IsRdna2(id) || IsRdna3(id) || IsRdna4(device))) ||
+			(ids >> 16 == RealVendor::Nvidia && IsRtx50(id)) };
 	}
 	return known.second;
 }

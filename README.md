@@ -121,10 +121,10 @@ Please post both lines with the game's name in an [issue](https://github.com/Fak
 The numbers decide what gets turned on for GPUs like yours.
 
 - The first line compares. `XeFG alone` is Intel's XeFG without anything of this mod, and a plus means that much slower than your
-  settings. `new passes` (Nvidia, Intel and AMD before RDNA2) is a newer way to do the same work that is off until someone
-  measured it on such a GPU. Where the newer way is on already the row is what it replaced: `old passes` (RDNA2, RDNA3 and
-  RDNA4), `no early loads` (RX 9000 on Windows), `old kernels` and the step between, `RDNA2 kernels` (RDNA2 on Linux). Rows
-  that wouldn't change anything on your GPU or in your game are left out, and `not created` names what your driver didn't take.
+  settings. `new passes` (Nvidia before RTX 50, Intel and AMD before RDNA2) is a newer way to do the same work that is off until
+  someone measured it on such a GPU. Where the newer way is on already the row is what it replaced: `old passes` (RTX 50, RDNA2,
+  RDNA3 and RDNA4), `no early loads` (RX 9000 on Windows), `old kernels` and the step between, `RDNA2 kernels` (RDNA2 on
+  Linux). Rows that wouldn't change anything on your GPU or in your game are left out, and `not created` names what your driver didn't take.
 - The second line says where the time of a fake frame goes with your settings. It's measured at the end with a time stamp around
   every pass, which costs a little itself, so its sum is above the first line's time. On model `17` there is none.
 

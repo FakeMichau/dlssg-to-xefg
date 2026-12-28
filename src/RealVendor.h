@@ -18,6 +18,7 @@ namespace RealVendor
 {
 	constexpr uint32_t Amd = 0x1002;
 	constexpr uint32_t Intel = 0x8086;
+	constexpr uint32_t Nvidia = 0x10DE;
 
 	// The GPU's PCI vendor << 16 | device: from the Vulkan device behind D3D12OnVk or vkd3d-proton, else from the
 	// kernel-mode driver. Where neither says, AMD without a device id if AMD's driver extension answers, else 0.
