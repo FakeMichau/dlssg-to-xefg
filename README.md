@@ -10,7 +10,7 @@ on AMD, Intel and older Nvidia cards. Inspired by Nukem9's [dlssg-to-fsr3](https
 - Quality and performance tweaks for all GPUs, always on. Quality and performance don't represent original XeFG.
 - RDNA3 and RDNA4 get the biggest boost thanks to reimplementing some shaders on INT8 matrices (WMMA on DX12, cooperative
   matrices on Vulkan) and optimizing the kernels to take advantage of that.
-- RDNA2 runs those kernels on INT8 dot products instead, on DX12 and on Vulkan with RADV. With RADV seven of
+- RDNA2 runs those kernels on INT8 dot products instead, on DX12 and Vulkan. With RADV seven of
   the U-Net's twelve layers take kernels with fewer products, which are Valarck's, from a
   [fork](https://github.com/Valarck82/xefg-FakeMichau-tuned-by-Valarck) of this mod: about 6% less GPU time on an RX 6700M.
 - Nvidia RTX cards run them as CUDA kernels on their tensor cores, on DX12 and Vulkan with any driver, vkd3d-proton
@@ -79,7 +79,8 @@ OptiScaler's menu, which writes it to `OptiScaler.ini`.
   - Auto takes `17` on Intel GPUs that can run it and `18` on all others.
 - **Variant**: which kernels run model `18`, the image is the same with all of them. Leave it on Auto.
   - `Stock`: XeFG's own shaders.
-  - `DP4a (AMD)`: INT8 dot products, Auto's pick on RDNA2, and on RDNA3 and RDNA4 with RADV where the matrices can't run.
+  - `DP4a (AMD)`: INT8 dot products, Auto's pick on RDNA2, and on RDNA3 and RDNA4 where the matrices can't run, but not
+    in DX12 games on Windows.
   - `WMMA (AMD)`, or `Coop matrix` on Vulkan: INT8 matrices, Auto's pick on RDNA3 and RDNA4.
   - `Cuda (Nvidia)`: the tensor cores of RTX cards, Auto's pick there.
 - **Cleaner UI strength** (100%), only for model `18`: UI that stands still over a moving scene no longer fades or flickers in

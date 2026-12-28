@@ -70,9 +70,10 @@ namespace D3D12OnVk
 
 	// Whether the network port's int8 dot product kernels run on the device: packed 4x8-bit signed dot products the GPU
 	// accelerates (VK_KHR_shader_integer_dot_product) and compute subgroups of DotSubgroupSize. Preferred: they are
-	// what the port runs unless told otherwise, on RDNA2 (GFX10.3) on RADV, where they were made for; other GPUs only
-	// run them when picked. Fallback: faster than XeFG's own shaders, so also where nothing better runs, on RDNA3 and RDNA4 on
-	// RADV (measured on an RX 9070 XT). DLSSG_TO_XEFG_DOT=1 prefers them wherever they run, over cooperative matrices and CUDA kernels too, =0 says
+	// what the port runs unless told otherwise, on RDNA2 (GFX10.3), where they were made for; other GPUs only run them
+	// when picked. Fallback: faster than XeFG's own shaders, so also where nothing better runs, on RDNA3 and RDNA4
+	// (measured on an RX 9070 XT with RADV). Both on RADV and on AMD's Windows driver, where nobody has timed them.
+	// DLSSG_TO_XEFG_DOT=1 prefers them wherever they run, over cooperative matrices and CUDA kernels too, =0 says
 	// they don't
 	enum class DotProducts { None, Usable, Fallback, Preferred };
 	constexpr const char* Name(DotProducts dots)

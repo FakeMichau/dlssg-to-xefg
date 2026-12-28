@@ -47,7 +47,7 @@ namespace WaveMatrix
 		// The network port's DXIL dot product kernels (dot4add_i8packed, [WaveSize]): Shader Model 6.6 and waves of
 		// their size. D3D12 doesn't say whether the GPU accelerates the dot products, so they're Preferred (what Auto
 		// runs) only on RDNA2, where they were made for: on vkd3d-proton found as on Vulkan from the Vulkan device
-		// behind it (D3D12OnVk::GpuDotProducts, RADV only, which also has them as RDNA3's and RDNA4's Fallback), else by the PCI device id the kernel-mode driver reports,
+		// behind it (D3D12OnVk::GpuDotProducts, which also has them as RDNA3's and RDNA4's Fallback), else by the PCI device id the kernel-mode driver reports,
 		// which adapter spoofers don't change. Waves of 32 there (64 on GFX11 on vkd3d-proton). DLSSG_TO_XEFG_DOT and
 		// DLSSG_TO_XEFG_DOT_WAVE as on Vulkan (D3D12OnVk::DotSettings)
 		D3D12OnVk::DotSupport dots;

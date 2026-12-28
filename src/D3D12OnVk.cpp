@@ -3,6 +3,7 @@
 #include "Log.h"
 #include "NetworkPort.h"
 #include "Settings.h"
+#include "WaveMatrix.h"
 
 #include <dxil_spirv_c.h>
 #include <wrl/client.h>
@@ -2968,7 +2969,8 @@ namespace
 
 // AMD's GPUs are told apart by what their ISA has, not by name: GFX11 on (RDNA3, RDNA4) accelerates mixed-signedness
 // dot products, the older ones don't; of those, RADV has ray tracing from GFX10.3 (RDNA2) on, and the one other GPU
-// with its instructions (GFX1013) has no dot products
+// with its instructions (GFX1013) has no dot products. On AMD's Windows driver RDNA2 goes by PCI device id, like on
+// D3D12 there
 D3D12OnVk::DotSupport D3D12OnVk::GpuDotProducts(PFN_vkGetInstanceProcAddr getInstanceProcAddr, VkInstance instance,
 	VkPhysicalDevice physicalDevice)
 {
@@ -2990,12 +2992,13 @@ D3D12OnVk::DotSupport D3D12OnVk::GpuDotProducts(PFN_vkGetInstanceProcAddr getIns
 
 	const bool amd = properties.properties.vendorID == 0x1002;
 	const bool gfx11 = amd && properties13.integerDotProduct4x8BitPackedMixedSignednessAccelerated;
-	const bool rdna2 = amd && !gfx11 && driver.driverID == VK_DRIVER_ID_MESA_RADV &&
-		HasExtension(vk, physicalDevice, VK_KHR_RAY_QUERY_EXTENSION_NAME);
+	const bool radv = driver.driverID == VK_DRIVER_ID_MESA_RADV, windows = driver.driverID == VK_DRIVER_ID_AMD_PROPRIETARY;
+	const bool rdna2 = amd && !gfx11 && ((radv && HasExtension(vk, physicalDevice, VK_KHR_RAY_QUERY_EXTENSION_NAME)) ||
+		(windows && WaveMatrix::IsRdna2(properties.properties.deviceID)));
 	const bool usable = properties13.integerDotProduct4x8BitPackedSignedAccelerated && features13.subgroupSizeControl &&
 		features13.computeFullSubgroups && (properties13.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
 		(properties11.subgroupSupportedOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT);
-	const bool fallback = gfx11 && driver.driverID == VK_DRIVER_ID_MESA_RADV;
+	const bool fallback = gfx11 && (radv || windows);
 	return DotSettings(!usable ? DotProducts::None : rdna2 ? DotProducts::Preferred : fallback ? DotProducts::Fallback
 		: DotProducts::Usable, gfx11 ? 64 : 32, properties13.minSubgroupSize, properties13.maxSubgroupSize);
 }
