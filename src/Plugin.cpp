@@ -11,11 +11,8 @@
 #include "optiscaler_plugin.h"
 
 #include <algorithm>
-#include <cctype>
-#include <filesystem>
 #include <format>
 #include <iterator>
-#include <map>
 #include <mutex>
 #include <string>
 
@@ -165,59 +162,6 @@ namespace
 		return held.empty() ? "" : std::format("Fixed by the environment variable {}.\n", held);
 	}
 
-	// The settings changed in the tab, by key: what they were before the first change and what they are. OptiScaler keeps them in
-	// memory until the user saves its settings. The dll doesn't do that by itself, it would write all of OptiScaler's
-	struct Change
-	{
-		std::string before, now;
-	};
-	std::map<std::string, Change> changes;
-	ULONGLONG savedCheckedAt = 0;
-
-	void Changed(const char* key, std::string before, std::string now)
-	{
-		changes.try_emplace(key, std::move(before)).first->second.now = std::move(now);
-		savedCheckedAt = 0;
-	}
-
-	void Save(const char* key, bool value)
-	{
-		api->SetBool(self, key, value);
-		Changed(key, value ? "false" : "true", value ? "true" : "false");
-	}
-
-	void Save(const char* key, int32_t before, int32_t value)
-	{
-		api->SetInt(self, key, value);
-		Changed(key, std::to_string(before), std::to_string(value));
-	}
-
-	// Whether some of them aren't in OptiScaler.ini, which is above this dll's custom\<name>\dlssg. Looked at once a second.
-	// Where it isn't there, or has no such key, what was before the first change counts as saved
-	bool Unsaved()
-	{
-		static bool unsaved = false;
-		if (changes.empty() || (savedCheckedAt && GetTickCount64() - savedCheckedAt < 1000))
-			return !changes.empty() && unsaved;
-		savedCheckedAt = GetTickCount64();
-
-		static const auto folder = ThisModulePath().parent_path().parent_path();
-		static const auto ini = folder.parent_path().parent_path() / L"OptiScaler.ini";
-		static const auto section = L"Plugin." + folder.filename().wstring();
-
-		unsaved = std::ranges::any_of(changes, [](const auto& change)
-			{
-				wchar_t text[64]{};
-				GetPrivateProfileStringW(section.c_str(), std::filesystem::path(change.first).c_str(), L"", text,
-					DWORD(std::size(text)), ini.c_str());
-				std::string saved;
-				for (const wchar_t* c = text; *c; c++)
-					saved += *c < 128 ? char(std::tolower(int(*c))) : '?';
-				return (saved.empty() || saved == "auto" ? change.second.before : saved) != change.second.now;
-			});
-		return unsaved;
-	}
-
 	void Green(const char* text) { api->TextColored(0.45f, 0.85f, 0.45f, 1.0f, text); }
 	void Yellow(const char* text) { api->TextColored(1.0f, 0.8f, 0.3f, 1.0f, text); }
 	void Red(const char* text) { api->TextColored(1.0f, 0.45f, 0.4f, 1.0f, text); }
@@ -364,10 +308,11 @@ namespace
 
 			if (api->Combo("Model", &item, items, int32_t(std::size(Models)), disabled))
 			{
-				Save("Model", Plugin::options.model.exchange(Models[item]), Models[item]);
+				Plugin::options.model = Models[item];
+				api->SetInt(self, "Model", Models[item]);
 				// The older checkbox, off means 18 where Model is Auto
 				if (!api->GetBool(self, "XmxNetwork", true))
-					Save("XmxNetwork", true);
+					api->SetBool(self, "XmxNetwork", true);
 			}
 
 			api->ItemTooltip((Fixed(held) + std::format("Which of XeFG's networks runs. The image is the same but for Cleaner UI and the\n"
@@ -407,7 +352,8 @@ namespace
 		if (api->Combo("Variant", &item, items, int32_t(std::size(items)), disabled))
 		{
 			// Still under the item's older name, for the settings people have
-			Save("WaveMatrices", int32_t(Plugin::options.waveMatrices.exchange(values[item])), int32_t(values[item]));
+			Plugin::options.waveMatrices = values[item];
+			api->SetInt(self, "WaveMatrices", int32_t(values[item]));
 		}
 
 		api->ItemTooltip((Fixed(held) + (!model.ownKernels ? notForModel : none
@@ -439,7 +385,7 @@ namespace
 			if (api->Checkbox("Run on vkd3d-proton's Vulkan device", &vkd3dVulkan))
 			{
 				Plugin::options.vkd3dVulkan = vkd3dVulkan;
-				Save("Vkd3dVulkan", vkd3dVulkan);
+				api->SetBool(self, "Vkd3dVulkan", vkd3dVulkan);
 			}
 
 			api->ItemTooltip((Fixed(held) + "XeFG runs on the Vulkan device behind vkd3d-proton's D3D12. Off runs it on vkd3d-proton's\n"
@@ -456,7 +402,7 @@ namespace
 		if (api->Checkbox("Quality tweaks", &qualityTweaks))
 		{
 			SetQualityTweaks(qualityTweaks);
-			Save("QualityTweaks", qualityTweaks);
+			api->SetBool(self, "QualityTweaks", qualityTweaks);
 		}
 
 		const std::string cleanUi = !model.cleanUi ? notForModel + "."
@@ -479,8 +425,7 @@ namespace
 			"  {}", one("SHARP"), one("CLEAN_UI"), cleanUi))).c_str());
 		api->Disabled(false);
 
-		const int32_t strengthBefore = Plugin::options.cleanUiStrength;
-		int32_t strength = strengthBefore;
+		int32_t strength = Plugin::options.cleanUiStrength;
 		held = HeldByStock().empty() ? Held("CLEAN_UI_STRENGTH") : HeldByStock();
 		const bool cleans = model.cleanUi && Plugin::options.cleanUi && Plugin::options.uiInterpolation;
 		api->Disabled(!cleans || !held.empty());
@@ -488,7 +433,7 @@ namespace
 		if (api->SliderInt("Cleaner UI strength", &strength, 0, 200, "%d%%"))
 		{
 			SetCleanUiStrength(strength);
-			Save("CleanUiStrength", strengthBefore, Plugin::options.cleanUiStrength);
+			api->SetInt(self, "CleanUiStrength", Plugin::options.cleanUiStrength);
 		}
 
 		api->ItemTooltip((Fixed(held) + "How strongly Cleaner UI holds UI that stands still. 100% is the default, 0% is off.\n"
@@ -516,7 +461,7 @@ namespace
 		if (api->Checkbox("Performance tweaks", &performanceTweaks))
 		{
 			SetPerformanceTweaks(performanceTweaks);
-			Save("PerformanceTweaks", performanceTweaks);
+			api->SetBool(self, "PerformanceTweaks", performanceTweaks);
 		}
 
 		std::string performance = Fixed(held) + "Lower res MVs and depth: half the output's, if upscaling less than 2x. ";
@@ -543,7 +488,7 @@ namespace
 		if (api->Checkbox("UI interpolation", &uiInterpolation))
 		{
 			Plugin::options.uiInterpolation = uiInterpolation;
-			Save("UiInterpolation", uiInterpolation);
+			api->SetBool(self, "UiInterpolation", uiInterpolation);
 		}
 
 		api->ItemTooltip((Fixed(held) + (hudlessProvided
@@ -559,10 +504,6 @@ namespace
 			Plugin::options.debugLines = debugLines;
 
 		api->ItemTooltip("XeFG draws debug lines into the frames it generated. Not saved.");
-
-		// Last, what's above must not move under the mouse
-		if (Unsaved())
-			Yellow("Changed for this session only. To keep it press Save Settings (Save INI) in OptiScaler's menu.");
 	}
 
 	void CopyText(const std::string& text)

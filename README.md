@@ -23,30 +23,45 @@ on AMD, Intel and older Nvidia cards. Inspired by Nukem9's [dlssg-to-fsr3](https
 
 ## Installing
 
-You need [OptiScaler](https://github.com/optiscaler/OptiScaler).
+You need OptiScaler v10, for now only out as a [nightly build](https://github.com/optiscaler/OptiScaler-nightly/releases).
+The 0.9 releases don't support this mod.
 
-1. Download the zip from the latest release.
-2. Extract it into your OptiScaler folder (the one with `OptiScaler.ini`). It adds a `custom` folder.
-3. The OptiScaler folder also needs `libxess_fg.dll` from XeFG 1.3.1 or 1.3.4, unless the game already comes with
-   one.
-4. Start the game, open the OptiScaler menu and set up frame generation in one of these two ways:
+1. Download the zip from the [latest release](https://github.com/FakeMichau/dlssg-to-xefg/releases/latest).
+2. Go to where `OptiScaler.ini` is, open the `OptiScaler` **subfolder** there and extract the zip inside it. It has to look
+   like this:
+
+   ```
+   OptiScaler.ini
+   OptiScaler\
+     libxess_fg.dll
+     custom\
+       dlssg-to-xefg\
+         dlssg\
+           dlssg_to_xefg_intel_is_better.dll
+   ```
+
+3. Leave OptiScaler's `libxess_fg.dll` where it is, this mod uses it. If it's missing, put one from XeFG 1.3.1 or 1.3.4 there.
+4. Start the game, open the OptiScaler menu (Insert) and set up frame generation in one of these two ways:
 
    **The game has DLSS Frame Generation**
 
    - **FG Input**: `DLSSG via Nvngx`
    - **FG Nvngx**: `dlssg-to-xefg`
-   - Turn on DLSS Frame Generation in the game's settings.
 
    **The game doesn't have it, or you want another input**
 
    - **FG Input**: any other one, for example `OptiFG (Upscaler)` or `FSR 3.1 FG`
    - **FG Output**: `DLSSG`
    - **FG Nvngx Replacement**: `dlssg-to-xefg`
-   - This way also needs the Streamline dlls in OptiScaler's `streamline` folder.
+   - This way also needs the Streamline dlls in `OptiScaler\streamline`. `Streamlined_fetcher_windows.bat` in the
+     `OptiScaler` folder downloads them there.
 
 5. Click **Save Settings** and restart the game.
+6. Turn frame generation on: DLSS Frame Generation in the game's settings for the first way, which many games only offer after
+   that restart. For the second way set **Frame Gen** to `2X` or more in the OptiScaler menu, and with an input like
+   `FSR 3.1 FG` turn on that frame generation in the game too.
 
-After that you'll find a **dlssg-to-xefg** tab under Plugins in the OptiScaler menu.
+After that you'll find a **dlssg-to-xefg** tab in the OptiScaler menu, after its own tabs.
 
 ## Settings
 
@@ -54,7 +69,7 @@ The tab shows whether XeFG is running and how much GPU time it takes. When fake 
 repeated, it says so in yellow, with the reason.
 
 A change in the tab works at once, but it's gone when you close the game unless you press **Save Settings** (**Save INI**) in
-OptiScaler's menu, which writes it to `OptiScaler.ini`. The tab reminds you while there is something to save.
+OptiScaler's menu, which writes it to `OptiScaler.ini`.
 
 - **Model** (Auto): which of XeFG's networks runs. Only there on Intel GPUs. It replaces the XMX network checkbox. Changing
   it recreates XeFG.
