@@ -23,7 +23,7 @@
 // QUAD_UPS 0, 1; DOT 0, 1; DOT_WAVE 32, 64; CUDA 0; COOPERATIVE_MATRIX 0; COOP_RDNA3_EMU 1
 //                  which kernels run
 // KERNEL_SET       0, 1, 2, 3: one of NetworkPort::KernelSet instead of the GPU's own or turns of all, on RDNA2 through Vulkan
-// EARLY_LOADS      1: the AMD intrinsics' second set of kernels, which only a test runs otherwise (RDNA4 on Windows)
+// EARLY_LOADS      0: the AMD intrinsics' first set of kernels, which only a test runs otherwise (RDNA4 on Windows)
 // WMMA 0; WMMA_LAYOUT rdna4, rdna3, rdna3emu; WMMA_SELFTEST 0, fail
 //                  AMD's intrinsics
 // FAIL             what is made to fail, NetworkPort.cpp's FailOnPurpose

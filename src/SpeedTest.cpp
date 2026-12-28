@@ -153,7 +153,7 @@ namespace
 		tweaks.cmSharpBlend = o.cmSharpBlend;
 		static const auto newPasses = ::Settings::Switch("NEW_PASSES");
 		static const auto kernelSet = ::Settings::Number("KERNEL_SET");
-		static const bool earlyLoads = ::Settings::Switch("EARLY_LOADS").value_or(false);
+		static const bool earlyLoads = ::Settings::Switch("EARLY_LOADS").value_or(true);
 		static uint32_t frames = 0;
 		tweaks.choice.newPasses = newPasses ? *newPasses : NetworkPort::NewPasses(device);
 		// 3: turns of 4 real frames

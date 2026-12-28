@@ -69,8 +69,8 @@ OptiScaler's menu, which writes it to `OptiScaler.ini`. The tab reminds you whil
   - `Cuda (Nvidia)`: the tensor cores of RTX cards, Auto's pick there.
 - **Quality tweaks** (on):
   - Sharper motion: keeps the detail of moving textures that XeFG blurs, most visible on roads in racing games. Slightly
-    slower on its own, but the motion map below needs it, and with that it's 1-11% faster on an RX 9070 XT. On model `17`
-    it costs about 11% (Arc B580).
+    slower on its own, but the motion map below needs it, and with that it's 1-11% faster on an RX 9070 XT, 17-19% in a game
+    at 4K 2x. On model `17` it costs about 11% (Arc B580).
   - Cleaner UI, only for model `18`: UI that stands still over a moving scene no longer fades or flickers in fake frames, and
     see-through panels, like maps and dials, keep their shape and tint. It learns a panel within a second or so of movement.
     UI that moves or changes is interpolated by XeFG as before. Smoke and flashes behind a panel can leave it patchy. Where
@@ -106,11 +106,10 @@ Please post both lines with the game's name in an [issue](https://github.com/Fak
 The numbers decide what gets turned on for GPUs like yours.
 
 - The first line compares. `XeFG alone` is Intel's XeFG without anything of this mod, and a plus means that much slower than your
-  settings. Some of the rows are newer ways to do the same work that are off until someone measured them on such a GPU: `early
-  loads` (RX 9000 on Windows) and `new passes` (Nvidia, Intel and AMD before RDNA2). Where the newer way is on already the row
-  is what it replaced: `old passes` (RDNA2, RDNA3 and RDNA4), `old kernels` and the step between, `RDNA2 kernels` (RDNA2 on
-  Linux). Rows that wouldn't change anything on your GPU or in your game are left out, and `not created` names what your driver
-  didn't take.
+  settings. `new passes` (Nvidia, Intel and AMD before RDNA2) is a newer way to do the same work that is off until someone
+  measured it on such a GPU. Where the newer way is on already the row is what it replaced: `old passes` (RDNA2, RDNA3 and
+  RDNA4), `no early loads` (RX 9000 on Windows), `old kernels` and the step between, `RDNA2 kernels` (RDNA2 on Linux). Rows
+  that wouldn't change anything on your GPU or in your game are left out, and `not created` names what your driver didn't take.
 - The second line says where the time of a fake frame goes with your settings. It's measured at the end with a time stamp around
   every pass, which costs a little itself, so its sum is above the first line's time. On model `17` there is none.
 

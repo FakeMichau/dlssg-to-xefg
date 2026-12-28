@@ -1281,13 +1281,33 @@ namespace
 		}
 	}
 
-	// The AMD intrinsics' kernels are the second set's (ags_early in shaders/build.py), which wait less for memory in a model
-	// and which Windows hasn't timed: only where a test or DLSSG_TO_XEFG_EARLY_LOADS asks. RDNA4's layout has one, the others
-	// run what they always do. So does this one after a kernel that couldn't be created, whichever set it's of
+	// A kernel that only this one of the AMD intrinsics' two sets for RDNA4 has couldn't be created. With lock held
+	bool SetFailed(bool early)
+	{
+		const auto& failed = port.failures->kernels;
+		if (failed.empty())
+			return false;
+		const auto lost = [&failed](const uint8_t* blob, const uint8_t* other) { return blob != other && failed.contains(blob); };
+		for (int size = 0; size < 3; size++)
+		{
+			for (const auto kind : { ConvKind::In224, ConvKind::Stride2In112, ConvKind::In64, ConvKind::Stride2In32 })
+				if (lost(ConvBlob(Path::AmdIntrinsics, kind, size, early).data, ConvBlob(Path::AmdIntrinsics, kind, size, !early).data))
+					return true;
+			for (int layer = 0; layer < 12; layer++)
+				if (lost(UNetVariants(Path::AmdIntrinsics, early)[size][layer].blob, UNetVariants(Path::AmdIntrinsics, !early)[size][layer].blob))
+					return true;
+		}
+		return false;
+	}
+
+	// The AMD intrinsics' kernels are the second set's (ags_early in shaders/build.py), which wait less for memory: always but
+	// for a test or DLSSG_TO_XEFG_EARLY_LOADS=0. RDNA4's layout has one, the others run what they always do. Where one of a
+	// set's kernels couldn't be created it's the other set, also in a test, which else turned the part off for good
 	bool Early(const Recording& r)
 	{
-		return r.choice.earlyLoads && r.path == Path::AmdIntrinsics && WaveMatrix::Layout() == WaveMatrix::AmdLayout::Rdna4 &&
-			port.failures->kernels.empty();
+		if (r.path != Path::AmdIntrinsics || WaveMatrix::Layout() != WaveMatrix::AmdLayout::Rdna4)
+			return false;
+		return r.choice.earlyLoads != SetFailed(r.choice.earlyLoads);
 	}
 
 	// PortUNetConvDot.comp's (and .hlsl's) groups along x for outW x outH output pixels (its header comment)

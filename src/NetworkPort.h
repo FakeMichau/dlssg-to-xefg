@@ -108,7 +108,8 @@ namespace NetworkPort
 	struct Choice
 	{
 		KernelSet kernels = KernelSet::Present; // see DefaultKernels
-		// The AMD intrinsics' second set of kernels for RDNA4 (shaders/PortUNetAgsEarly.h), which nobody has timed
+		// The AMD intrinsics' second set of kernels for RDNA4 (shaders/PortUNetAgsEarly.h), nothing on other paths and layouts.
+		// 2.5 and 2.8% faster in two tests on an RX 9070 XT with Windows at 4K 2X
 		bool earlyLoads = false;
 		// The motion map, the stem and the blend with their reads asked for together
 		bool newPasses = false;
