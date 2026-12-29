@@ -3393,8 +3393,16 @@ namespace
 			Log::Info("Sharp blend: {}x{}, motion vectors {}x{}, {} bit floats", constants[0], constants[1], constants[16],
 				constants[17], HalfFloats(device.Get()) ? 16 : 32);
 
+		// Cleaner UI's go without the splat's size, see SharpBlend.hlsl
+		const auto set = [&r](std::vector<uint32_t> words)
+			{
+				if (r.still)
+					words.erase(words.begin() + 20, words.begin() + 22);
+				setConstants(r.list, 0, UINT(words.size()), words.data(), 0);
+			};
+
 		Use(r.list, K(kernel.data));
-		setConstants(r.list, 0, UINT(constants.size()), constants.data(), 0);
+		set(constants);
 		for (UINT i = 0; i < inputs.size(); i++)
 			setTable(r.list, 1 + i, inputs[i]);
 		setTable(r.list, 1 + UINT(inputs.size()), output);
@@ -3415,7 +3423,7 @@ namespace
 			middle[32] = centre.side;
 			UavBarrier(r.list);
 			Use(r.list, K(SharpBlendCentre));
-			setConstants(r.list, 0, UINT(middle.size()), middle.data(), 0);
+			set(middle);
 			for (UINT i = 0; i < inputs.size(); i++)
 				setTable(r.list, 1 + i, inputs[i]);
 			setTable(r.list, 1 + UINT(inputs.size()), output);

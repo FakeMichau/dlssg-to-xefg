@@ -73,7 +73,9 @@ cbuffer Constants : register(b0)
 	int2 previousSize, nextSize;
 	float2 previousTexel, nextTexel; // 1 / their textures' sizes
 	int2 vectorSize, vectorBase;
+#if !STILL && !CENTRE
 	uint splatWidth, splatHeight;
+#endif
 	float2 vectorScale; // the game's vectors to splat cells, for the way from the generated frame to the next
 	float2 cellSize;    // of the splat, in output pixels
 	float2 cellOffset;
@@ -108,6 +110,12 @@ cbuffer Constants : register(b0)
 	uint separate;      // next along the vectors is in warped3 (10-bit outputs), not in the others' alphas
 #endif
 };
+
+#if STILL || CENTRE
+// MAP only runs where they are the same. With them the root signature had 63 of 64 words, too many for addons that add some of
+// their own, like RenoDX: it couldn't be created
+static const uint splatWidth = vectorSize.x, splatHeight = vectorSize.y;
+#endif
 
 SamplerState linearClamp : register(s0);
 Texture2D<float4> previous : register(t0);
@@ -149,8 +157,10 @@ RWTexture2D<float4> output : register(u0);
 #define TABLE(r) "DescriptorTable(SRV(" #r ")), "
 #if STILL || CENTRE
 #define STILL_UAV "UAV(u2), "
+#define MAP_CONSTANTS "44"
 #else
 #define STILL_UAV
+#define MAP_CONSTANTS "46"
 #endif
 #define SAMPLER "StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, " \
 	"addressV=TEXTURE_ADDRESS_CLAMP, addressW=TEXTURE_ADDRESS_CLAMP)"
@@ -162,7 +172,7 @@ RWTexture2D<float4> output : register(u0);
 #define RS "RootConstants(num32BitConstants=38, b0), " HEAD TABLE(t4) TABLE(t6) TABLE(t7) TABLE(t8) TABLE(t15) SAMPLER
 #endif
 #elif MAP
-#define RS "RootConstants(num32BitConstants=46, b0), " TABLE(t0) TABLE(t1) TABLE(t2) TABLE(t3) TABLE(t5) TABLE(t6) \
+#define RS "RootConstants(num32BitConstants=" MAP_CONSTANTS ", b0), " TABLE(t0) TABLE(t1) TABLE(t2) TABLE(t3) TABLE(t5) TABLE(t6) \
 	TABLE(t9) TABLE(t10) TABLE(t11) TABLE(t12) TABLE(t13) TABLE(t14) "DescriptorTable(UAV(u0)), UAV(u1), " STILL_UAV SAMPLER
 #else
 #define RS "RootConstants(num32BitConstants=38, b0), " TABLE(t0) TABLE(t1) TABLE(t2) TABLE(t3) TABLE(t4) TABLE(t5) \
