@@ -95,12 +95,18 @@ float4 Along(FlowQuad quad, uint i)
 	return along;
 }
 
-// Whether the pixel takes the game's own vector instead of the splat's: more and more of them do towards the frame's border
+// Whether the pixel takes the game's own vector instead of the splat's: more and more of them do towards the frame's border. With the
+// constants' sameSize bit 2 only those whose vector goes past it: XeFG's dither breaks what moves fast there into specks
 bool Dropped(float2 motion, float2 center, uint2 pixel)
 {
 	const float2 landing = abs((texel * 2.0) * (center - toOutput * motion) - 1.0);
 	const float border = max(landing.x, landing.y);
-	bool dropped = false;
+	bool dropped = border > 1.0;
+
+	if (sameSize & 4)
+		return dropped;
+
+	dropped = false;
 
 	[branch] if (border > 0.899)
 	{

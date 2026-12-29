@@ -104,6 +104,7 @@ namespace
 		SetCleanUiStrength(Settings::Number("CLEAN_UI_STRENGTH").value_or(Saved("CleanUiStrength", 100)));
 		if (const auto overlay = Settings::Switch("CLEAN_UI_OVERLAY"))
 			options.cleanUiOverlay = *overlay;
+		options.sharperEdge = !options.stock && Start("SHARPER_EDGE", "SharperEdge", true);
 		SetTweak(options.shareFlows, true, "SHARE_FLOWS");
 		SetTweak(options.cmFlows, Saved("CmFlows", true), "CM_FLOWS");
 		SetTweak(options.cmSharpBlend, Saved("CmSharpBlend", true), "CM_SHARP");		options.uiInterpolation = Start("UI_INTERPOLATION", "UiInterpolation", true);
@@ -155,7 +156,7 @@ namespace
 		}
 
 		const auto state = XeFG::State();
-		auto logTooltip = [] { api->ItemTooltip(ThisModulePath().replace_extension(L".log").string().c_str()); };
+		auto logTooltip = [] { api->ItemTooltip(PathText(ThisModulePath().replace_extension(L".log")).c_str()); };
 
 		api->Section("Status");
 
@@ -228,7 +229,7 @@ namespace
 		}
 
 		api->Text(line.c_str());
-		api->ItemTooltip(std::format("{}\n{}", library.path.string(),
+		api->ItemTooltip(std::format("{}\n{}", PathText(library.path),
 			library.knownBuild ? "Known build" : "Functions found by scanning").c_str());
 
 		if (const auto time = Timing::Get(); active && !current.failed && time.generated && !testing)
@@ -405,6 +406,20 @@ namespace
 		api->ItemTooltip(("Colors what Cleaner UI marked, only in fake frames, so it flickers. Not saved.\n"
 			"Green: UI that is held. Yellow: marked too, but it changes or is next to UI, XeFG interpolates it.\n"
 			"Purple: a see-through panel, taken off the scene and put back. Blue: scene that a copy of the UI is kept out of.\n  " + cleanUi).c_str());
+		api->Disabled(false);
+
+		bool sharperEdge = Plugin::options.sharperEdge;
+		held = HeldByStock().empty() ? Held("SHARPER_EDGE") : HeldByStock();
+		api->Disabled(!held.empty());
+
+		if (api->Checkbox("Sharper edge", &sharperEdge))
+		{
+			Plugin::options.sharperEdge = sharperEdge;
+			api->SetBool(self, "SharperEdge", sharperEdge);
+		}
+
+		api->ItemTooltip((Fixed(held) + "Less blur near the edges of the screen in fake frames. Clearer in motion, but the line where\n"
+			"the detail ends can be easier to see.").c_str());
 		api->Disabled(false);
 
 		// Without a HUDless image the UI is interpolated whatever the setting says

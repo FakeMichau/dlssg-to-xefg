@@ -174,6 +174,21 @@ void Put(uint2 id, uint before, uint word)
 	}
 }
 
+// Whether interface that stays is known close by (XeFGStillUi.hlsl's state of the pair before): a panel has lines or letters on it
+// or around it. A lit wall or a road that fits as well has none
+bool Anchored(uint2 id)
+{
+	const int2 cells = int2((size + 15) >> 4), at = int2(id >> 2);
+	uint known = 0;
+	for (int y = max(at.y - 2, 0); y <= min(at.y + 2, cells.y - 1); y++)
+		for (int x = max(at.x - 2, 0); x <= min(at.x + 2, cells.x - 1); x++)
+		{
+			const uint2 quads = still.Load2((cells.x * cells.y * (4 + 4 * (turn ^ 1)) + (cells.x * y + x) * 4) << 2);
+			known += countbits(quads.x) + countbits(quads.y);
+		}
+	return known >= 8;
+}
+
 [RootSignature("RootConstants(num32BitConstants=3, b0), UAV(u0)")]
 [numthreads(8, 8, 1)]
 void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
@@ -189,6 +204,12 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
 	// Nearly everywhere: the scene
 	if (before == 0 && !(own.y & (Good | Stays | Fills | Unsure | Kept)))
 		return;
+
+	[branch] if (!Anchored(id))
+	{
+		Put(id, before, 0);
+		return;
+	}
 
 	const float through = f16tof32(own.y);
 	uint good = 0, known = 0, beside8 = 0, panels = 0, hold = 0;

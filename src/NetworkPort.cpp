@@ -533,6 +533,7 @@ namespace
 		bool mapped = false; // it went by the motion map (RecordStem) and stored no warps
 		bool canQuarter = false; // the splat is a padded one that has a twin for quarters
 		bool quarters = false;   // which ran
+		bool sharperEdge = false; // the map and the stem ran with Plugin::Options::sharperEdge, the blend has to as well
 
 		// BeginCm's, see CmPairFlows
 		bool cm = false;
@@ -742,6 +743,7 @@ namespace
 		ComPtr<ID3D12Resource> motionMap; // XeFGMotionMap.hlsl's
 		ComPtr<ID3D12Resource> lastLayer; // XeFGLastLayer.hlsl's
 		ComPtr<ID3D12Resource> stillUi; // XeFGStillUi.hlsl's, of the pair being recorded once stillMade
+		uint32_t stillSize[2]{}; // the output it's laid out for
 		bool stillMade = false;
 		bool centreMade = false; // and has XeFGCentre.hlsl's square
 		uint32_t stillTurn = 0; // which of its two states is the last pair's
@@ -3185,10 +3187,12 @@ namespace
 			// And the middle square's tiles and two images
 			const uint64_t size = uint64_t(((*s)[8] + 15) / 16) * (((*s)[9] + 15) / 16) * 20 * 4 +
 				uint64_t(((*s)[8] + 3) / 4) * (((*s)[9] + 3) / 4) * 8 * 4 + (uint64_t(side / 8) * (side / 8) + uint64_t(side) * side * 2) * 4;
-			if (still && (!port.stillUi || port.stillUi->GetDesc().Width < size))
+			// A new one for another output, smaller too: what was learned stands elsewhere there. New ones are all 0
+			if (still && (!port.stillUi || port.stillSize[0] != (*s)[8] || port.stillSize[1] != (*s)[9]))
 			{
 				Retire(port.stillUi);
 				port.stillUi = CreateBuffer(size);
+				port.stillSize[0] = (*s)[8], port.stillSize[1] = (*s)[9];
 				port.stillMade = port.centreMade = false;
 				still = port.stillUi != nullptr;
 			}
@@ -3210,7 +3214,8 @@ namespace
 		// Four words a cell, two more for its quarters, and one of border on each side
 		const uint64_t size = uint64_t(width + 2) * (height + 2) * (r.quarters ? 24 : 16);
 		auto constants = *s;
-		constants[49] |= r.quarters ? 2u : 0u;
+		r.sharperEdge = Plugin::options.sharperEdge;
+		constants[49] |= (r.quarters ? 2u : 0u) | (r.sharperEdge ? 4u : 0u);
 		if (still)
 			constants[49] |= r.stillUi.strength << 8 | (port.stillTurn ^ 1) << 17;
 		if (!port.motionMap || port.motionMap->GetDesc().Width < size)
@@ -3321,6 +3326,7 @@ namespace
 			(*s)[16], (*s)[17], (*s)[20], (*s)[21], // the splat's size, the vectors' scale to it
 			(*s)[26], (*s)[27], (*s)[22], (*s)[23], // a cell in output pixels, their offset
 			std::bit_cast<uint32_t>(t / (1.0f - t)), (r.stem.shader->layer == Layer::Stem ? 1u : 0u) | (r.mapped && r.quarters ? 2u : 0u) |
+				(r.mapped && r.sharperEdge ? 4u : 0u) |
 				(r.still ? r.stillUi.strength << 8 | (r.stillUi.overlay ? 1u << 16 : 0u) : 0u),
 			(*b)[0], (*b)[1], (*b)[2], (*b)[3],     // the back buffer's and the UI's base
 			(*b)[4], (*b)[5], (*b)[14] };           // the HUD-less color's, the UI mode

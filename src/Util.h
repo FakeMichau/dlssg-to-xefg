@@ -141,6 +141,13 @@ inline std::filesystem::path ModulePath(HMODULE module)
 	return path;
 }
 
+// A path for the log and the tab. string() throws for a letter that the system's code page doesn't have, which ended the game
+inline std::string PathText(const std::filesystem::path& path)
+{
+	const auto text = path.u8string();
+	return { text.begin(), text.end() };
+}
+
 // Full path of this dll
 inline std::filesystem::path ThisModulePath()
 {

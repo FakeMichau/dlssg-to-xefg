@@ -55,6 +55,9 @@ namespace Plugin
 		// sharpBlend, and motion vectors smaller than the output. 10 to 16% faster on RDNA4, 15% on RDNA3 (RX 7900 XTX), 26%
 		// on Pascal (GTX 1080, XeFG's own shaders), not measured on other GPUs
 		std::atomic_bool motionMap = true;
+		// With the motion map: a pixel keeps the vector that landed on it up to the frame's border, where XeFG goes over to the game's own
+		// there by a dither (shaders/XeFGWarps.hlsli)
+		std::atomic_bool sharperEdge = true;
 		// While the UI is interpolated: what of it stays in its place is kept as it is, and no copies of it are carried along with
 		// the scene (shaders/XeFGStillUi.hlsl). Goes with the motion map
 		std::atomic_bool cleanUi = true;

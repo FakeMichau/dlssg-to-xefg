@@ -10,6 +10,7 @@
 // SHARP, CLEAN_UI, HALF_INPUTS, MOTION_MAP
 //                  0, 1: one of the tweaks, whatever TWEAKS says
 // CLEAN_UI_STRENGTH 0 to 200: the ini's CleanUiStrength, in %
+// SHARPER_EDGE     0, 1: the ini's SharperEdge
 // UI_INTERPOLATION 0, 1: the ini's UiInterpolation
 // VKD3D_INTEROP    0, 1: the ini's Vkd3dVulkan, and 0 also makes no device over vkd3d-proton's Vulkan one
 // CM_FLOWS         0, 1: the ini's CmFlows. 18, for development: model 18 goes the same way (NetworkPort::CmFlowsOnHlsl)

@@ -78,7 +78,7 @@ cbuffer Constants : register(b0)
 	float2 cellSize;    // of the splat, in output pixels
 	float2 cellOffset;
 	float toPrevious;   // the way to the previous frame / the way to the next
-	uint sameSize;      // bit 0: the motion vectors have the output's size, bit 1: see XeFGWarps.hlsli. STILL: the tab's strength in %
+	uint sameSize;      // bit 0: the motion vectors have the output's size, bits 1 and 2: see XeFGWarps.hlsli. STILL: the tab's strength in %
 	                    // from bit 8 on, bit 16 its overlay
 #if BUFFER
 	uint2 tile;         // XeFGCmWeights.hlsli's
@@ -359,6 +359,12 @@ float2 Motion(int2 corner, out bool edge)
 		const float2 landing = abs((middle - cellSize * motion) * 2.0 * texel - 1.0);
 		const float border = max(landing.x, landing.y);
 
+#if MAP
+		// XeFGWarps.hlsli's Dropped
+		if (sameSize & 4)
+			hole = border > 1.0;
+		else
+#endif
 		[branch] if (border > 0.9)
 		{
 			const float2 here = abs(middle * 2.0 * texel - 1.0);

@@ -87,6 +87,8 @@ OptiScaler's menu, which writes it to `OptiScaler.ini`.
   fake frames. 0% turns it off. Higher finds more UI, but may take parts of the scene for UI. **Show**, next to it, colors what
   it finds in the fake frames: green is held, purple is a see-through panel, yellow is marked but left to XeFG, blue is scene
   that a copy of the UI is kept out of.
+- **Sharper edge** (on), only for model `18`: less blur near the edges of the screen in fake frames. Clearer in motion, but the
+  line where the detail ends can be easier to see.
 - **UI interpolation** (on): turn it off if UI glitching is distracting to you. Only available in games that give a
   HUD-less image.
 - **Run on vkd3d-proton's Vulkan device** (on): Linux only, shows up where XeFG can run there. Leave it on.

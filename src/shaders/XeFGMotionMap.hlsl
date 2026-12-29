@@ -147,7 +147,8 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint index :
 			const float2 landing = abs(middle - 2.0 * texel * toOutput * Unpacked(code)) + cells, own = abs(middle) - cells;
 			const float fade = saturate((max(own.x, own.y) - 0.8) * 5.0 + 0.25) * 0.099;
 
-			if (!(max(landing.x, landing.y) <= 0.898 + fade))
+			// sameSize bit 2: XeFGWarps.hlsli's Dropped only takes what goes past it
+			if (!(max(landing.x, landing.y) <= (sameSize & 4 ? 1.0 : 0.898 + fade)))
 			{
 				more = uint2(code, picked.x | picked.y << 16);
 				code = Border;
