@@ -140,6 +140,28 @@ namespace
 		return std::format("{}+{:X}", name ? name + 1 : path, reinterpret_cast<uintptr_t>(address) - reinterpret_cast<uintptr_t>(module));
 	}
 
+	// The calling function's callers, without itself. Wine's walk has no guard of its own: a fault in it at a frame it can't
+	// read comes again in the search for who handles that, over and over until the stack is used up, unless it ends here
+	__declspec(noinline) USHORT Callers(void** frames, DWORD size)
+	{
+		__try
+		{
+			return CaptureStackBackTrace(2, size, frames, nullptr);
+		}
+		__except (EXCEPTION_EXECUTE_HANDLER)
+		{
+			return 0;
+		}
+	}
+
+	// By the mark in the headers of Wine's own dlls: some builds hide wine_get_version
+	bool OnWine()
+	{
+		constexpr char Mark[] = "Wine builtin DLL";
+		const auto ntdll = reinterpret_cast<const char*>(GetModuleHandleW(L"ntdll.dll"));
+		return memcmp(ntdll + sizeof(IMAGE_DOS_HEADER), Mark, sizeof(Mark)) == 0;
+	}
+
 	LONG CALLBACK OnException(EXCEPTION_POINTERS* info)
 	{
 		static std::atomic<DWORD> busy = 0;
@@ -157,7 +179,7 @@ namespace
 
 		// Without this function itself: what follows is the system's dispatching, then the calls of the thread that failed
 		void* frames[48];
-		const USHORT count = CaptureStackBackTrace(1, USHORT(std::size(frames)), frames, nullptr);
+		const USHORT count = Callers(frames, DWORD(std::size(frames)));
 		const std::string at = Where(record.ExceptionAddress);
 		const HMODULE self = ModuleOf(&busy), xefg = GetModuleHandleW(L"libxess_fg.dll");
 		bool ours = _strnicmp(at.c_str(), "igd", 3) == 0 || _strnicmp(at.c_str(), "libxess", 7) == 0 || ModuleOf(record.ExceptionAddress) == self;
@@ -184,7 +206,12 @@ namespace
 
 void Diagnostics::CrashReports()
 {
-	static const PVOID handler = AddVectoredExceptionHandler(1, OnException);
+	// Even ended in Callers, a fault in Wine's walk would pass the game's handlers first
+	if (OnWine())
+		return;
+
+	// Last, what the game's handlers resolve never gets here
+	static const PVOID handler = AddVectoredExceptionHandler(0, OnException);
 	(void)handler;
 }
 

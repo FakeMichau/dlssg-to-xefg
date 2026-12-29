@@ -19,6 +19,6 @@ namespace Diagnostics
 
 	// From now on an access violation or the like is logged with where it happened and the calls that led there, as module and
 	// offset, when it is this dll's business: its code or XeFG's among those calls, or the fault in Intel's driver or in XeFG.
-	// Whoever handles the exception still does. At most three times
+	// Only what no vectored handler before it resolves, at most three times. Not on Wine
 	void CrashReports();
 } // namespace Diagnostics
