@@ -277,6 +277,7 @@ headers = {
     "XeFGPanels.h": ("XeFGPanels.hlsl", "cs_6_0", {"XeFGPanels": "-DPASS=0", "XeFGPanelsFound": "-DPASS=1"}),
     "HalfInputs.h": ("HalfInputs.hlsl", "cs_6_0", {
         "HalfInputs": "", "HalfInputsUint": "-DUINT=1", "HalfInputsGrouped": "-DGROUPED=1", "HalfInputsUintGrouped": "-DUINT=1 -DGROUPED=1"}),
+    "Distort.h": ("Distort.hlsl", "cs_6_0", {"Distort": "", "DistortUint": "-DUINT=1"}),
     "HdrConvert.h": ("HdrConvert.hlsl", "cs_6_0", {"HdrConvert": ""}),
     "XeFGSplatPadded.h": ("XeFGSplatPadded.hlsl", "cs_6_0", {"XeFGSplatPadded": ""}),
     "XeFGSplatPaddedInverted.h": ("XeFGSplatPadded.hlsl", "cs_6_0", {"XeFGSplatPaddedInverted": "-DINVERTED=1"}),

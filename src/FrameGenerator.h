@@ -63,6 +63,9 @@ private:
 		ComPtr<ID3D12Resource> hudless;
 		ComPtr<ID3D12Resource> depth;
 		ComPtr<ID3D12Resource> mvecs;
+		// The game's, distorted like its image, on their way to the two above (DistortInputs)
+		ComPtr<ID3D12Resource> distortedDepth;
+		ComPtr<ID3D12Resource> distortedMvecs;
 		// The game's own 16-bit HDR colors where the two above are HDR10 ones, only where they're needed (CaptureColor)
 		ComPtr<ID3D12Resource> exactBackbuffer;
 		ComPtr<ID3D12Resource> exactHudless;
@@ -144,6 +147,8 @@ private:
 	bool HalfUsable(ID3D12Resource* depth, ID3D12Resource* mvecs, const xefgd_frame_t& data);
 	bool CaptureInputs(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* depth, ID3D12Resource* mvecs, bool depthInverted,
 		xefgd_2d_t size, Frame& frame);
+	bool DistortInputs(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* field, const NGXParameter& params,
+		ID3D12Resource* depth, ID3D12Resource* mvecs, Frame& frame);
 	void Repeats(std::string why, bool failure);
 	void Report(uint32_t frameCount, const std::string& why) const;
 	InterpolateResult Interpolate(ID3D12GraphicsCommandList* cmdList, D3D12_RESOURCE_DESC outputDesc,
@@ -155,6 +160,8 @@ private:
 	// Depth and motion vectors to half the output's size (shaders/HalfInputs.hlsl), once per real frame
 	// The shader's variants: 1 GROUPED, 2 UINT, for a depth of integers that are the floats' bits
 	Pass halfPasses[4]{ { 16 }, { 16 }, { 16 }, { 16 } };
+	// Depth and motion vectors distorted like the image (shaders/Distort.hlsl), once per real frame. 1: UINT
+	Pass distortPasses[2]{ { 16 }, { 16 } };
 	// 16-bit HDR to HDR10 and back (shaders/HdrConvert.hlsl), up to 7 times per real frame
 	Pass hdrPass{ 128 };
 	GpuTimer timer;
