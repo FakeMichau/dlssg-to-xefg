@@ -273,7 +273,8 @@ headers = {
     }),
     "XeFGStillUi.h": ("XeFGStillUi.hlsl", "cs_6_0", {
         "XeFGStillUi": "-DPASS=0", "XeFGStillUiKnown": "-DPASS=1", "XeFGStillUiGrown": "-DPASS=2"}),
-    "XeFGCentre.h": ("XeFGCentre.hlsl", "cs_6_0", {"XeFGCentre": ""}),
+    "XeFGCentre.h": ("XeFGCentre.hlsl", "cs_6_0", {
+        "XeFGCentre": "-DPASS=0", "XeFGCentreSums": "-DPASS=1", "XeFGCentreMoves": "-DPASS=2"}),
     "XeFGPanels.h": ("XeFGPanels.hlsl", "cs_6_0", {"XeFGPanels": "-DPASS=0", "XeFGPanelsFound": "-DPASS=1"}),
     "HalfInputs.h": ("HalfInputs.hlsl", "cs_6_0", {
         "HalfInputs": "", "HalfInputsUint": "-DUINT=1", "HalfInputsGrouped": "-DGROUPED=1", "HalfInputsUintGrouped": "-DUINT=1 -DGROUPED=1"}),

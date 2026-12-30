@@ -433,8 +433,8 @@ static void CaptureCentre(ID3D12Device* device, ID3D12GraphicsCommandList* cmdLi
 		nullptr, IID_PPV_ARGS(&copy)))))
 		return;
 
-	// On whole tiles and quads
-	centre = { nullptr, nullptr, { (shown.size.x - side) / 2 & ~7u, (shown.size.y - side) / 2 & ~7u }, side, ten ? 2u : blue ? 1u : 0u };
+	// On whole quads, and in the middle: XeFGCentre.hlsl looks for what is on both sides of it
+	centre = { nullptr, nullptr, { (shown.size.x - side) / 2 & ~1u, (shown.size.y - side) / 2 & ~1u }, side, ten ? 2u : blue ? 1u : 0u };
 	const uint32_t left = region.base.x + centre.from[0], top = region.base.y + centre.from[1];
 	const D3D12_BOX box{ left, top, 0, left + side, top + side, 1 };
 	D3D12_TEXTURE_COPY_LOCATION to{ copy.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };

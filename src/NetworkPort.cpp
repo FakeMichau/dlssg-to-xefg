@@ -3184,9 +3184,9 @@ namespace
 			still = Ready(device.Get(), { B(XeFGStillUi), B(XeFGStillUiKnown), B(XeFGStillUiGrown), B(XeFGPanels), B(XeFGPanelsFound), StillBlendFor(device.Get(), grouped) },
 				"Cleaner UI") == Result::Done;
 			// Twenty words for each 16x16 pixels, and for the panels eight for each 4x4
-			// And the middle square's tiles and two images
+			// And the middle square's tiles, six words each, and two images
 			const uint64_t size = uint64_t(((*s)[8] + 15) / 16) * (((*s)[9] + 15) / 16) * 20 * 4 +
-				uint64_t(((*s)[8] + 3) / 4) * (((*s)[9] + 3) / 4) * 8 * 4 + (uint64_t(side / 8) * (side / 8) + uint64_t(side) * side * 2) * 4;
+				uint64_t(((*s)[8] + 3) / 4) * (((*s)[9] + 3) / 4) * 8 * 4 + (uint64_t(side / 8) * (side / 8) * 6 + uint64_t(side) * side * 2) * 4;
 			// A new one for another output, smaller too: what was learned stands elsewhere there. New ones are all 0
 			if (still && (!port.stillUi || port.stillSize[0] != (*s)[8] || port.stillSize[1] != (*s)[9]))
 			{
@@ -3258,10 +3258,10 @@ namespace
 			setUav(r.list, 1 + UINT(std::size(stillInputs)), port.stillUi->GetGPUVirtualAddress());
 			dispatch(r.list, (((*s)[8] + 3) / 4 + 15) / 16, (((*s)[9] + 3) / 4 + 7) / 8, 1);
 			const auto& centre = r.stillUi.centre;
+			const uint32_t square[] = { (*s)[8], (*s)[9], centre.from[0], centre.from[1], side, centre.format };
 			if (centre.older && centre.newer && centre.side == side &&
-				Ready(device.Get(), { B(XeFGCentre), B(SharpBlendCentre) }, "Cleaner UI's middle") == Result::Done)
+				Ready(device.Get(), { B(XeFGCentre), B(XeFGCentreSums), B(XeFGCentreMoves), B(SharpBlendCentre) }, "Cleaner UI's middle") == Result::Done)
 			{
-				const uint32_t square[] = { (*s)[8], (*s)[9], centre.from[0], centre.from[1], side, centre.format };
 				Use(r.list, K(XeFGCentre));
 				setConstants(r.list, 0, UINT(std::size(square)), square, 0);
 				setTable(r.list, 1, stillInputs[0]);
@@ -3289,6 +3289,14 @@ namespace
 				setConstants(r.list, 0, 3, known, 0);
 				setUav(r.list, 1, port.stillUi->GetGPUVirtualAddress());
 				dispatch(r.list, (columns + 7) / 8, (rows + 7) / 8, 1);
+				// The middle's own two passes, which go by its tiles alone
+				if (port.centreMade)
+				{
+					Use(r.list, K(kernel == XeFGStillUiKnown ? XeFGCentreSums : XeFGCentreMoves));
+					setConstants(r.list, 0, UINT(std::size(square)), square, 0);
+					setUav(r.list, 1, port.stillUi->GetGPUVirtualAddress());
+					dispatch(r.list, (side / 8 + 7) / 8, (side / 8 + 7) / 8, 1);
+				}
 			}
 		}
 		UavBarrier(r.list);
