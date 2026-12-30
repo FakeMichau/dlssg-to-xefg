@@ -79,8 +79,7 @@ OptiScaler's menu, which writes it to `OptiScaler.ini`.
   - Auto takes `17` on Intel GPUs that can run it and `18` on all others.
 - **Variant**: which kernels run model `18`, the image is the same with all of them. Leave it on Auto.
   - `Stock`: XeFG's own shaders.
-  - `DP4a (AMD)`: INT8 dot products, Auto's pick on RDNA2, and on RDNA3 and RDNA4 where the matrices can't run, but not
-    in DX12 games on Windows.
+  - `DP4a (AMD)`: INT8 dot products, Auto's pick on RDNA2, and on RDNA3 and RDNA4 with RADV where the matrices can't run.
   - `WMMA (AMD)`, or `Coop matrix` on Vulkan: INT8 matrices, Auto's pick on RDNA3 and RDNA4.
   - `Cuda (Nvidia)`: the tensor cores of RTX cards, Auto's pick there.
 - **Cleaner UI strength** (100%), only for model `18`: UI that stands still over a moving scene no longer fades or flickers in

@@ -328,6 +328,7 @@ namespace
 		bool halfFloats = false;        // see D3D12OnVk::HalfFloats
 		bool shortIntegers = false;     // see D3D12OnVk::ShortIntegers
 		std::string driver;             // see D3D12OnVk::DriverInfo
+		bool llpc = false;              // see D3D12OnVk::Llpc
 		bool cudaKernels = false;       // see D3D12OnVk::CudaKernels
 
 		// The game's command buffer of the evaluation in progress. XeFG's own command lists record into it instead of
@@ -2969,8 +2970,8 @@ namespace
 
 // AMD's GPUs are told apart by what their ISA has, not by name: GFX11 on (RDNA3, RDNA4) accelerates mixed-signedness
 // dot products, the older ones don't; of those, RADV has ray tracing from GFX10.3 (RDNA2) on, and the one other GPU
-// with its instructions (GFX1013) has no dot products. On AMD's Windows driver RDNA2 goes by PCI device id, like on
-// D3D12 there
+// with its instructions (GFX1013) has no dot products. On AMD's Windows driver RDNA2 goes by PCI
+// device id, like on D3D12 there: Llpc's kernels took 22% less time than XeFG's shaders on an RX 6600
 D3D12OnVk::DotSupport D3D12OnVk::GpuDotProducts(PFN_vkGetInstanceProcAddr getInstanceProcAddr, VkInstance instance,
 	VkPhysicalDevice physicalDevice)
 {
@@ -2992,13 +2993,14 @@ D3D12OnVk::DotSupport D3D12OnVk::GpuDotProducts(PFN_vkGetInstanceProcAddr getIns
 
 	const bool amd = properties.properties.vendorID == 0x1002;
 	const bool gfx11 = amd && properties13.integerDotProduct4x8BitPackedMixedSignednessAccelerated;
-	const bool radv = driver.driverID == VK_DRIVER_ID_MESA_RADV, windows = driver.driverID == VK_DRIVER_ID_AMD_PROPRIETARY;
+	const bool radv = driver.driverID == VK_DRIVER_ID_MESA_RADV;
+	const bool windows = driver.driverID == VK_DRIVER_ID_AMD_PROPRIETARY;
 	const bool rdna2 = amd && !gfx11 && ((radv && HasExtension(vk, physicalDevice, VK_KHR_RAY_QUERY_EXTENSION_NAME)) ||
 		(windows && WaveMatrix::IsRdna2(properties.properties.deviceID)));
 	const bool usable = properties13.integerDotProduct4x8BitPackedSignedAccelerated && features13.subgroupSizeControl &&
 		features13.computeFullSubgroups && (properties13.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
 		(properties11.subgroupSupportedOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT);
-	const bool fallback = gfx11 && (radv || windows);
+	const bool fallback = gfx11 && radv;
 	return DotSettings(!usable ? DotProducts::None : rdna2 ? DotProducts::Preferred : fallback ? DotProducts::Fallback
 		: DotProducts::Usable, gfx11 ? 64 : 32, properties13.minSubgroupSize, properties13.maxSubgroupSize);
 }
@@ -3059,6 +3061,7 @@ ID3D12Device* D3D12OnVk::CreateDevice(const DeviceInfo& info)
 	// vkd3d-proton enables what the GPU has of these, a game's own device can't be asked: only RADV compiles them whatever it enabled
 	device->shortIntegers = features.features.shaderInt16 && driver.driverID == VK_DRIVER_ID_MESA_RADV;
 	device->driver = std::format("{}, {}", driver.driverName, driver.driverInfo);
+	device->llpc = driver.driverID == VK_DRIVER_ID_AMD_PROPRIETARY || driver.driverID == VK_DRIVER_ID_AMD_OPEN_SOURCE;
 
 	// For DXIL shaders using Device scope, see Translate
 	// ponytail: like integer dot products, assumes the device enabled the memory model when the GPU has it
@@ -3071,6 +3074,8 @@ ID3D12Device* D3D12OnVk::CreateDevice(const DeviceInfo& info)
 	// ponytail: like integer dot products, assumes the device enabled the subgroup size control the GPU has
 	if (device->integerDotProduct)
 		device->dots = GpuDotProducts(info.getInstanceProcAddr, info.instance, info.physicalDevice);
+	if (device->llpc)
+		device->dots.subgroupSize = 32;
 
 	// See D3D12OnVk::CudaKernels
 	const bool nvidia = device->properties.vendorID == 0x10DE;
@@ -3126,6 +3131,8 @@ D3D12OnVk::DotProducts D3D12OnVk::IntegerDotProducts(ID3D12Device* device)
 {
 	return IsDevice(device) ? As<Device>(device)->dots.dots : DotProducts::None;
 }
+
+bool D3D12OnVk::Llpc(ID3D12Device* device) { return IsDevice(device) && As<Device>(device)->llpc; }
 
 uint32_t D3D12OnVk::DotSubgroupSize(ID3D12Device* device) { return IsDevice(device) ? As<Device>(device)->dots.subgroupSize : 32; }
 

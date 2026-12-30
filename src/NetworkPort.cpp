@@ -21,6 +21,7 @@
 #include "shaders/PortCudaLayout.h"
 #include "shaders/PortDot.h"
 #include "shaders/PortDotDxil.h"
+#include "shaders/PortDotLlpc.h"
 #include "shaders/PortDotRdna2.h"
 #include "shaders/PortRefine.h"
 #include "shaders/PortRefineDot.h"
@@ -731,6 +732,7 @@ namespace
 		uint32_t matrixTestFrames = 0;            // recordings since the test's
 		uint32_t dotTable = 0;                    // PortDotConvs' for the device's subgroup size: 0 for 32, 1 for 64
 		bool dxilDots = false;                    // the dot product kernels are DXIL (PortDotDxil.h), not SPIR-V
+		bool llpcDots = false;                    // they are PortDotLlpc.h's, see D3D12OnVk::Llpc
 		CudaTest cudaTest = CudaTest::NotRun;
 		ComPtr<ID3D12Resource> cudaTestData, cudaTestOut, cudaTestReadback;
 		uint32_t cudaTestFrames = 0;              // recordings since the test's last step
@@ -911,6 +913,7 @@ namespace
 		find(PortCoopRdna3Kernels);
 		find(PortDotKernels);
 		find(PortDotRdna2Kernels);
+		find(PortDotLlpcKernels);
 		find(PortTensorHashKernels);
 		if (!job.blob.rootSignature.empty())
 			rootSignature = { job.blob.rootSignature.data(), job.blob.rootSignature.size() };
@@ -1178,6 +1181,8 @@ namespace
 			if (Tuned(kind == ConvKind::In224 || kind == ConvKind::Stride2In112 ? 0 : 1, down ? 0 : 1, tuned.blob))
 				return tuned;
 		}
+		if (port.llpcDots)
+			return PortDotLlpcConvs[int(kind)][sizeClass];
 		return (port.dxilDots ? PortDotDxilConvs : PortDotConvs)[port.dotTable][int(kind)][sizeClass];
 	}
 
@@ -1370,6 +1375,7 @@ namespace
 		port.increment = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 		// The dot product kernels: SPIR-V on D3D12OnVk, DXIL on the others, of the device's subgroup or wave size
 		port.dxilDots = !D3D12OnVk::IsDevice(device);
+		port.llpcDots = D3D12OnVk::Llpc(device);
 		port.dotTable = (port.dxilDots ? WaveMatrix::DotWaveSize() : D3D12OnVk::DotSubgroupSize(device)) == 64;
 	}
 
@@ -2729,7 +2735,8 @@ namespace
 		const bool dot = r.path == Path::DotProduct;
 		const bool early = Early(r);
 		const auto& variants = UNetVariants(r.path, early)[sizeClass];
-		const auto& dots = (port.dxilDots ? PortUNetDotDxilLayers : PortUNetDotLayers)[port.dotTable][sizeClass];
+		const auto& dots = port.llpcDots ? PortUNetDotLlpcLayers
+			: (port.dxilDots ? PortUNetDotDxilLayers : PortUNetDotLayers)[port.dotTable][sizeClass];
 		// A layer's kernel, and whether it computes the up layer's input itself
 		const auto dotsOf = [&](uint32_t i) -> const PortUNetDotVariant&
 			{
